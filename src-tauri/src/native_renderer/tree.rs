@@ -2652,13 +2652,20 @@ impl<'a> Drawer<'a> {
         let ext = node.ext();
         match node.op {
             Op::Group => {
-                for (n, &child) in node.children.iter().enumerate() {
+                let mut n = 0;
+                while let Some(&child) = node.children.get(n) {
+                    let shaded = if self.lens.is_some() { self.shaded_inside(&node.children[n..]) } else { 0 };
                     // A frame's border comes after what's in it
-                    let border = node.children.get(n + 1).filter(|_| self.lens.is_some()).and_then(|&next| self.tree.node(next));
+                    let border = node.children.get(n + 1 + shaded).filter(|_| self.lens.is_some()).and_then(|&next| self.tree.node(next));
                     let edges = self.edges.len();
                     self.edges.extend(border.and_then(|node| self.bordered(node, &rt::to_matrix(&node.transform.unwrap_or(rt::IDENTITY)))));
-                    self.draw(child);
+                    if shaded == 0 || self.cut_as_one(&node.children[n..=n + shaded]).is_none() {
+                        self.draw(child);
+                    } else {
+                        n += shaded;
+                    }
                     self.edges.truncate(edges);
+                    n += 1;
                 }
             }
             Op::StaticTransformBinding => {
@@ -3077,6 +3084,66 @@ impl<'a> Drawer<'a> {
         self.cast = was;
     }
 
+    /// How many of `nodes` after the first, a shape, are shadows inside it
+    fn shaded_inside(&self, nodes: &[u32]) -> usize {
+        let Some(Node { op: Op::Fill, geometry: Some(rt::Geometry { path: Some(path), paints, .. }), transform, .. }) = self.tree.node(nodes[0]).map(Arc::as_ref) else { return 0 };
+        if !self.aa || self.cast || patterned(paints) || paints.iter().any(|paint| blends(paint.blend_mode)) {
+            return 0;
+        }
+        let at = rt::to_matrix(&transform.unwrap_or(rt::IDENTITY));
+        let inside = |&&id: &&u32| {
+            let Some(Node { op: Op::Mask, mask_op: Some(MaskOpType::InnerShadow), alpha_node: Some(alpha), .. }) = self.tree.node(id).map(Arc::as_ref) else { return false };
+            self.tree.clip_of(*alpha, false).is_some_and(|(fill, by)| same_place(&by, &at) && self.tree.outline(fill) == Some(self.tree.skia_path(path)))
+        };
+        nodes[1..].iter().take_while(inside).count()
+    }
+
+    /// `nodes`, a shape and the shadows inside it, cut by its edge once, as
+    /// each on its own would let those beneath show through there
+    fn cut_as_one(&mut self, nodes: &[u32]) -> Option<()> {
+        let bounds = self.tree.info(nodes[0]).bounds?;
+        let shape = self.tree.node(nodes[0])?;
+        let by = rt::to_matrix(&shape.transform.unwrap_or(rt::IDENTITY));
+        let outline = self.tree.skia_path(shape.geometry.as_ref()?.path.as_ref()?);
+        self.canvas.save();
+        self.canvas.clip_path(&self.volatile(self.past_edge(outline.clone(), &by).with_transform(&by)), ClipOp::Intersect, self.smooth());
+        super::emit::clip(self.canvas);
+        let past = self.past(&bounds);
+        let bounds = bounds.with_outset((past, past));
+        self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds));
+        super::emit::layer(self.canvas, Some(&bounds));
+        let reaching = self.reaching(outline, &by);
+        let edges = std::mem::replace(&mut self.edges, vec![reaching]);
+        let fresh = std::mem::replace(&mut self.fresh, true);
+        self.draw(nodes[0]);
+        self.fresh = fresh;
+        self.edges.clear();
+        for &id in &nodes[1..] {
+            let Some(shadow) = self.tree.node(id).cloned() else { continue };
+            if let (Some(alpha), Some(color)) = (shadow.alpha_node, shadow.color_node) {
+                self.shadow_inside(&shadow, alpha, color, bounds, false);
+            }
+        }
+        self.edges = edges;
+        self.canvas.restore();
+        self.canvas.restore();
+        Some(())
+    }
+
+    /// How far past `bounds` is past any pixel they're in
+    fn past(&self, bounds: &Rect) -> f32 {
+        // A pixel further off is more of the plane
+        4.0 / self.device_scale().max(1e-6) + bounds.width().max(bounds.height()) * 0.02
+    }
+
+    /// What has `outline`, moved by `by`, to reach past it, as all of it's cut
+    /// there at once
+    fn reaching(&self, outline: Path, by: &Matrix) -> Edge {
+        let past = self.past(outline.bounds());
+        let instead = Path::rect(outline.bounds().with_outset((past, past)), None);
+        Edge { outline, at: Matrix::concat(&self.canvas.local_to_device_as_3x3(), by), instead }
+    }
+
     /// What's to be drawn of `path`, moved by `by`: past where it ends if
     /// something else cuts it there, see `Edge`
     fn past_edge(&self, path: Path, by: &Matrix) -> Path {
@@ -3223,11 +3290,49 @@ impl<'a> Drawer<'a> {
         self.within = within;
     }
 
+    /// The color of `node`, a shadow inside `alpha`, where `color`, that moved
+    /// and blurred, isn't, `kept` inside `alpha`
+    fn shadow_inside(&mut self, node: &Node, alpha: u32, color: u32, bounds: Rect, kept: bool) {
+        let ext = node.ext();
+        self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds));
+        super::emit::layer(self.canvas, Some(&bounds));
+        if !self.cast {
+            let fill = ext.inner_shadow_fill.unwrap_or_default();
+            let mut paint = Paint::new(draw::solid_color(rgba(fill), 1.0), None);
+            paint.set_anti_alias(false);
+            self.canvas.draw_rect(bounds, &paint);
+            super::emit::fill_rect(self.canvas, &bounds, Color4f::new(0.5, 0.5, 0.5, 1.0));
+        } else {
+            self.canvas.draw_rect(bounds, &Paint::new(Color4f::new(0.0, 0.0, 0.0, 1.0), None));
+            super::emit::fill_rect(self.canvas, &bounds, Color4f::new(0.5, 0.5, 0.5, 1.0));
+        }
+        let mut out = Paint::default();
+        out.set_blend_mode(BlendMode::DstOut);
+        self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&out));
+        super::emit::layer(self.canvas, Some(&bounds));
+        self.draw(color);
+        self.canvas.restore();
+        if kept {
+            let mut keep = Paint::default();
+            keep.set_blend_mode(BlendMode::DstIn);
+            self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&keep));
+            super::emit::layer(self.canvas, Some(&bounds));
+            if ext.inner_shadow_alpha_requires_hard_mask {
+                self.whole = self.tree.boxed_shadow(alpha, color, &self.canvas.local_to_device_as_3x3());
+                self.cast_with(alpha);
+                self.whole = false;
+            } else {
+                self.draw(alpha);
+            }
+            self.canvas.restore();
+        }
+        self.canvas.restore();
+    }
+
     fn masked(&mut self, node: &Node, mut bounds: Rect) {
         let (Some(alpha), Some(color)) = (node.alpha_node, node.color_node) else {
             return;
         };
-        let ext = node.ext();
         let op = node.mask_op.unwrap_or(MaskOpType::Normal);
         match op {
             MaskOpType::KnockoutShadow => {
@@ -3253,41 +3358,7 @@ impl<'a> Drawer<'a> {
                 self.canvas.restore();
                 self.canvas.restore();
             }
-            MaskOpType::InnerShadow => {
-                // The shadow's color where the shape, moved and blurred,
-                // isn't, kept inside the shape
-                self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds));
-                super::emit::layer(self.canvas, Some(&bounds));
-                if !self.cast {
-                    let fill = ext.inner_shadow_fill.unwrap_or_default();
-                    let mut paint = Paint::new(draw::solid_color(rgba(fill), 1.0), None);
-                    paint.set_anti_alias(false);
-                    self.canvas.draw_rect(bounds, &paint);
-                    super::emit::fill_rect(self.canvas, &bounds, Color4f::new(0.5, 0.5, 0.5, 1.0));
-                } else {
-                    self.canvas.draw_rect(bounds, &Paint::new(Color4f::new(0.0, 0.0, 0.0, 1.0), None));
-                    super::emit::fill_rect(self.canvas, &bounds, Color4f::new(0.5, 0.5, 0.5, 1.0));
-                }
-                let mut out = Paint::default();
-                out.set_blend_mode(BlendMode::DstOut);
-                self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&out));
-                super::emit::layer(self.canvas, Some(&bounds));
-                self.draw(color);
-                self.canvas.restore();
-                let mut keep = Paint::default();
-                keep.set_blend_mode(BlendMode::DstIn);
-                self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&keep));
-                super::emit::layer(self.canvas, Some(&bounds));
-                if ext.inner_shadow_alpha_requires_hard_mask {
-                    self.whole = self.tree.boxed_shadow(alpha, color, &self.canvas.local_to_device_as_3x3());
-                    self.cast_with(alpha);
-                    self.whole = false;
-                } else {
-                    self.draw(alpha);
-                }
-                self.canvas.restore();
-                self.canvas.restore();
-            }
+            MaskOpType::InnerShadow => self.shadow_inside(node, alpha, color, bounds, true),
             _ => {
                 if matches!(op, MaskOpType::Unknown(_)) {
                     self.approximate("mask");
@@ -3321,12 +3392,7 @@ impl<'a> Drawer<'a> {
                 let one = !self.aa || replaces || (self.single_draw(color) && !self.tree.info(color).blends);
                 let edges = self.edges.len();
                 let cut = (self.lens.is_some() && self.aa && !self.cast && op == MaskOpType::Normal).then(|| self.tree.clip_of(alpha, false)).flatten();
-                let cut = cut.and_then(|(fill, by)| Some((self.tree.outline(fill)?, by))).map(|(outline, by)| {
-                    // A pixel further off is more of the plane
-                    let past = 4.0 / self.device_scale().max(1e-6) + outline.bounds().width().max(outline.bounds().height()) * 0.02;
-                    let instead = Path::rect(outline.bounds().with_outset((past, past)), None);
-                    Edge { outline, at: Matrix::concat(&self.canvas.local_to_device_as_3x3(), &by), instead }
-                });
+                let cut = cut.and_then(|(fill, by)| Some(self.reaching(self.tree.outline(fill)?, &by)));
                 if one && matches!(op, MaskOpType::Normal | MaskOpType::Pattern | MaskOpType::BackgroundBlur | MaskOpType::Glass) {
                     if let Some((fill, at)) = self.tree.clip_of(alpha, op == MaskOpType::Pattern) {
                         if let Some(outline) = self.tree.outline(fill) {
