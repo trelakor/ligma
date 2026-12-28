@@ -1178,6 +1178,9 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     let hooked = crate::native_renderer::hooks_tabs(app);
     #[cfg(windows)]
     if hooked {
+        if crate::native_renderer::leaves_worker_idle() {
+            builder = builder.page_script(crate::native_renderer::IDLE_WORKER_JS);
+        }
         builder = builder.page_script(crate::native_renderer::PAGE_HOOK_JS).transparent(true);
         if crate::native_renderer::lets_go_of_image_files() {
             builder = builder.page_script(crate::native_renderer::IMAGE_FILES_JS);

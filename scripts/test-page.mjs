@@ -1,5 +1,6 @@
 // What Ligma's canvas renderer runs in Figma's page, page_hook.js, page.js,
-// stats_panel.js and image_files.js, against stand-ins for the page, in node alone:
+// stats_panel.js, image_files.js and idle_worker.js, against stand-ins for the
+// page, in node alone:
 //
 //   npm run test:page
 //
@@ -8,8 +9,8 @@
 // all of a wide frame's layers at once, or work while nothing's traced or the
 // tab's hidden. Then what each frame Figma sends costs its page, by what's
 // going on, is counted. Takes another page_hook.js, page.js,
-// stats_panel.js, modules.rs and image_files.js to run instead, to compare
-// with
+// stats_panel.js, modules.rs, image_files.js and idle_worker.js to run
+// instead, to compare with
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -29,6 +30,7 @@ const pageCode = read(process.argv[3] ?? path.join(from, "page.js"));
 const statsCode = read(process.argv[4] ?? path.join(from, "stats_panel.js"));
 const modulesCode = read(process.argv[5] ?? path.join(from, "../modules.rs")).match(/const PAGE_JS: &str = r##"([\s\S]*?)"##;/)[1];
 const filesCode = read(process.argv[6] ?? path.join(from, "image_files.js"));
+const idleCode = read(process.argv[7] ?? path.join(from, "idle_worker.js"));
 
 const page = globalThis;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -137,6 +139,13 @@ Object.assign(page, {
     }
     dispatchEvent(event) {
       this.answers = [...(this.answers ?? []), event.data];
+      for (const run of [...(this.listening ?? [])]) run(event);
+    }
+    addEventListener(type, run) {
+      (this.listening ??= new Set()).add(run);
+    }
+    removeEventListener(type, run) {
+      this.listening?.delete(run);
     }
   },
   // A task for each message, where node goes through all there are in one
@@ -1016,6 +1025,115 @@ await check("frames sent by another name, or none, leave Figma's worker all it's
     Object.assign(page, { setTimeout });
     page.document.hidden = false;
   }
+});
+// A tab with idle_worker.js, whose worker answers as Figma's does: it does
+// nothing about most of what it's sent till it's set up, and throws if it's
+// told to start before. `steps` is what it was sent, by name
+const idleTab = (run, { backend = "webgpu", refuses = false, manager = true, ...how } = {}) => {
+  const steps = [];
+  let restarts = 0;
+  return anotherTab(
+    async (tab) => {
+      const { post, hook } = tab;
+      if (manager) hook.canvasWorker = { recoverFromCanvasFrameError: () => restarts++ };
+      await post("probeCapabilities", { role: "canvas" });
+      // Figma waits for its answer
+      await wait(10);
+      const [told, started] = [await post("init", { workerRole: "canvas", fonts: [], canvas: "the canvas" }), await post("start", {})];
+      return run({ ...tab, steps, told, started, restarts: () => restarts });
+    },
+    {
+      ask: false,
+      ...how,
+      start: (tab) => {
+        let setUp = false;
+        page.MessagePort.prototype.postMessage = function (message, move) {
+          const { method, id, params } = message;
+          steps.push(method);
+          tab.toWorker.push(message);
+          const reply = (result) => setTimeout(() => this.dispatchEvent({ data: { jsonrpc: "2.0", id, ...result } }), 3);
+          if (method === "probeCapabilities") reply({ result: { supported: true, backend } });
+          else if (method === "init" && refuses) reply({ error: { code: 0, message: "no memory" } });
+          else if (method === "init") reply({ result: { id: "initialized", usingWebGPU: backend === "webgpu", moved: move } }), setTimeout(() => (setUp = true), 2);
+          else if (method === "start") reply(setUp ? { result: { id: "started" } } : { error: { code: 0, message: "not set up" } });
+          else if (id != null) reply({ result: { from: "Figma's worker", params } });
+        };
+        (0, eval)(idleCode);
+      },
+    },
+  );
+};
+await check("Figma's worker isn't set up while Ligma draws, and is before anything it has to do", async () => {
+  for (const backend of ["webgpu", "webgl"])
+    await idleTab(async ({ steps, told, started, post, port, hook }) => {
+      is([told, started], [{ id: "initialized", usingWebGPU: backend === "webgpu" }, { id: "started" }], "what Figma's told");
+      const quiet = [
+        ["setColorProfiles", { canvasColorProfile: 1 }],
+        ["canvasResize", { width: 1 }],
+        ["setPageBackgrounded", { backgrounded: true }],
+        ["canvasResize", { width: 2 }],
+        ["forwardCustomEffectRuntimeRPC", { method: "reloadEffectIfChanged", codeComponentId: "1:2" }],
+        ["sendFrameActionsToRenderWorker", { frameNumber: 1 }],
+        ["flushRenderWorkerHudSamples", {}],
+      ];
+      for (const [method, params] of quiet) is(await post(method, params), {}, method);
+      // Sent with no id, as it's not to be answered
+      const answers = port.answers.length;
+      for (const at of [1, 2]) port.postMessage({ jsonrpc: "2.0", method: "forwardCustomEffectRuntimeRPC", params: { method: "updateFrameState", frameState: { at } } });
+      await post("getMemoryMetrics", {});
+      is([port.answers.length - answers, !!port.answers.at(-1).error], [1, true], "nothing to say of its memory, and no more said");
+      is([steps, hook.idleWorker.held, hook.idleWorker.woken], [["probeCapabilities"], 1, 0], "what it was sent");
+      // An export, with what's sent as it's set up
+      const sent = ["beginExportTreeAssembly", "canvasResize", "commitExportTreeAssembly"].map((method, i) => post(method, { width: 3 + i }));
+      await Promise.all(sent);
+      await wait(20);
+      is(steps.slice(1), ["init", "start", "setColorProfiles", "setPageBackgrounded", "canvasResize", "forwardCustomEffectRuntimeRPC", "beginExportTreeAssembly", "canvasResize", "commitExportTreeAssembly"], "what it was sent then");
+      is([hook.idleWorker.woken, hook.idleWorker.by, hook.idleWorker.failed], [1, "beginExportTreeAssembly", null], "why");
+      is(port.answers.slice(-3).map(({ result }) => [result.from, result.params.width]), [["Figma's worker", 3], ["Figma's worker", 4], ["Figma's worker", 5]], "its answers");
+      is((await post("setPageBackgrounded", { backgrounded: false }), steps.at(-1)), "setPageBackgrounded", "from then on");
+    }, { backend });
+});
+await check("Figma's worker is set up as it's to draw again, and gets the whole scene after", () =>
+  idleTab(async ({ steps, toWorker, send, hook }) => {
+    await send(frame({ updateMode: 0 }));
+    hook.push("/other/");
+    is(hook.replace(true), true, "drawn by Ligma");
+    await send(frame());
+    is(steps, ["probeCapabilities"], "while Ligma draws");
+    hook.push(null);
+    hook.replace(false);
+    const whole = frame({ updateMode: 0 });
+    await send(whole);
+    await wait(20);
+    is([steps.slice(1), toWorker.at(-1).params.frame === whole], [["init", "start", "sendCanvasFrameToRenderWorker"], true], "handed back");
+  }));
+await check("Figma's worker is set up as ever where it's for exports, Ligma's given up, or it isn't as expected", async () => {
+  await idleTab(async ({ steps, post, hook }) => {
+    is(steps, ["probeCapabilities", "init", "start"], "with no way to start it again");
+    is(hook.idleWorker, undefined, "counted");
+    await post("setPageBackgrounded", {});
+    is(steps.length, 4, "sent on");
+  }, { manager: false });
+  await idleTab(async ({ steps, post, hook }) => {
+    hook.canvasWorker = { recoverFromCanvasFrameError() {} };
+    const { length } = steps;
+    page.MessagePort.prototype.postMessage.call(new MessagePort(), { id: 90, method: "init", params: { workerRole: "canvas" } });
+    is(steps.length, length + 1, "one that never said what it can do");
+    const other = new MessagePort();
+    other.postMessage({ id: 91, method: "probeCapabilities", params: { role: "export" } });
+    await wait(5);
+    other.postMessage({ id: 92, method: "init", params: { workerRole: "export" } });
+    is(steps.slice(-2), ["probeCapabilities", "init"], "the one for exports");
+    await post("start", {});
+  });
+  // Set up in vain: Figma starts it again, once, and nothing's left waiting here
+  await idleTab(async ({ steps, post, restarts, hook }) => {
+    await post("convertToBitmapFromRenderTree", {});
+    await wait(20);
+    is([restarts(), hook.idleWorker.failed, steps.at(-1)], [1, "no memory", "init"], "told to start again");
+    await post("setPageBackgrounded", {});
+    is(steps.at(-1), "setPageBackgrounded", "kept no longer");
+  }, { refuses: true });
 });
 await check("a frame that can't be handed over has the whole scene sent, and Figma's renderer draws if none can for a second", async () => {
   // By the test's own clock, as a computer busy with others takes any time
