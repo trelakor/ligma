@@ -106,14 +106,21 @@ if (!browser) throw new Error("no Chromium browser found, set BROWSER to one");
 // stands in for Figma's plugin API
 const BEFORE = () => {
   const counts = (window.__counts = { on: false, by: {} });
-  const count = (what) => {
-    if (!counts.on) return;
-    // The last of Ligma's to be called, by the name each is given below
-    const script = /ligma\/([\w.]+)\.js/.exec(new Error().stack)?.[1];
-    if (!script) return;
+  // The last of Ligma's to be called, by the name each is given below
+  const caller = () => /ligma\/([\w.]+)\.js/.exec(new Error().stack)?.[1];
+  const add = (what, script) => {
+    if (!counts.on || !script) return;
     const by = (counts.by[what] ??= {});
     by[script] = (by[script] ?? 0) + 1;
   };
+  const count = (what) => counts.on && add(what, caller());
+  for (const name of ["setTimeout", "setInterval"]) {
+    const set = window[name];
+    window[name] = (run, ...rest) => {
+      const script = typeof run === "function" && caller();
+      return set.call(window, script ? (...args) => (add("timers", script), run(...args)) : run, ...rest);
+    };
+  }
   const wrap = (proto, name, what) => {
     const { value } = Object.getOwnPropertyDescriptor(proto, name);
     proto[name] = function (...args) {
@@ -198,7 +205,7 @@ const CHECKS = async () => {
     counts.on = true;
     await run();
     counts.on = false;
-    return Object.fromEntries(["searches", "smaller", "layouts", "lookups", "writes"].map((what) => [what, Object.values(counts.by[what] ?? {}).reduce((sum, n) => sum + n, 0)]));
+    return Object.fromEntries(["searches", "smaller", "layouts", "lookups", "writes", "timers"].map((what) => [what, Object.values(counts.by[what] ?? {}).reduce((sum, n) => sum + n, 0)]));
   };
   const panel = document.querySelector('[data-testid="objects-panel"]');
   const spot = document.getElementById("spot");
@@ -503,6 +510,7 @@ const CHECKS = async () => {
     did.still = await counted(() => wait(4000));
     is([did.still.lookups, did.still.layouts, did.still.writes], [0, 0, 0], "layers looked up, layouts and writes");
     ok(did.still.searches <= 4, `${did.still.searches / 4} searches a second`);
+    is(window.__counts.by.timers?.rows, undefined, "timers of rows.js");
     return `${did.still.searches / 4} searches a second`;
   });
   await check("nothing's written, looked up or measured while the view moves, and the address follows after", async () => {
@@ -518,7 +526,8 @@ const CHECKS = async () => {
     await wait(500);
     did.hidden = await counted(() => wait(2000));
     window.__hide(false);
-    is(did.hidden, { searches: 0, smaller: 0, layouts: 0, lookups: 0, writes: 0 }, "it did");
+    const { timers, ...rest } = did.hidden;
+    is(rest, { searches: 0, smaller: 0, layouts: 0, lookups: 0, writes: 0 }, "it did");
   });
   window.__edit = edit;
   window.__pan = pan;
@@ -617,11 +626,11 @@ try {
     console.log(`${error ? "FAILED" : "passed"}  ${name}${error ? `\n        ${error}` : said ? ` (${said})` : ""}`);
   }
   const wide = (value, width = 10) => String(value).padStart(width);
-  console.log(`\n${"".padEnd(28)}${["searches", "smaller", "layouts", "lookups", "writes", "ms"].map((name) => wide(name)).join("")}`);
+  console.log(`\n${"".padEnd(28)}${["searches", "smaller", "layouts", "lookups", "writes", "timers", "ms"].map((name) => wide(name)).join("")}`);
   for (const [name, title] of [["editing", "240 frames of an edit"], ["still", "4 s left alone"], ["panning", "4 s of panning"]]) {
     const counts = did[name] ?? {};
     const ms = Object.values(times[name]).reduce((sum, value) => sum + value, 0);
-    console.log(title.padEnd(28) + ["searches", "smaller", "layouts", "lookups", "writes"].map((what) => wide(counts[what] ?? "-")).join("") + wide(ms.toFixed(1)));
+    console.log(title.padEnd(28) + ["searches", "smaller", "layouts", "lookups", "writes", "timers"].map((what) => wide(counts[what] ?? "-")).join("") + wide(ms.toFixed(1)));
     const most = Object.entries(times[name]).sort((a, b) => b[1] - a[1]).slice(0, 6);
     console.log(`  ${most.map(([script, value]) => `${script} ${value.toFixed(1)}`).join(", ")}`);
   }

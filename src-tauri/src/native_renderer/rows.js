@@ -41,20 +41,34 @@
   };
   const sizes = new ResizeObserver(place);
   // The panel's scroller, found again should the panel be made anew
+  let later = 0;
   const find = () => {
-    if (document.hidden || (rows?.isConnected && scroller?.contains(rows))) return;
+    if (document.hidden || later || (rows?.isConnected && scroller?.contains(rows))) return;
     // Ligma's other scripts, dom.js among them, may come after this one
     rows = (window.__ligmaDom ?? { find: (selector) => document.querySelector(selector) }).find(ROWS);
     let found = rows?.parentElement;
     while (found && !/auto|scroll/.test(getComputedStyle(found).overflowX)) found = found.parentElement;
     sizes.disconnect();
     scroller = found ?? null;
-    if (!scroller) return;
+    if (!scroller) {
+      // Its styles may be yet to come, which nothing tells of, and looking
+      // each time the page changes would have it styled each time
+      if (rows) later = setTimeout(() => ((later = 0), find()), 1000);
+      return;
+    }
     sizes.observe(scroller);
     sizes.observe(rows);
     place();
   };
-  setInterval(find, 1000);
+  // Told as the page changes, by dom.js once it's there, and nothing's done
+  // while it doesn't
+  const watch = () => !!window.__ligmaDom?.changed(find);
+  if (!watch()) {
+    const timer = setInterval(() => {
+      if (watch()) clearInterval(timer);
+      find();
+    }, 1000);
+  }
   document.addEventListener("visibilitychange", find);
   // And again once the rows the scroll brings into view are made
   let again = 0;
