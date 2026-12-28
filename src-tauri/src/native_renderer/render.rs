@@ -833,6 +833,21 @@ fn atlas_most() -> u64 {
 /// quarter of the room
 const COARSEST_IMAGES: u32 = 4;
 
+/// The longest side of a part of the view whose images are drawn coarser where
+/// they don't fit at rest. Bigger ones are split up, as fewer are in each
+const FINEST_PART: i32 = 128;
+
+/// Whether that's why Vello couldn't draw a view
+fn past_atlas(why: &str) -> bool {
+    why.starts_with("images need") || why == "images past Vello's atlas"
+}
+
+/// The four quarters of the part of a view at (`x`, `y`), `w` by `h`
+fn quarters((x, y, w, h): (i32, i32, i32, i32)) -> [(i32, i32, i32, i32); 4] {
+    let (left, top) = (w - w / 2, h - h / 2);
+    [(x, y, left, top), (x + left, y, w - left, top), (x, y + top, left, h - top), (x + left, y + top, w - left, h - top)]
+}
+
 /// How long views are drawn in tiles after one was too big for Vello's
 /// buffers
 const TOO_BIG_FOR: Duration = Duration::from_secs(3);
@@ -2044,6 +2059,10 @@ struct Coarse {
     /// The room all of the tiles drawn with it took at those: Vello's atlas's
     /// pixels, and rows of blurs
     took: (u64, i32),
+    /// The parts of the tile yet to be drawn again as fine as fits, in its
+    /// pixels, and what came out coarser even so in those that were. None
+    /// where none was yet
+    finer: Option<Box<(Vec<skia_safe::IRect>, Coarse)>>,
 }
 
 /// One of `DrawnTiles`, with what came since it was drawn
@@ -2518,6 +2537,9 @@ pub struct Painter {
     part: Option<(Vec<skia_safe::IRect>, Vec<Rect>)>,
     /// The room it all would take, of a tile drawn in part, see `Coarse`
     part_of: (u64, i32),
+    /// The next view's images are drawn as fine as they're wanted, however
+    /// coarse the last came out, and only one of up to `FINEST_PART` coarser
+    finest: bool,
     /// Where the last view drawn came out coarser, in its pixels, by how
     /// much, and the room it took
     coarse: (Vec<vello::kurbo::Rect>, (u32, u32), (u64, i32)),
@@ -2958,6 +2980,7 @@ impl Painter {
             part: None,
             page_drawn: Default::default(),
             part_of: (0, 0),
+            finest: false,
             coarse: Default::default(),
             #[cfg(test)]
             images_drew: Vec::new(),
@@ -4281,11 +4304,20 @@ impl Painter {
         let mut cant = String::new();
         let mut drawn = None;
         for _ in 0..8 {
+            // Each as fine as fits, whatever was drawn before it
+            self.finest = true;
             let rendered = self.vello_render(ox + x, oy + y, phase, w, h, px, reach, None, false, None);
+            self.finest = false;
             let (out, counts) = match rendered {
                 Ok((out, counts, ..)) => (out, counts),
                 Err(why) if why == UNFINISHED => {
                     self.slice = None;
+                    return Some(Some(Duration::ZERO));
+                }
+                Err(why) if past_atlas(&why) && w.max(h) > FINEST_PART => {
+                    self.slice = None;
+                    let chunked = self.chunked.as_mut()?;
+                    chunked.parts.splice(chunked.next..=chunked.next, quarters((x, y, w, h)));
                     return Some(Some(Duration::ZERO));
                 }
                 Err(why) => {
@@ -4708,6 +4740,9 @@ impl Painter {
         if let Some(next) = self.fill_again(here.iter().chain(&far).chain(&levels)) {
             return Some(next);
         }
+        if let Some(next) = self.finer_again(here.iter().chain(&far).chain(&levels)) {
+            return Some(next);
+        }
         if left_out {
             return Some(IMAGES_QUIET.saturating_sub(self.image_came_at.elapsed()).max(Duration::from_millis(1)));
         }
@@ -4756,6 +4791,46 @@ impl Painter {
             cant.trying = true;
         }
         self.vello_or_skia(&[key], true);
+        self.dirty = true;
+        Some(Duration::ZERO)
+    }
+
+    /// Has a part of the first of `keys` drawn again that images came out
+    /// coarser in than they're wanted, as fine as they are, split up where
+    /// they don't fit. Returns when to go on, if there's any. Each part's drawn
+    /// once, so where they don't fit even so they're left coarser
+    fn finer_again<'a>(&mut self, mut keys: impl Iterator<Item = &'a TileKey>) -> Option<Duration> {
+        let left = |tile: &Tile| !tile.stale && !tile.draft && tile.vello && tile.exact && tile.coarse.by.0 > 0 && tile.coarse.finer.as_ref().is_none_or(|finer| !finer.0.is_empty());
+        let key = *keys.find(|key| self.tiles.get(key).is_some_and(left))?;
+        let wait = PAN_STILL.saturating_sub(self.moved.elapsed().min(self.since_edit())).max(LEVELS_QUIET.saturating_sub(self.image_came_at.elapsed()));
+        if !wait.is_zero() {
+            return Some(wait);
+        }
+        if !self.drawn_tiles.is_empty() {
+            return Some(UNCHECKED_LOOK);
+        }
+        let mut coarse = self.tiles.get(&key)?.coarse.clone();
+        let (mut parts, still) = *coarse.finer.take().unwrap_or_else(|| Box::new((vec![skia_safe::IRect::from_wh(TILE, TILE)], Coarse::default())));
+        let part = parts.pop()?;
+        let px = key.px();
+        let corner = (key.x * TILE, key.y * TILE);
+        let shows = |part: &skia_safe::IRect| {
+            let area = Rect::from_xywh((corner.0 + part.left) as f32 / px, (corner.1 + part.top) as f32 / px, part.width() as f32 / px, part.height() as f32 / px);
+            coarse.at.iter().any(|at| Rect::intersects2(at, &area))
+        };
+        self.finest = true;
+        let drawn = self.draw_part(key, part, Some((&coarse, parts.clone(), still.clone())));
+        self.finest = false;
+        if let Err(why) = &drawn {
+            if past_atlas(why) && part.width() > FINEST_PART {
+                let of = quarters((part.left, part.top, part.width(), part.height())).map(|(x, y, w, h)| skia_safe::IRect::from_xywh(x, y, w, h));
+                parts.extend(of.into_iter().rev().filter(shows));
+            } else {
+                trace(|| format!("  finer part of tile {},{} px={px:.4} can't: {why}", key.x, key.y));
+            }
+        }
+        // Not tried again should it turn out Vello couldn't draw it
+        self.tiles.get_mut(&key)?.coarse.finer = Some(Box::new((parts, still)));
         self.dirty = true;
         Some(Duration::ZERO)
     }
@@ -4985,6 +5060,24 @@ impl Painter {
         if part.width() as i64 * part.height() as i64 * 4 > (TILE * TILE) as i64 {
             return None;
         }
+        if let Err(why) = self.draw_part(key, part, None) {
+            return Some(Err((key, why)));
+        }
+        #[cfg(test)]
+        for (count, more) in DRAWN_AGAIN.iter().zip([1, part.width() * part.height()]) {
+            count.fetch_add(more as usize, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.verify_patched(&[key], (x0, y0, TILE, TILE), &[part]);
+        Some(Ok(()))
+    }
+
+    /// Draws `part` of tile `key`, in its pixels, over a copy of it as it was.
+    /// As fine as fits, what came out coarser before, the parts still left to
+    /// draw so, and what came out coarser in those before are `finer`
+    fn draw_part(&mut self, key: TileKey, part: skia_safe::IRect, finer: Option<(&Coarse, Vec<skia_safe::IRect>, Coarse)>) -> Result<(), String> {
+        let tile = self.tiles.get(&key).ok_or("no tile")?;
+        let px = key.px();
+        let (x0, y0) = (key.x * TILE, key.y * TILE);
         let (old, counts, resized) = (tile.image.clone(), tile.counts, tile.resized.clone());
         let started = Instant::now();
         let (left, top) = (x0 + part.left, y0 + part.top);
@@ -5007,8 +5100,18 @@ impl Painter {
             drop(surface);
             let _ = self.gpu.context.flush_and_submit();
             let stats = format!("patched {}x{} at {},{} {stats}", part.width(), part.height(), part.left, part.top);
+            let coarse = match finer {
+                None => self.coarse_in(&key, (left, top), None),
+                Some((was, parts, still)) => {
+                    let still = self.coarse_in(&key, (left, top), Some(&still));
+                    match parts.is_empty() {
+                        true => Coarse { finer: Some(Box::default()), ..still },
+                        false => Coarse { finer: Some(Box::new((parts, still))), ..was.clone() },
+                    }
+                }
+            };
             let tile = DrawnTile {
-                coarse: self.coarse_in(&key, (left, top), None),
+                coarse,
                 #[cfg(test)]
                 drew: self.drew_in(&key, (left, top), Some(&vec![skia_safe::IRect::from_wh(part.width(), part.height())]), &resized),
                 resized,
@@ -5016,16 +5119,8 @@ impl Painter {
             };
             Ok(DrawnTiles { tiles: vec![tile], first: key, renders: 0, fence: self.gpu.signal(), exact: true, counts, stats, started, submitted: started.elapsed(), span: (key.x, key.y, 1, 1) })
         });
-        match drawn {
-            Ok(drawn) => self.await_check(drawn),
-            Err(why) => return Some(Err((key, why))),
-        }
-        #[cfg(test)]
-        for (count, more) in DRAWN_AGAIN.iter().zip([1, part.width() * part.height()]) {
-            count.fetch_add(more as usize, std::sync::atomic::Ordering::Relaxed);
-        }
-        self.verify_patched(&[key], (x0, y0, TILE, TILE), &[part]);
-        Some(Ok(()))
+        self.await_check(drawn?);
+        Ok(())
     }
 
     /// What to draw again of tile `key`, in its pixels, on the grid of
@@ -5053,7 +5148,7 @@ impl Painter {
     /// `corner`, and what's kept of it that did, `kept`
     fn coarse_in(&self, key: &TileKey, corner: (i32, i32), kept: Option<&Coarse>) -> Coarse {
         let (places, by, took) = &self.coarse;
-        let mut coarse = kept.cloned().unwrap_or_default();
+        let mut coarse = Coarse { finer: None, ..kept.cloned().unwrap_or_default() };
         let (px, area) = (key.px(), key.area());
         for place in places {
             let mut at = Rect::from_ltrb((place.x0 as f32 + corner.0 as f32) / px, (place.y0 as f32 + corner.1 as f32) / px, (place.x1 as f32 + corner.0 as f32) / px, (place.y1 as f32 + corner.1 as f32) / px);
@@ -5629,7 +5724,8 @@ impl Painter {
     /// drawn to begin with. One that fit, or like none before, starts as the
     /// last did
     fn coarser_for(&self, like: (i32, bool, u32)) -> (u32, u32) {
-        self.coarser_at.get(&like).copied().unwrap_or((self.image_coarser, self.blur_coarser))
+        let last = self.coarser_at.get(&like).copied().unwrap_or((self.image_coarser, self.blur_coarser));
+        if self.finest { (0, last.1) } else { last }
     }
 
     /// As `vello_view_once`, handing back Vello's own target, unpremultiplied
@@ -5653,7 +5749,9 @@ impl Painter {
             #[cfg(test)]
             DRAWN_IN_TEST[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match self.vello_render_at(left, top, phase, w, h, px, reach, budget, copy, kept) {
-                Err(why) if (why.starts_with("images need") || why == "images past Vello's atlas") && self.image_coarser < COARSEST_IMAGES => {
+                // For it to be split up
+                Err(why) if past_atlas(&why) && self.finest && w.max(h) > FINEST_PART => return Err(why),
+                Err(why) if past_atlas(&why) && self.image_coarser < COARSEST_IMAGES => {
                     self.image_coarser += 1;
                     trace(|| format!("  images a level coarser, {} in all, as {why}", self.image_coarser));
                 }

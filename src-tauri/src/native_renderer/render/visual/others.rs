@@ -345,6 +345,41 @@ fn photos_past_the_room_go_a_few_at_a_time() {
     }
 }
 
+/// More photos than fit Vello's atlas are drawn as fine as the view asks for at
+/// rest, a part of it at a time, as where there's room for them all. Those
+/// that never fit are left coarser, with nothing drawn for them again
+#[test]
+fn photos_are_as_fine_as_fits() {
+    let test = "others::photos_are_as_fine_as_fits";
+    let most = &super::super::ATLAS_IN_TEST[0];
+    let room = most.load(Ordering::Relaxed);
+    let mut cards = Cards::new();
+    let group = cards.group(400, 0, GRAY, 0);
+    cards.show(&[group]);
+    for (what, part) in [("on whole pixels", 0.0), ("between pixels", 0.4)] {
+        // A quarter of them in each of four tiles
+        let look = Look::new(-10.0, -10.0, 1.07, (1060, 1060)).on_pixels().moved(part, part);
+        let at = |room: u64| {
+            super::close();
+            most.store(room, Ordering::Relaxed);
+            let mut stage = Stage::open(&cards.fixture, true, None);
+            stage.tab("photos").send(&cards.page.clone().whole(), |header| look.put(header));
+            let shown = stage.still();
+            let drawn = || super::super::DRAWN_IN_TEST[0].load(Ordering::Relaxed);
+            let before = drawn();
+            std::thread::sleep(Duration::from_millis(1500));
+            (shown, drawn() - before)
+        };
+        let (all, tight, past) = (at(8192 * 8192), at(12 << 20), at(1 << 18));
+        most.store(room, Ordering::Relaxed);
+        println!("{test} {what}: with room for a few {}, {} drawn at rest past it", past.0.apart(&all.0, 16), past.1);
+        check(test, &tight.0, &format!("with room for all {what}"), &all.0, &SQUARES);
+        if past.1 > 0 {
+            fail(test, &[], &format!("{} views were drawn at rest {what}", past.1));
+        }
+    }
+}
+
 /// After hundreds of edits here and there, as the view rests, pans and zooms,
 /// it's as opened like that, and holds no more than after some
 #[test]
