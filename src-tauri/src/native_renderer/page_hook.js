@@ -2362,6 +2362,29 @@ onmessage = async (event) => {
       hook.images.there++;
     };
     let astray = 0;
+    // Whether Figma draws its canvas in the page, as with its threaded
+    // renderer gone, or failed to start: it's then for that canvas that it
+    // decodes images and makes their textures, so they're left as they are.
+    // A canvas its worker draws can't have a context in the page
+    const contexts = new Set();
+    const canvases = window.HTMLCanvasElement?.prototype;
+    const getContext = canvases?.getContext;
+    if (getContext)
+      canvases.getContext = function (kind) {
+        const context = getContext.apply(this, arguments);
+        if (context && !hook.frames && /^webg/.test(kind)) contexts.add(new WeakRef(this));
+        return context;
+      };
+    const drawsItself = () => {
+      if (hook.frames) return false;
+      for (const ref of contexts) {
+        const canvas = ref.deref();
+        if (!canvas?.isConnected || !canvas.closest(".gpu-view-content")) continue;
+        worker(true);
+        return true;
+      }
+      return false;
+    };
     // Whether a bitmap's smaller than its image, which Figma's worker, drawing
     // the canvas, can't be given
     hook.isSmall = (bitmap) => lesser.has(bitmap);
@@ -2390,7 +2413,7 @@ onmessage = async (event) => {
         const [, mostWide, mostHigh, bitmaps, capped] = rest;
         const cap = capped ? hook.mostAcross?.() : 0;
         const within = (most) => (cap > 0 ? (most > 0 ? Math.min(most, cap) : cap) : most);
-        const mark = !hook.toWorker && bitmaps && cap !== undefined ? { token: ++tokens, most: [within(mostWide), within(mostHigh)], long: !!capped } : null;
+        const mark = !drawsItself() && !hook.toWorker && bitmaps && cap !== undefined ? { token: ++tokens, most: [within(mostWide), within(mostHigh)], long: !!capped } : null;
         asking = mark;
         marked = false;
         let decoded;
@@ -2585,7 +2608,8 @@ onmessage = async (event) => {
         (descriptor.sampleCount ?? 1) === 1 &&
         (descriptor.dimension ?? "2d") === "2d" &&
         /^(rgba8unorm|bgra8unorm)(-srgb)?$/.test(descriptor.format) &&
-        !descriptor.viewFormats?.length && { width, height }
+        !descriptor.viewFormats?.length &&
+        !drawsItself() && { width, height }
       );
     };
     GPUDevice.prototype.createTexture = function (descriptor) {

@@ -780,6 +780,28 @@ const CHECKS = async () => {
       hook.toWorker = false;
     }
   });
+  await check("where Figma draws its canvas in the page itself, images are left as it decodes and draws them", async () => {
+    const held = document.createElement("div");
+    const canvas = document.createElement("canvas");
+    // Others it draws on, for thumbnails, say nothing of it
+    ok(document.createElement("canvas").getContext("webgl2") && canvas.getContext("webgpu"), "no contexts");
+    is(real((await decode(await picture(1500, 900))).bitmap)[0], 1024, "pixels of one before it's on the page");
+    held.className = "gpu-view-content";
+    held.append(canvas);
+    document.body.append(held);
+    const deferred = hook.images.deferred;
+    try {
+      const file = await picture(1500, 900);
+      const { bitmap } = await decode(file);
+      is(real(bitmap), [1500, 900], "its pixels");
+      is(apart(await readTexture(textured(bitmap), 1500, 900), await texturedWhole(await wholeOf(file))), 0, "apart from the whole");
+      is([hook.images.deferred - deferred, hook.toWorker], [0, true], "kept to draw later, and all handed over");
+    } finally {
+      held.remove();
+      hook.toWorker = false;
+    }
+    is([real((await decode(await picture(1500, 900))).bitmap)[0], canvas.width > 0], [1024, true], "pixels of one once it's off the page");
+  });
   await check("images Figma gave up on don't pile up", async () => {
     const files = await Promise.all([1, 2, 3].map(() => picture(1500, 900)));
     const closed = [];
