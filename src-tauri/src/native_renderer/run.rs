@@ -229,6 +229,53 @@ const SLOT_BYTES: usize = 512 << 10;
 /// Longer than any image Figma takes
 const BODY_MOST: usize = 1 << 30;
 
+/// Takes what tab `tab`'s page hands over as `key`, or answers what it asks.
+/// `share` shares memory for image files with it
+fn handed(tab: &str, key: &str, body: Vec<u8>, share: impl FnOnce()) -> Answer {
+    if let Some(family) = key.strip_prefix("font-") {
+        // Figma's interface font, for the overlay
+        if let Err(error) = super::overlay::add_font(family, &body) {
+            log::warn!("native renderer: Figma's font {family} couldn't be read: {error}");
+        }
+    } else if key == "schema" {
+        use_schema(&body);
+    } else if key == "sample" {
+        frames().sample(tab, body);
+    } else if key == "wake" {
+        wake_reader(tab);
+    } else if key == "failed" {
+        log::warn!("native renderer: {tab} can't hand over frames: {}", String::from_utf8_lossy(&body[..body.len().min(200)]));
+        frames().failed.lock().unwrap().push(tab.to_string());
+        frames().tell();
+    } else if key == "octaves" {
+        frames().seeded.lock().unwrap().push(body);
+        frames().tell();
+    } else if let Some(asked) = key.strip_prefix("file-") {
+        return image_files::read(tab, asked, |number| crate::webview2::shared_with(tab, image_files::PART_BYTES, number));
+    } else if key == "files" {
+        return image_files::ask(tab, &body, spilled, share);
+    } else if key.starts_with('f') {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| super::render::trace(|| "frames come over HTTP, not shared memory".into()));
+        frames().put(tab, body);
+        let_go_if_off();
+    } else if let Some((number, part)) = key.strip_prefix("part-").and_then(|part| part.split_once('-')) {
+        // Only what's written to the memory as it was last shared
+        let shared = number.parse().ok().and_then(|number| crate::webview2::shared_with(tab, IMAGE_BYTES, number));
+        let Some(shared) = shared else { return Answer::Refused };
+        // The page writes nothing more to the slot till this is
+        // answered, and this is the main thread, the only one
+        // that lets go of the memory
+        let put = pushed().put_part(part, unsafe { std::slice::from_raw_parts(shared.ptr, shared.len) });
+        let_go_if_off();
+        return if put { Answer::Taken } else { Answer::Refused };
+    } else {
+        pushed().put(key, body);
+        let_go_if_off();
+    }
+    Answer::Taken
+}
+
 /// Has tab `webview` hand over what page.js reads as it's done, from now
 /// on and after it loads again. False if it can't
 fn start_pushing(webview: &Webview) -> bool {
@@ -247,58 +294,17 @@ fn start_pushing(webview: &Webview) -> bool {
             webview,
             prefix,
             move |key, body| {
-                if let Some(family) = key.strip_prefix("font-") {
-                    // Figma's interface font, for the overlay
-                    if let Err(error) = super::overlay::add_font(family, &body) {
-                        log::warn!("native renderer: Figma's font {family} couldn't be read: {error}");
-                    }
-                } else if key == "schema" {
-                    use_schema(&body);
-                } else if key == "sample" {
-                    frames().sample(&tab, body);
-                } else if key == "wake" {
-                    wake_reader(&tab);
-                } else if key == "failed" {
-                    log::warn!("native renderer: {tab} can't hand over frames: {}", String::from_utf8_lossy(&body[..body.len().min(200)]));
-                    frames().failed.lock().unwrap().push(tab.clone());
-                    frames().tell();
-                } else if key == "octaves" {
-                    frames().seeded.lock().unwrap().push(body);
-                    frames().tell();
-                } else if key.starts_with('f') {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| super::render::trace(|| "frames come over HTTP, not shared memory".into()));
-                    frames().put(&tab, body);
-                    let_go_if_off();
-                } else if let Some((number, part)) = key.strip_prefix("part-").and_then(|part| part.split_once('-')) {
-                    // Only what's written to the memory as it was last shared
-                    let shared = number.parse().ok().and_then(|number| crate::webview2::shared_with(&tab, IMAGE_BYTES, number));
-                    let Some(shared) = shared else { return Answer::Refused };
-                    // The page writes nothing more to the slot till this is
-                    // answered, and this is the main thread, the only one
-                    // that lets go of the memory
-                    let put = pushed().put_part(part, unsafe { std::slice::from_raw_parts(shared.ptr, shared.len) });
-                    let_go_if_off();
-                    return if put { Answer::Taken } else { Answer::Refused };
-                } else if let Some(asked) = key.strip_prefix("file-") {
-                    return image_files::read(&tab, asked, |number| crate::webview2::shared_with(&tab, image_files::PART_BYTES, number));
-                } else if key == "files" {
-                    return image_files::ask(&tab, &body, spilled, || {
-                        // Once the main thread's done with this, which may be
-                        // in the middle of making a tab
-                        let (app, tab) = (app.clone(), tab.clone());
-                        std::thread::spawn(move || {
-                            crate::webview2::unshare_closed(&app, image_files::PART_BYTES);
-                            if let Some(webview) = app.get_webview(&tab) {
-                                crate::webview2::share(&webview, image_files::PART_BYTES, "ligmaFiles", |_| {});
-                            }
-                        });
+                handed(&tab, key, body, || {
+                    // Once the main thread's done with this, which may be in
+                    // the middle of making a tab
+                    let (app, tab) = (app.clone(), tab.clone());
+                    std::thread::spawn(move || {
+                        crate::webview2::unshare_closed(&app, image_files::PART_BYTES);
+                        if let Some(webview) = app.get_webview(&tab) {
+                            crate::webview2::share(&webview, image_files::PART_BYTES, "ligmaFiles", |_| {});
+                        }
                     });
-                } else {
-                    pushed().put(key, body);
-                    let_go_if_off();
-                }
-                Answer::Taken
+                })
             },
             move |added| {
                 // Kept as it's set up, not as it's waited for, so one set up
@@ -3411,6 +3417,16 @@ mod ring {
             open_at_last(open, |ms| waited.push(ms));
             assert_eq!((asked, waited), (waits.len() + 1, waits));
         }
+    }
+
+    /// What asks for image files isn't taken for a frame, as their keys start
+    /// alike
+    #[test]
+    fn a_page_asking_for_files_is_answered() {
+        let files = br#"{ "page": "1", "files": {} }"#;
+        assert!(matches!(handed("asks", "files", files.to_vec(), || {}), Answer::Bytes(none) if none == b"[]"));
+        assert!(matches!(handed("asks", "file-none", vec![], || {}), Answer::Refused));
+        assert!(matches!(handed("asks", "fx1y2z3-1", vec![], || {}), Answer::Taken));
     }
 
     /// One that couldn't start leaves another started meanwhile alone
