@@ -182,10 +182,6 @@ pub enum Msg {
     /// Draw the scene over `bounds`, `size` pixels a side, over the page's
     /// color, and hand back its pixels, RGBA with straight alpha
     Sample { bounds: Rect, size: u32, reply: Box<dyn FnOnce(Option<Vec<u8>>) + Send> },
-    /// Draw each view as the window would, offscreen at the size of
-    /// Figma's canvas, and send back each frame's time in ms, cold (no
-    /// tiles kept) and then warm
-    Replay { views: Vec<View>, reply: Sender<Vec<(f64, f64)>> },
     /// Dev tools: draw views offscreen as a whole view is drawn, without
     /// touching what's drawn or shown, and send back where the time went
     /// (see `Painter::probe`)
@@ -1921,9 +1917,6 @@ const MAX_MARGIN: i32 = 256;
 /// different there, but cost 16 times as much, which with big blurs is
 /// hundreds of milliseconds a tile
 const SUPERSAMPLE_UNTIL: f32 = 2.0;
-/// Time to spend per frame drawing tiles not ready yet, so a newly shown
-/// part of the page fills in over a few frames rather than stalling one
-const BUILD_BUDGET: Duration = Duration::from_millis(10);
 /// Frames a quick tile of another zoom is kept after it was last shown
 const PASSING: u64 = 30;
 /// Picture levels from this on are exact zooms, in steps of 1/EXACT_STEPS
@@ -8210,11 +8203,6 @@ impl Painter {
             Msg::Probe { spec, reply } => {
                 let _ = reply.send(self.probe(&spec));
             }
-            Msg::Replay { views, reply } => {
-                let _ = reply.send(self.replay(views));
-                self.release();
-                self.dirty = true;
-            }
             Msg::Rasters(on) => {
                 self.rasters_off = !on;
                 self.clear_rasters();
@@ -12165,27 +12153,26 @@ impl Painter {
         }
     }
 
-    /// Draws `view` onto `target`, `width` by `height` pixels, drawing the
-    /// tiles it's missing within `budget`. Returns what's drawn and whether
-    /// tiles are still missing
-    fn compose(&mut self, target: &mut Surface, view: &View, budget: Option<Duration>, settled: bool) -> (Counts, Option<String>, bool) {
+    /// Draws `view` onto `target`, for the dev tools and where Vello can't,
+    /// with the tiles it's missing drawn first
+    fn compose(&mut self, target: &mut Surface, view: &View) {
         let size = (target.width() as u32, target.height() as u32);
         if let Some(color) = view.outline() {
             target.canvas().clear(color);
-            return (Counts::default(), None, false);
+            return;
         }
         let (drawn, preview, width, height) = view.drawn(size);
         if !preview {
-            return self.compose_at(target, view, budget, settled);
+            return self.compose_at(target, view);
         }
         // A pixel preview: the view drawn at its pixels from the one the
         // corner is in, then magnified, each pixel a square
         let (cx, cy) = ((view.x * drawn as f64).floor(), (view.y * drawn as f64).floor());
         let small = View { x: cx / drawn as f64, y: cy / drawn as f64, w: width as f64 / drawn as f64, h: height as f64 / drawn as f64, preview: 0.0, ..view.clone() };
         let Some(mut surface) = self.gpu.surface(width, height, 1) else {
-            return (Counts::default(), None, true);
+            return;
         };
-        let result = self.compose_at(&mut surface, &small, budget, settled);
+        self.compose_at(&mut surface, &small);
         let px = view.px(size.0);
         let scale = px / drawn;
         let image = surface.image_snapshot();
@@ -12198,11 +12185,10 @@ impl Painter {
         if view.grid {
             self.pixel_grid(canvas, (view.x * px as f64, view.y * px as f64), px, size.0 as i32, size.1 as i32);
         }
-        result
     }
 
     /// `compose` at the window's own pixels
-    fn compose_at(&mut self, target: &mut Surface, view: &View, budget: Option<Duration>, settled: bool) -> (Counts, Option<String>, bool) {
+    fn compose_at(&mut self, target: &mut Surface, view: &View) {
         let _span = super::span::span("compose at");
         self.check();
         self.frame += 1;
@@ -12225,49 +12211,16 @@ impl Painter {
             let db = (b.x as f32 + 0.5 - mx).powi(2) + (b.y as f32 + 0.5 - my).powi(2);
             da.total_cmp(&db)
         });
-        let start = Instant::now();
-        let mut pending = false;
-        // Renders off screen want the finished look straight away
-        let at_once = budget.is_none();
-        // Missing tiles first, then out of date ones, which show meanwhile,
-        // drawn quickly so the view fills even while it moves. Once it has
-        // been still a moment, quick tiles are drawn again exactly, one a
-        // frame, as each takes a while
-        // While the zoom changes, tiles of it are of no use a frame later, so
-        // the view is drawn straight from the pictures instead
-        let zooming = !at_once && !settled;
-        let mut order: Vec<(TileKey, bool)> =
-            needed.iter().copied().filter(|key| !zooming && !self.tiles.contains_key(key)).map(|key| (key, at_once)).collect();
-        // An out of date tile still shows, so it's drawn again as well as
-        // it was, rather than quickly, which would blur it a while
-        order.extend(
-            needed.iter().copied().filter_map(|key| self.tiles.get(&key).filter(|tile| !zooming && tile.stale).map(|tile| (key, at_once || tile.exact))),
-        );
-        let rough: Vec<TileKey> =
-            needed.iter().copied().filter(|key| self.tiles.get(key).is_some_and(|tile| !tile.stale && !tile.exact)).collect();
-        if !rough.is_empty() {
-            pending = true;
-            if settled && self.moved.elapsed() >= REFINE_AFTER {
-                order.push((rough[0], true));
-            }
+        // Missing tiles first, then out of date ones, and one drawn quickly
+        // while the view moved
+        let mut order: Vec<TileKey> = needed.iter().copied().filter(|key| !self.tiles.contains_key(key)).collect();
+        order.extend(needed.iter().copied().filter(|key| self.tiles.get(key).is_some_and(|tile| tile.stale)));
+        if self.moved.elapsed() >= REFINE_AFTER {
+            order.extend(needed.iter().copied().find(|key| self.tiles.get(key).is_some_and(|tile| !tile.stale && !tile.exact)));
         }
-        let mut behind = false;
-        // Exact tiles take the GPU a while, so one a frame at most
-        let mut exact_drawn = false;
-        for (key, exact) in order {
-            if budget.is_some_and(|budget| start.elapsed() >= budget) || (exact && !at_once && (behind || exact_drawn)) {
-                pending = true;
-                behind = true;
-                continue;
-            }
-            if let Some(tile) = self.draw_tile(key, exact, false) {
+        for key in order {
+            if let Some(tile) = self.draw_tile(key, true, false) {
                 self.put_tile(key, tile);
-            }
-            exact_drawn |= exact && !at_once;
-            // The budget is of time the GPU takes too, as that's most of a
-            // tile's cost, so it waits for each before drawing another
-            if !at_once {
-                let _ = self.gpu.context.flush_submit_and_sync_cpu();
             }
         }
         let checker = self.checker((view.x * px as f64, view.y * px as f64), px, view.zoom);
@@ -12276,12 +12229,10 @@ impl Painter {
         if let Some(checker) = &checker {
             canvas.draw_paint(checker);
         }
-        // Where this zoom's tiles aren't ready, the pictures are played
-        // straight onto the view at this zoom, as Figma draws every frame,
-        // rather than stretching tiles of another zoom, which blurs
+        // Where a tile couldn't be drawn, the pictures are played straight
+        // onto the view at this zoom
         let missing: Vec<TileKey> = needed.iter().copied().filter(|key| !self.tiles.contains_key(key)).collect();
         let live_start = Instant::now();
-        let mut live = Counts::default();
         if !missing.is_empty() {
             let mut holes = skia_safe::Region::new();
             for key in &missing {
@@ -12302,7 +12253,6 @@ impl Painter {
                 }
                 let level = self.level(&self.units[unit], px, false);
                 if let Some(recorded) = self.picture(unit, level, true) {
-                    live += recorded.counts;
                     pictures.push(recorded.picture.clone());
                 }
             }
@@ -12337,12 +12287,10 @@ impl Painter {
             }
             trace(|| format!("  live holes={} pictures={} margin={margin} {:.1}ms", missing.len(), pictures.len(), live_start.elapsed().as_secs_f64() * 1000.0));
         }
-        let mut counts = live;
         let frame = self.frame;
         for key in &needed {
             if let Some(tile) = self.tiles.get_mut(key) {
                 tile.used = frame;
-                counts += tile.counts;
                 let at = ((key.x * TILE - ox) as f32, (key.y * TILE - oy) as f32);
                 canvas.draw_image(&tile.image, at, None);
             }
@@ -12350,16 +12298,7 @@ impl Painter {
         if view.grid {
             self.pixel_grid(canvas, (view.x * px as f64, view.y * px as f64), px, width, height);
         }
-        // The approximate reason of a unit in view, if any
-        let view_area = Rect::from_xywh(view.x as f32, view.y as f32, width as f32 / px, height as f32 / px);
-        let aa = self.supersample(px) < 4;
-        let reason = self
-            .units
-            .iter()
-            .filter(|unit| Rect::intersects2(&unit.bounds, &view_area))
-            .find_map(|unit| self.pictures.get(&(unit.slot, unit.section, self.level(unit, px, true), aa)).and_then(|recorded| recorded.reason.clone()));
         self.evict(pxb, coarse(px).to_bits());
-        (counts, reason, pending || !missing.is_empty())
     }
 
     /// Keeps the most recently shown tiles. Quick tiles of zooms passed
@@ -12549,7 +12488,7 @@ impl Painter {
     fn render_view(&mut self, view: &View, width: u32, height: u32) -> Option<(Vec<u8>, usize)> {
         let _span = super::span::span("render view");
         let mut target = self.gpu.surface(width as i32, height as i32, 1)?;
-        self.compose(&mut target, view, None, true);
+        self.compose(&mut target, view);
         let px = (width as f64 / view.w) as f32;
         let aa = self.supersample(px) < 4;
         let area = Rect::from_xywh(view.x as f32, view.y as f32, view.w as f32, view.h as f32);
@@ -12793,7 +12732,7 @@ impl Painter {
                 let px = layer.px as f64;
                 let at = View { x: layer.x as f64 / px, y: layer.y as f64 / px, w: width as f64 / px, h: height as f64 / px, preview: 0.0, ..view.clone() };
                 target.canvas().clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
-                self.compose_at(&mut target, &at, None, true);
+                self.compose_at(&mut target, &at);
                 let mut drawn = vec![0u8; (width * height * 4) as usize];
                 let read = target.canvas().read_pixels(&info, &mut drawn, (width * 4) as usize, (0, 0));
                 if pass == 0 {
@@ -12832,7 +12771,7 @@ impl Painter {
         self.clear_rasters();
         self.kit.forget_patterns(None);
         let mut target = self.gpu.surface(width as i32, height as i32, 1)?;
-        self.compose(&mut target, &view, None, true);
+        self.compose(&mut target, &view);
         let info = ImageInfo::new((width as i32, height as i32), ColorType::RGBA8888, AlphaType::Unpremul, None);
         let mut fresh = vec![0u8; (width * height * 4) as usize];
         if !target.canvas().read_pixels(&info, &mut fresh, (width * 4) as usize, (0, 0)) {
@@ -13104,37 +13043,6 @@ impl Painter {
             ));
         }
         out.join("\n")
-    }
-
-    fn replay(&mut self, views: Vec<View>) -> Vec<(f64, f64)> {
-        let Some(first) = views.first() else {
-            return Vec::new();
-        };
-        let width = (first.cw * first.dpr).round().max(1.0) as i32;
-        let height = (first.ch * first.dpr).round().max(1.0) as i32;
-        let Some(mut target) = self.gpu.surface(width, height, 1) else {
-            return Vec::new();
-        };
-        let time = |painter: &mut Self, target: &mut Surface| -> Vec<f64> {
-            let mut last_px = 0.0;
-            views
-                .iter()
-                .map(|view| {
-                    let px = (width as f64 / view.w) as f32;
-                    // As in the window: tiles at a new zoom only once it stops
-                    let settled = px == last_px;
-                    last_px = px;
-                    let start = Instant::now();
-                    painter.compose(target, view, Some(BUILD_BUDGET), settled);
-                    let _ = painter.gpu.context.flush_and_submit_surface(target, Some(SyncCpu::Yes));
-                    start.elapsed().as_secs_f64() * 1000.0
-                })
-                .collect()
-        };
-        self.clear_tiles();
-        let cold = time(self, &mut target);
-        let warm = time(self, &mut target);
-        cold.into_iter().zip(warm).collect()
     }
 }
 

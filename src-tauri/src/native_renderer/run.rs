@@ -1,6 +1,5 @@
 //! Runs the native renderer: its window, the threads that keep the scene and
-//! viewport in step with the Figma tab, and the dev-only parity harness and
-//! benchmark
+//! viewport in step with the Figma tab, and the dev tools
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -23,7 +22,7 @@ use super::render::{Gpu, Msg, Offscreen, Painter, Request, View};
 use super::rest::{Nudge, Resting, LULL, TICKS};
 use super::scene::{Batch, Begin, Changes, Scene};
 use super::uploads::Uploads;
-use super::{percentile, stats, OVERLAY, WINDOW};
+use super::{stats, OVERLAY, WINDOW};
 
 const PAGE_JS: &str = include_str!("page.js");
 
@@ -40,14 +39,8 @@ struct Ctx {
     messages: Sender<Msg>,
     /// The tab whose page is mirrored
     webview: Mutex<Option<Webview>>,
-    /// Views seen while a benchmark runs
-    recorded: Mutex<Option<Vec<View>>>,
-    /// Highest GPU memory seen while a benchmark runs
-    peak: Mutex<Option<super::gpu_memory::Sample>>,
     /// Asks the sync loop to read the whole page again
     resync: AtomicBool,
-    /// The parity harness or benchmark is running
-    busy: AtomicBool,
     /// Image fills' original bytes, kept to decode again at a bigger size
     /// when zooming in, without asking Figma again
     encoded: Mutex<Encoded>,
@@ -1168,10 +1161,7 @@ fn open(app: &AppHandle) -> Result<(), String> {
         stop: Arc::new(AtomicBool::new(false)),
         messages,
         webview: Mutex::new(None),
-        recorded: Mutex::new(None),
-        peak: Mutex::new(None),
         resync: AtomicBool::new(false),
-        busy: AtomicBool::new(false),
         encoded: Mutex::new(Encoded::default()),
         cropped: Mutex::new(None),
         shared: Mutex::new(None),
@@ -1488,7 +1478,6 @@ fn look_again(told: Duration, waits: Waits) -> Duration {
 /// Keeps the mirrored scene in step with the active tab's page
 fn sync(ctx: Arc<Ctx>) {
     let mut mirrored: Option<(String, String)> = None;
-    let mut autoran = false;
     let mut told = Instant::now();
     // Looked at often for a moment after it's told of a tab shown, closed,
     // loaded again or with frames to hand over, and seldom else
@@ -1662,15 +1651,6 @@ fn sync(ctx: Arc<Ctx>) {
                     sleep(2000);
                     continue;
                 }
-            }
-            if super::autorun() && !autoran {
-                autoran = true;
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
-                    // Time to fetch what's in view
-                    sleep(20_000);
-                    autorun(&ctx);
-                });
             }
             continue;
         }
@@ -2301,9 +2281,6 @@ fn send_view(ctx: &Ctx, view: View) {
     if ctx.tree.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(recorded) = ctx.recorded.lock().unwrap().as_mut() {
-        recorded.push(view.clone());
-    }
     follow_canvas(ctx, &view);
     ctx.hub.set_view(view.clone());
     let _ = ctx.messages.send(Msg::View(view));
@@ -2328,9 +2305,9 @@ fn sample_memory(ctx: Arc<Ctx>) {
         return;
     };
     while !ctx.stop.load(Ordering::Relaxed) {
-        // Only what shows it or a benchmark reads it, and each sample takes
-        // a few percent of a core. The stats panel samples its own
-        if !(super::dev() || separate_window() || ctx.peak.lock().unwrap().is_some()) {
+        // Only what shows it reads it, and each sample takes a few percent of
+        // a core. The stats panel samples its own
+        if !(super::dev() || separate_window()) {
             ctx.memory.wait(NEVER);
             continue;
         }
@@ -2339,10 +2316,6 @@ fn sample_memory(ctx: Arc<Ctx>) {
             let mut stats = stats().lock().unwrap();
             stats.vram_ligma = sample.ligma;
             stats.vram_webview = sample.webview;
-        }
-        if let Some(peak) = ctx.peak.lock().unwrap().as_mut() {
-            peak.ligma = peak.ligma.max(sample.ligma);
-            peak.webview = peak.webview.max(sample.webview);
         }
         sleep(500);
     }
@@ -3323,30 +3296,6 @@ pub fn action(app: &AppHandle, action: &str) -> Result<String, String> {
             let _ = ctx.messages.send(Msg::Probe { spec: action["probe:".len()..].to_string(), reply: send });
             receive.recv_timeout(Duration::from_secs(120)).map_err(|_| "the renderer didn't answer".to_string())
         }
-        "parity" | "bench" if super::dev() => {
-            if ctx.busy.swap(true, Ordering::Relaxed) {
-                return Err("already running".into());
-            }
-            let result = if action == "parity" { parity(&ctx, 60) } else { bench(&ctx) };
-            ctx.busy.store(false, Ordering::Relaxed);
-            let path = result?;
-            let shown = path.display().to_string();
-            stats().lock().unwrap().report = Some(shown.clone());
-            Ok(shown)
-        }
-        // Up to n of each thing Figma draws that the page has
-        _ if super::dev() && action.starts_with("features:") => {
-            let each: usize = action["features:".len()..].parse().map_err(|_| "features:<how many of each>")?;
-            if ctx.busy.swap(true, Ordering::Relaxed) {
-                return Err("already running".into());
-            }
-            let result = parity_by_feature(&ctx, each);
-            ctx.busy.store(false, Ordering::Relaxed);
-            let path = result?;
-            let shown = path.display().to_string();
-            stats().lock().unwrap().report = Some(shown.clone());
-            Ok(shown)
-        }
         _ => Err("unknown action".into()),
     }
 }
@@ -3355,125 +3304,6 @@ fn report_dir(ctx: &Ctx, name: &str) -> Result<PathBuf, String> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
     let dir = ctx.app.path().app_log_dir().map_err(|error| error.to_string())?.join("native-renderer").join(format!("{name}-{stamp}"));
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    Ok(dir)
-}
-
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct NodeScore {
-    id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    feature: Option<String>,
-    kind: String,
-    width: u32,
-    height: u32,
-    /// Share of pixels within 16 of 255 on every channel, over white
-    matched: f64,
-    /// The same after blurring both by a pixel, which forgives how images
-    /// and edges are resampled
-    matched_soft: f64,
-    /// Mean difference per channel, out of 255
-    mean_error: f64,
-    /// Why something in it is only drawn close to Figma's look, if it is
-    approximate_reason: Option<String>,
-}
-
-/// Exports `count` nodes through Figma, draws the same nodes natively,
-/// and scores each pair. Writes `report.json` and the images to a folder
-/// in Ligma's log folder
-fn parity(ctx: &Ctx, count: usize) -> Result<PathBuf, String> {
-    let webview = current(ctx).ok_or("no file")?;
-    set_status("Parity: picking nodes");
-    let ids: Vec<String> = serde_json::from_str(&job(&webview, &format!("sample({count})"), Duration::from_secs(120))?)
-        .map_err(|error| error.to_string())?;
-    let picked = ids.into_iter().map(|id| (id, None)).collect();
-    score_nodes(ctx, &webview, picked, "parity")
-}
-
-/// Parity for up to `each` nodes with each thing Figma draws that the page
-/// has, scored by feature as well
-fn parity_by_feature(ctx: &Ctx, each: usize) -> Result<PathBuf, String> {
-    let webview = current(ctx).ok_or("no file")?;
-    set_status("Parity: finding what the page uses");
-    #[derive(serde::Deserialize)]
-    struct Picked {
-        id: String,
-        feature: String,
-    }
-    let picked: Vec<Picked> = serde_json::from_str(&job(&webview, &format!("features({each})"), Duration::from_secs(300))?)
-        .map_err(|error| error.to_string())?;
-    score_nodes(ctx, &webview, picked.into_iter().map(|picked| (picked.id, Some(picked.feature))).collect(), "features")
-}
-
-fn score_nodes(ctx: &Ctx, webview: &Webview, picked: Vec<(String, Option<String>)>, name: &str) -> Result<PathBuf, String> {
-    let dir = report_dir(ctx, name)?;
-    let mut scores: Vec<NodeScore> = Vec::new();
-    let mut done: HashMap<String, usize> = HashMap::new();
-    for (i, (id, feature)) in picked.iter().enumerate() {
-        // A node with several features is drawn once
-        if let Some(&at) = done.get(id) {
-            let mut again: NodeScore = scores[at].clone();
-            again.feature = feature.clone();
-            scores.push(again);
-            continue;
-        }
-        set_status(format!("Parity: node {} of {}", i + 1, picked.len()));
-        let Ok(Pair { kind, figma, native }) = render_pair(ctx, &webview, id, 1024.0, None) else {
-            continue;
-        };
-        let (width, height) = figma.dimensions();
-        let Offscreen { pixels: native, approximate_reason, under, .. } = native;
-        let (matched, mean_error, diff) = compare(figma.as_raw(), &native, width, height, under);
-        let matched_soft = compare(&blur(figma.as_raw(), width, height), &blur(&native, width, height), width, height, under).0;
-        let _ = figma.save(dir.join(format!("{i:03}-figma.png")));
-        if let Some(native) = image::RgbaImage::from_raw(width, height, native) {
-            let _ = native.save(dir.join(format!("{i:03}-native.png")));
-        }
-        if let Some(diff) = image::RgbaImage::from_raw(width, height, diff) {
-            let _ = diff.save(dir.join(format!("{i:03}-diff.png")));
-        }
-        done.insert(id.clone(), scores.len());
-        scores.push(NodeScore { id: id.clone(), feature: feature.clone(), kind, width, height, matched, matched_soft, mean_error, approximate_reason });
-    }
-    let summarize = |scores: &[&NodeScore]| {
-        let mut matched: Vec<f64> = scores.iter().map(|score| score.matched).collect();
-        matched.sort_by(f64::total_cmp);
-        let mean = matched.iter().sum::<f64>() / matched.len().max(1) as f64;
-        let error = scores.iter().map(|score| score.mean_error).sum::<f64>() / scores.len().max(1) as f64;
-        let mut soft: Vec<f64> = scores.iter().map(|score| score.matched_soft).collect();
-        soft.sort_by(f64::total_cmp);
-        json!({
-            "nodes": scores.len(),
-            "meanMatchedSoft": soft.iter().sum::<f64>() / soft.len().max(1) as f64,
-            "medianMatchedSoft": percentile(&soft, 0.5),
-            "meanMatched": mean,
-            "medianMatched": percentile(&matched, 0.5),
-            "atLeast99": matched.iter().filter(|&&m| m >= 0.99).count(),
-            "atLeast95": matched.iter().filter(|&&m| m >= 0.95).count(),
-            "meanError": error,
-        })
-    };
-    let all: Vec<&NodeScore> = scores.iter().collect();
-    let exact: Vec<&NodeScore> = scores.iter().filter(|score| score.approximate_reason.is_none()).collect();
-    let mut features: Vec<&str> = scores.iter().filter_map(|score| score.feature.as_deref()).collect();
-    features.sort_unstable();
-    features.dedup();
-    let by_feature: serde_json::Map<String, Value> = features
-        .iter()
-        .map(|&feature| {
-            let these: Vec<&NodeScore> = scores.iter().filter(|score| score.feature.as_deref() == Some(feature)).collect();
-            (feature.to_string(), summarize(&these))
-        })
-        .collect();
-    let report = json!({
-        "all": summarize(&all),
-        "noApproximations": summarize(&exact),
-        "byFeature": by_feature,
-        "nodes": scores,
-    });
-    std::fs::write(dir.join("report.json"), serde_json::to_string_pretty(&report).unwrap()).map_err(|error| error.to_string())?;
-    log::info!("native renderer parity: {}", report["all"]);
-    set_status("Drawing");
     Ok(dir)
 }
 
@@ -3672,36 +3502,6 @@ fn audit(ctx: &Ctx, spec: &str) -> Result<Value, String> {
     Ok(report)
 }
 
-/// `rgba` blurred by a 3 by 3 box
-fn blur(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
-    let (w, h) = (width as i64, height as i64);
-    let mut out = vec![0u8; rgba.len()];
-    for y in 0..h {
-        for x in 0..w {
-            let mut sum = [0u32; 4];
-            let mut n = 0;
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    let (sx, sy) = (x + dx, y + dy);
-                    if sx < 0 || sy < 0 || sx >= w || sy >= h {
-                        continue;
-                    }
-                    let i = ((sy * w + sx) * 4) as usize;
-                    for c in 0..4 {
-                        sum[c] += rgba[i + c] as u32;
-                    }
-                    n += 1;
-                }
-            }
-            let i = ((y * w + x) * 4) as usize;
-            for c in 0..4 {
-                out[i + c] = (sum[c] / n) as u8;
-            }
-        }
-    }
-    out
-}
-
 /// Pixels within this of each other on every channel count as matching
 const TOLERANCE: i32 = 16;
 
@@ -3739,100 +3539,6 @@ fn compare(a: &[u8], b: &[u8], width: u32, height: u32, covered: bool) -> (f64, 
         }
     }
     (matched as f64 / counted.max(1) as f64, total as f64 / (counted.max(1) * 3) as f64, diff)
-}
-
-/// Pans and zooms Figma's canvas for 6 seconds, timing Figma's frames and
-/// GPU memory, then draws the same views natively as fast as it can
-fn bench(ctx: &Ctx) -> Result<PathBuf, String> {
-    let webview = current(ctx).ok_or("no file")?;
-    set_status("Benchmark: Figma");
-    let mut memory = GpuMemory::new();
-    let before = memory.as_mut().map(GpuMemory::sample).unwrap_or_default();
-    *ctx.recorded.lock().unwrap() = Some(Vec::new());
-    *ctx.peak.lock().unwrap() = Some(before);
-    ctx.memory.tell();
-    stats().lock().unwrap().log = Some(Vec::new());
-    let figma = job(&webview, "bench(6000)", Duration::from_secs(60));
-    let views = ctx.recorded.lock().unwrap().take().unwrap_or_default();
-    let peak = ctx.peak.lock().unwrap().take().unwrap_or_default();
-    let following = stats().lock().unwrap().log.take().unwrap_or_default();
-    let figma: Value = serde_json::from_str(&figma?).map_err(|error| error.to_string())?;
-    let mut intervals: Vec<f64> = serde_json::from_value(figma["intervals"].clone()).unwrap_or_default();
-    intervals.sort_by(f64::total_cmp);
-
-    set_status("Benchmark: native");
-    let (send, receive) = mpsc::channel();
-    let _ = ctx.messages.send(Msg::Replay { views: views.clone(), reply: send });
-    let replay = receive.recv_timeout(Duration::from_secs(300)).map_err(|_| "the renderer didn't answer")?;
-    let mut cold: Vec<f64> = replay.iter().map(|&(cold, _)| cold).collect();
-    let mut warm: Vec<f64> = replay.iter().map(|&(_, warm)| warm).collect();
-    cold.sort_by(f64::total_cmp);
-    warm.sort_by(f64::total_cmp);
-    let after = memory.as_mut().map(GpuMemory::sample).unwrap_or_default();
-    let mut following_sorted = following.clone();
-    following_sorted.sort_by(f64::total_cmp);
-
-    let summary = |sorted: &[f64]| {
-        json!({
-            "frames": sorted.len(),
-            "mean": sorted.iter().sum::<f64>() / sorted.len().max(1) as f64,
-            "p50": percentile(sorted, 0.5),
-            "p95": percentile(sorted, 0.95),
-            "p99": percentile(sorted, 0.99),
-            "max": sorted.last().copied().unwrap_or(0.0),
-        })
-    };
-    let s = stats().lock().unwrap().clone();
-    let report = json!({
-        "figmaFrameIntervalsMs": summary(&intervals),
-        "figmaLongFrames": intervals.iter().filter(|&&ms| ms > 25.0).count(),
-        "nativeReplayColdFrameMs": summary(&cold),
-        "nativeReplayWarmFrameMs": summary(&warm),
-        "replaySize": views.first().map(|view| [(view.cw * view.dpr).round(), (view.ch * view.dpr).round()]),
-        "nativeFollowingFrameMs": summary(&following_sorted),
-        "viewsRecorded": views.len(),
-        "vramBytes": {
-            "before": before,
-            "peakDuringFigmaPan": peak,
-            "after": after,
-        },
-        "scene": {
-            "nodes": s.nodes,
-            "lastFrame": { "native": s.native, "approximate": s.approximate, "skipped": s.skipped },
-            "images": s.images,
-            "imageBytes": s.image_bytes,
-            "tiles": s.tiles,
-            "tileBytes": s.tile_bytes,
-            "skiaCacheBytes": s.cache_bytes,
-            "firstBatchMs": s.first_batch_ms,
-            "snapshotMs": s.snapshot_ms,
-            "transferMs": s.transfer_ms,
-            "parseMs": s.parse_ms,
-            "snapshotBytes": s.snapshot_bytes,
-        },
-        "adapter": s.adapter,
-        "windowViews": views.first(),
-    });
-    let dir = report_dir(ctx, "bench")?;
-    std::fs::write(dir.join("report.json"), serde_json::to_string_pretty(&report).unwrap()).map_err(|error| error.to_string())?;
-    log::info!("native renderer bench: {report}");
-    set_status("Drawing");
-    Ok(dir)
-}
-
-fn autorun(ctx: &Arc<Ctx>) {
-    ctx.busy.store(true, Ordering::Relaxed);
-    let parity = parity(ctx, 60);
-    let bench = bench(ctx);
-    ctx.busy.store(false, Ordering::Relaxed);
-    let summary = json!({
-        "parity": parity.map(|path| path.display().to_string()).map_err(|error| error.to_string()),
-        "bench": bench.map(|path| path.display().to_string()).map_err(|error| error.to_string()),
-    });
-    if let Ok(dir) = ctx.app.path().app_log_dir() {
-        let _ = std::fs::write(dir.join("native-renderer").join("autorun.json"), summary.to_string());
-    }
-    log::info!("native renderer autorun: {summary}");
 }
 
 /// Traced: where the pointer is as Windows has it, each time it moves, and

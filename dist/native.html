@@ -58,8 +58,6 @@
 <button id="tint" aria-pressed="false" title="Tint the layers only drawn close to Figma's look">Show approximations</button>
 <button id="resync" title="Read the page again">Reload page</button>
 <button id="compare" class="dev" hidden title="Render the selected layer through Figma and natively, and save both">Compare selection</button>
-<button id="parity" class="dev" hidden title="Export layers through Figma, draw them natively and compare">Parity</button>
-<button id="bench" class="dev" hidden title="Pan and zoom Figma's canvas, then draw the same views natively">Benchmark</button>
 <script>
   const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
   const $ = (id) => document.getElementById(id);
@@ -95,7 +93,7 @@
     await invoke("native_action", { action: on ? "tint" : "untint" });
   });
   $("resync").addEventListener("click", () => invoke("native_action", { action: "resync" }));
-  for (const id of ["compare", "parity", "bench"]) {
+  for (const id of ["compare"]) {
     $(id).addEventListener("click", async () => {
       for (const button of document.querySelectorAll(".dev")) button.disabled = true;
       try {

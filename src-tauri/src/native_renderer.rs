@@ -25,9 +25,8 @@
 //! setting. `LIGMA_NATIVE_WINDOW=1` draws in a window of its own beside
 //! Figma's canvas, from the scene `page.js` reads through the plugin API
 //! (`scene.rs`, `draw.rs`), with frame times, memory and approximations along
-//! its top (`dist/native.html`). There `LIGMA_NATIVE_DEV=1` offers a parity
-//! harness and benchmark, and `LIGMA_NATIVE_AUTORUN=1` runs both once the page
-//! has loaded and writes the results to Ligma's log folder
+//! its top (`dist/native.html`). `LIGMA_NATIVE_DEV=1` offers the dev tools in
+//! `run::action`, which write what they find to Ligma's log folder
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -191,9 +190,9 @@ fn enabled(settings: &Settings) -> bool {
     (settings.experimental && settings.native_renderer) || std::env::var("LIGMA_NATIVE_RENDERER").is_ok_and(|value| value == "1")
 }
 
-/// Whether the parity harness and benchmark are offered
+/// Whether the dev tools are offered
 pub fn dev() -> bool {
-    std::env::var("LIGMA_NATIVE_DEV").is_ok_and(|value| value == "1") || autorun()
+    std::env::var("LIGMA_NATIVE_DEV").is_ok_and(|value| value == "1")
 }
 
 /// Whether dev switch `$name` is set, looked up once, as some ask each frame
@@ -246,10 +245,6 @@ pub const GPU_COUNT_JS: &str = include_str!("native_renderer/gpu_count.js");
 /// over their canvas. Tabs opened before it was turned on are reloaded
 pub fn hooks_tabs(app: &AppHandle) -> bool {
     cfg!(windows) && enabled(&crate::settings::current(app))
-}
-
-pub fn autorun() -> bool {
-    std::env::var("LIGMA_NATIVE_AUTORUN").is_ok_and(|value| value == "1")
 }
 
 /// Call once the main window is up
@@ -368,13 +363,10 @@ pub struct Stats {
     pub hole_total_ms: f64,
     #[serde(skip)]
     pub last_frame: Option<(std::time::Instant, bool)>,
-    /// Where the last parity or benchmark report went
+    /// Where the last comparison went
     pub report: Option<String>,
     #[serde(skip)]
     pub recent: std::collections::VecDeque<f64>,
-    /// Frame times kept while a benchmark runs
-    #[serde(skip)]
-    pub log: Option<Vec<f64>>,
 }
 
 impl Stats {
@@ -390,9 +382,6 @@ impl Stats {
         self.recent.push_back(frame_ms);
         if self.recent.len() > 120 {
             self.recent.pop_front();
-        }
-        if let Some(log) = &mut self.log {
-            log.push(frame_ms);
         }
     }
 
@@ -449,7 +438,7 @@ pub async fn get_native_stats(webview: Webview) -> Option<Stats> {
 
 /// An overlay button: "tint" or "untint" the nodes only drawn close to
 /// Figma's look, read the page again ("resync"), or with `LIGMA_NATIVE_DEV`,
-/// run the "parity" harness or the "bench"mark, or "compare:<id>" one node
+/// one of the dev tools
 #[tauri::command]
 pub async fn native_action(app: AppHandle, webview: Webview, action: String) -> Result<String, String> {
     // Ligma's own tab bar too in a dev build, for its dev tools
