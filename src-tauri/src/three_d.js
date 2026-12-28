@@ -5954,7 +5954,8 @@
       type,
       (event) => {
         if (type !== "pointerdown") {
-          if (!swallowing) return;
+          // Not one from the keyboard or a script, which has no detail
+          if (!swallowing || (type === "click" && !event.detail)) return;
           swallow(event);
           if (type === "dblclick") swallowing = false;
           return;

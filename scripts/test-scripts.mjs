@@ -416,6 +416,28 @@ const CHECKS = async () => {
     await wait(50);
   });
 
+  await check("a double click on a 3D layer is kept from Figma, and nothing after it", async () => {
+    const canvas = document.querySelector("canvas");
+    const box = canvas.getBoundingClientRect();
+    window.figma.currentPage.selection = [{ ...window.__nodes.get("1:3"), absoluteBoundingBox: { x: 0, y: 0, width: 400, height: 400 } }];
+    const seen = [];
+    const heard = ({ type }) => seen.push(type);
+    const types = ["pointerdown", "pointerup", "click", "dblclick"];
+    for (const type of types) canvas.addEventListener(type, heard);
+    const send = (type, x, detail = 0) => canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX: box.left + x, clientY: box.top + 20, detail }));
+    // Further apart than the system has it for a double click, so none's told
+    for (const x of [20, 25]) for (const type of ["pointerdown", "pointerup", "click"]) send(type, x, type === "click" ? 1 : 0);
+    is(seen.splice(0), ["pointerdown", "pointerup", "click"], "seen of two presses");
+    spot.innerHTML = "<button></button>";
+    let clicked = 0;
+    spot.firstChild.addEventListener("click", () => clicked++);
+    // As Enter or a script does
+    spot.firstChild.click();
+    is(clicked, 1, "a button pressed from the keyboard after");
+    for (const type of types) canvas.removeEventListener(type, heard);
+    window.figma.currentPage.selection = [];
+    spot.replaceChildren();
+  });
   await check("Pencil's panel has the lasso's looks while that's picked, and no longer", async () => {
     const item = (name) => `<div role="menuitemradio" tabindex="0"><span><svg data-fpl-icon-size="24"></svg></span><div>${name}</div></div>`;
     spot.innerHTML = `<div><div role="group"><button data-testid="Pencil-tool" aria-pressed="false"><svg></svg></button><button data-testid="PenTools-chevron" id="creation"></button></div></div>
