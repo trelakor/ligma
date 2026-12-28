@@ -1797,6 +1797,7 @@ const FILE_CHECKS = async (part, parts) => {
         await apply();
         await until(() => !document.querySelector("[data-ligma-effects-ui]"), `${name}: still open`);
         is([source.parent.type, source.parent.children?.length], ["GROUP", made], name);
+        is(Object.keys(localStorage).filter((key) => key.startsWith("ligma-unfinished:")), [], `${name}: kept to put back`);
         for (const node of [...page.children]) node.remove();
       }
     } finally {
@@ -1822,6 +1823,7 @@ const FILE_CHECKS = async (part, parts) => {
       }
     } finally {
       for (const type of ["error", "unhandledrejection"]) removeEventListener(type, hear);
+      document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
       figma.currentPage = page;
     }
   });

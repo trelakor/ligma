@@ -3233,6 +3233,7 @@ const PAGE_JS: &str = r##"(() => {
     const { figma, bounds } = current;
     if (current.closed) return;
     if (!current.loader || current.loader.removed) {
+      dropLoader(current);
       current.loader = figma.createRectangle();
       current.loader.name = "Ligma loading";
       window.__ligmaUnfinished?.keep(current.loader, { temp: [current.loader.id] });
