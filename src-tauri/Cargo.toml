@@ -21,7 +21,8 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tauri-plugin-opener = "=3.0.0-alpha.3"
 tauri-plugin-window-state = "=3.0.0-alpha.2"
 discord-rich-presence = "1.1"
-tauri-plugin-updater = "=3.0.0-alpha.3"
+# Its TLS is picked by platform, below
+tauri-plugin-updater = { version = "=3.0.0-alpha.3", default-features = false, features = ["system-proxy", "zip"] }
 tauri-plugin-clipboard-manager = "=3.0.0-alpha.3"
 # On Windows a figma:// link starts a second Ligma, which hands it to the
 # running one (src/figma_scheme.rs)
@@ -64,6 +65,16 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
 sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+
+# Updates come over the system's TLS, as model downloads do (src/models.rs).
+# With rustls on beside it reqwest takes the system's all the same, so rustls
+# would only be built in and never used. Macs with Intel download no models,
+# and have rustls alone
+[target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
+tauri-plugin-updater = { version = "=3.0.0-alpha.3", default-features = false, features = ["native-tls"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
+tauri-plugin-updater = { version = "=3.0.0-alpha.3", default-features = false, features = ["rustls-tls"] }
 
 # The system webview on macOS and Windows
 [target.'cfg(not(target_os = "linux"))'.dependencies]
