@@ -1050,8 +1050,10 @@ fn ends_while_a_big_page_is_made() {
         let _ = stage.ask(Till::Still).recv_timeout(Duration::from_millis(2));
     }
     let ending = std::thread::spawn(move || drop(stage));
+    // What was being drawn is finished first, which takes long without a GPU
+    let most = Duration::from_secs(if super::software() { 120 } else { 20 });
     let began = Instant::now();
-    while !ending.is_finished() && began.elapsed() < Duration::from_secs(20) {
+    while !ending.is_finished() && began.elapsed() < most {
         std::thread::sleep(Duration::from_millis(5));
     }
     let ended = ending.is_finished();
