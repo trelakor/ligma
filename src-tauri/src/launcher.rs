@@ -173,6 +173,7 @@ pub fn hide(app: &AppHandle, refocus: bool) {
         }
         crate::tab_menu::release(&window);
         let _ = window.hide();
+        let _ = window.eval("window.__ligmaHidden?.()");
         if refocus {
             crate::tabs::refocus(&handle);
         }

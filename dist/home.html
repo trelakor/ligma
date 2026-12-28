@@ -7355,6 +7355,12 @@ window.__ligmaShown = () => {
   }));
   palInput.focus();
 };
+// Once hidden, the tab's image goes: it's as large as the window, and the
+// next show brings its own
+window.__ligmaHidden = () => {
+  const bg = $("#launch-bg");
+  if (bg) bg.style.backgroundImage = "none";
+};
 // Escape or a click beside the search: the same, backwards, then hidden
 let dismissTimer = 0;
 function dismissLauncher() {
