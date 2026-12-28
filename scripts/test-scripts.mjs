@@ -1441,7 +1441,8 @@ const launch = async (html, sources) => {
 };
 
 // What's written to the file while others edit it too, each check by name
-const FILE_CHECKS = async () => {
+// `half` is which of every two checks to do, as they're done in two pages
+const FILE_CHECKS = async (half) => {
   const checks = [];
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const is = (value, expected, what) => {
@@ -1452,7 +1453,9 @@ const FILE_CHECKS = async () => {
     throw new Error(what);
   };
   const { figma, __file: file } = window;
+  let count = 0;
   const check = async (name, run) => {
+    if (count++ % 2 !== half) return;
     try {
       await run();
       checks.push([name, null]);
@@ -1460,7 +1463,10 @@ const FILE_CHECKS = async () => {
       checks.push([name, String(error?.message ?? error)]);
     }
     for (const cancel of document.querySelectorAll("[data-ligma-effects-ui] button")) if (cancel.textContent === "Cancel") cancel.click();
-    for (const page of file.pages) for (const node of [...page.children]) if (!node.removed) node.remove();
+    for (const page of file.pages) {
+      page.selection = [];
+      for (const node of [...page.children]) if (!node.removed) node.remove();
+    }
     figma.currentPage = file.pages[0];
     file.steps.length = 0;
   };
@@ -1812,8 +1818,7 @@ const FILE_CHECKS = async () => {
   });
   await check("the lasso fills on the page it was drawn on", async () => {
     const [page, other] = file.pages;
-    const spot = document.getElementById("spot");
-    const was = spot.innerHTML;
+    const spot = document.getElementById("spot").appendChild(document.createElement("div"));
     const item = (name) => `<div role="menuitemradio" tabindex="0"><span><svg data-fpl-icon-size="24"></svg></span><div>${name}</div></div>`;
     spot.innerHTML = `<div role="group"><button data-testid="Pencil-tool" aria-pressed="true"><svg></svg></button><button data-testid="PenTools-chevron" id="creation"></button></div><div role="menu" aria-labelledby="creation">${item("Pen")}${item("Pencil")}</div>`;
     document.getElementById("creation").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
@@ -1835,7 +1840,7 @@ const FILE_CHECKS = async () => {
     }
     localStorage.removeItem("ligma-lasso-last");
     [...spot.querySelectorAll("[role=menuitemradio]")].find((each) => each.textContent === "Pen").click();
-    spot.innerHTML = was;
+    spot.remove();
     is([page.children.length, other.children.length], [2, 0], "fills on its page, and the other");
   });
   await check("Vectorize's colors leave a layer colored by hand since as it is", async () => {
@@ -1941,9 +1946,9 @@ const FILE_CHECKS = async () => {
   });
   return checks;
 };
-const fileChecks = async () => {
+const fileChecks = async (half) => {
   const { evaluate, errors } = await launch(PAGE, [`(${BEFORE})()`, `(${FILE})()`, ...scriptsOf(true)]);
-  const checks = await evaluate(`(${FILE_CHECKS})()`);
+  const checks = await evaluate(`(${FILE_CHECKS})(${half})`);
   return [...checks, ["no script failed while the file's edited", errors.size ? [...errors].join("\n        ") : null]];
 };
 
@@ -1986,12 +1991,12 @@ const acted = async (sources, [hook, page] = []) => {
 let failed = 0;
 try {
   const costs = Promise.all([acted([]), acted(scriptsOf(true)), acted(scriptsOf(true), rendererOf())]);
-  const written = fileChecks();
+  const written = Promise.all([fileChecks(0), fileChecks(1)]);
   costs.catch(() => {});
   written.catch(() => {});
   const { send, evaluate, errors, timed } = await launch(PAGE, [`(${BEFORE})()`, `window.__row = ${JSON.stringify(row(0))}`, ...scriptsOf(!!process.env.ALL)]);
   const { checks, did } = await evaluate(`(${CHECKS})()`);
-  checks.push(...(await written));
+  checks.push(...(await written).flat());
   checks.push(["no script failed", errors.size ? [...errors].join("\n        ") : null]);
 
   const times = {};
