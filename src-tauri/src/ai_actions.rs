@@ -2802,18 +2802,12 @@ const PAGE_JS: &str = r##"(() => {
     state = next;
     tidy();
   };
-  // From another tab, or while this one was frozen and missed it
-  const sync = () => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(KEY));
-      if (stored?.rev > state.rev) {
-        state = stored;
-        tidy();
-      }
-    } catch {}
-  };
-  addEventListener("storage", (event) => event.key === KEY && sync());
-  document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && sync());
+  window.__ligmaDom.follow(KEY, (stored) => {
+    if (stored.rev > state.rev) {
+      state = stored;
+      tidy();
+    }
+  });
 })()"##;
 
 /// The settings: hide the AI actions,

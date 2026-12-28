@@ -15,4 +15,6 @@
 /// - `moving()` is whether the view's on the move, when what can wait should:
 ///   a few milliseconds is a frame of a fast screen
 /// - `canvas()` is the canvas Figma draws the file on
+/// - `follow(key, run)` gives `run` a feature's settings, kept under `key` in
+///   `localStorage`, as another tab changes them and as this one's shown
 pub const PAGE_JS: &str = include_str!("dom.js");

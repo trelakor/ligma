@@ -130,5 +130,17 @@
       null,
     );
 
-  Object.defineProperty(window, "__ligmaDom", { value: { find, changed, moving, canvas } });
+  // Changed in another tab, or while this one was frozen and missed it
+  const follow = (key, run) => {
+    const sync = () => {
+      try {
+        const stored = JSON.parse(localStorage.getItem(key));
+        if (stored) run(stored);
+      } catch {}
+    };
+    addEventListener("storage", (event) => event.key === key && sync());
+    document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && sync());
+  };
+
+  Object.defineProperty(window, "__ligmaDom", { value: { find, changed, moving, canvas, follow } });
 })();

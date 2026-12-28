@@ -414,15 +414,7 @@ const PAGE_JS: &str = r##"(() => {
     } catch {}
     apply(next);
   };
-  // From another tab, or while this one was frozen and missed it
-  const sync = () => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(KEY));
-      if (stored?.rev > state.rev) apply(stored);
-    } catch {}
-  };
-  addEventListener("storage", (event) => event.key === KEY && sync());
-  document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && sync());
+  window.__ligmaDom.follow(KEY, (stored) => stored.rev > state.rev && apply(stored));
   const start = () => apply(state);
   if (document.head) start();
   else document.addEventListener("DOMContentLoaded", start, { once: true });

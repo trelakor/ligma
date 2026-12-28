@@ -424,22 +424,14 @@ const PAGE_JS: &str = r##"(() => {
       decorate();
     },
   };
-  // From another tab, or while this one was frozen and missed it
-  const sync = () => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(KEY));
-      if (stored?.rev > state.rev) {
-        state = stored;
-        decorate();
-      }
-    } catch {}
-  };
-  addEventListener("storage", (event) => {
-    if (event.key === KEY) sync();
-    // Copied in another tab
-    if (event.key === COPIED) decorate();
+  window.__ligmaDom.follow(KEY, (stored) => {
+    if (stored.rev > state.rev) {
+      state = stored;
+      decorate();
+    }
   });
-  document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && sync());
+  // Copied in another tab
+  addEventListener("storage", (event) => event.key === COPIED && decorate());
 })()"##;
 
 /// The settings: copy and paste,

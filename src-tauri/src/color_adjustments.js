@@ -3738,15 +3738,10 @@
       decorate();
     },
   };
-  const sync = () => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(KEY));
-      if (stored?.rev > state.rev) {
-        state = stored;
-        decorate();
-      }
-    } catch {}
-  };
-  addEventListener("storage", (event) => event.key === KEY && sync());
-  document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && sync());
+  window.__ligmaDom.follow(KEY, (stored) => {
+    if (stored.rev > state.rev) {
+      state = stored;
+      decorate();
+    }
+  });
 })()
