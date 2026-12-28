@@ -4,8 +4,10 @@
 # back. The file is only one to test in, open in one tab or none. Everything's
 # made on two pages of its own, deleted after, and pasted from the page's own
 # events, never the clipboard. Selects the tab it's in, and then the one that
-# was selected. About a minute, a line for each check, `BAD` where it's wrong
-import itertools, json, re, sys, threading, time, websocket
+# was selected. With effects off in Settings, or not in this build, that part of
+# Ligma is added to the file's page from this checkout, and the page loaded
+# again after. About a minute, a line for each check, `BAD` where it's wrong
+import itertools, json, os, re, sys, threading, time, websocket
 import cdp
 
 KEY, NAME = sys.argv[1:3]
@@ -278,6 +280,7 @@ return {
   session: typeof mine === "number" ? { made: session(node) === mine, pasted: pasted.length ? pasted.every((each) => session(each) === mine) : null } : mine,
   alike: pasted.length ? pasted.every((each) => session(each) === session(node)) : null,
   active: tell(() => figma.activeUsers.length),
+  alone: tell(() => window.__ligmaAlone?.() ?? null),
   selecting: tell(() => ((figma.currentPage.selection = [other]), "takes it")),
   elsewhere: tell(() => ((t.b.selection = [other]), t.b.selection.length === 1 ? "takes it" : "says it did, has none")),
 };
@@ -300,15 +303,18 @@ return left || wrong.length ? `${left} of its pages left, ${wrong.join(", ")}` :
 
 was = next((t[0] for t in tabs() if t[2]), None)
 opened = page = None
+added = []
 try:
     there = pages(lambda url: f"/{KEY}" in url)
     if len(there) > 1: raise SystemExit("The file's open in more than one tab, close all but one")
     if not there:
         had = {t[0] for t in tabs()}
         invoke("open_new_tab")
-        opened = until(lambda: next(t[0] for t in tabs() if t[0] not in had), "No new tab opened")
-        home = until(lambda: next(p for p in map(connect, pages(lambda url: "ligma-home" in url)) if p.eval("return document.readyState === 'complete' && !!window.__ligmaLaunch && document.visibilityState === 'visible'")), "The new tab never loaded")
+        # Not till the launcher's there: sent on before that, it stays blank.
+        # The tab bar may not have the tab till it's sent on
+        home = until(lambda: next(p for p in map(connect, pages(lambda url: "ligma-home" in url)) if p.eval("return document.readyState === 'complete' && !!window.__ligmaLaunch")), "The new tab never loaded")
         home.send("Page.navigate", {"url": f"https://www.figma.com/design/{KEY}"})
+        opened = until(lambda: next(t[0] for t in tabs() if t[0] not in had), "The new tab never got into the tab bar")
         until(lambda: pages(lambda url: f"/{KEY}" in url), "The file never opened")
     else:
         tab = [t[0] for t in tabs() if t[1] == NAME]
@@ -320,6 +326,16 @@ try:
     page.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
     refused = page.eval(SETUP % json.dumps([NAME, PAGE]))
     if refused: raise SystemExit(refused)
+    # On in this page alone, as what's told to other tabs is only by Ligma
+    # itself. Newer than any setting it could be told of
+    for name, there in (("unfinished", "__ligmaUnfinished"), ("effects", "__ligmaEffects")):
+        if page.eval(f"return !!window.{there}"): continue
+        source = open(os.path.join(os.path.dirname(os.path.abspath(cdp.__file__)), "../../src-tauri/src", name + ".rs"), encoding="utf8").read()
+        script = re.search(r'const PAGE_JS: &str = r(#+)"(.*?)"\1;', source, re.S)[2].replace("__LIGMA_EFFECTS__", '{"on":true,"rev":9e15}')
+        said = page.send("Runtime.evaluate", {"expression": script}).get("result", {})
+        added.append(name)
+        if "exceptionDetails" in said: told(f"{name} added to the page", False, said["exceptionDetails"]["text"])
+    if added: told("added to the page", None, ", ".join(added))
 
     pasted = run("paste", PASTE)
     if pasted and "error" in pasted: told("paste", False, pasted["error"])
@@ -333,11 +349,12 @@ try:
             r = run(name, CARRY % json.dumps(how))
             if not r: continue
             wanted = 0 if how == "cancel" else 2
-            # With another page shown as it lands, on either page or none
-            good = r["theirs"] and (how == "page" or (r["landed"] == wanted and r["other"] == 0 and r["end"] is (how == "keep")))
+            # With another page shown it's on whichever Figma pasted into, and
+            # known to be. Not known to be, there's none of it
+            good = r["theirs"] and (r["landed"] + r["other"] == (2 if r["end"] else 0) if how == "page" else r["landed"] == wanted and r["other"] == 0 and r["end"] is (how == "keep"))
             told(name, good, short(r))
     r = run("shadow", SHADOW)
-    if r and not r["on"]: told("shadow", None, "effects are off in Settings > Editor, so nothing's followed")
+    if r and not r["on"]: told("shadow", False if "effects" in added else None, "effects are off in the page, so nothing's followed")
     elif r:
         old, new = r["before"]["ids"], r["after"]["ids"]
         told("a layer put beside a shadow", r["beside"]["theirs"] and r["beside"]["step"] == "step 9" and r["beside"]["ids"] == r["first"], short(r["beside"]))
@@ -347,7 +364,7 @@ try:
     if r: told("what a closed tab left", None if "absent" in r else all(r.values()), "not in this build" if "absent" in r else short(r))
     r = run("who made a layer", ORIGIN) or {}
     if r: told("changes heard", None, short({key: r.get(key) for key in ("on", "said")}))
-    if r: told("who made a layer", None, short({key: r.get(key) for key in ("names", "session", "alike", "active")}))
+    if r: told("who made a layer", None, short({key: r.get(key) for key in ("names", "session", "alike", "active", "alone")}))
     if r: told("another page's layer selected", None, short({"there": r.get("elsewhere"), "on the page shown": r.get("selecting")}))
 finally:
     if page:
@@ -359,6 +376,8 @@ finally:
             print(f"CLEAN UP BY HAND: pages named {PAGE} may be left, {type(error).__name__}", flush=True)
         # Saved before it's closed
         time.sleep(4)
+        # Without what was added, as Ligma has it
+        if added and not opened: page.fire("Page.reload")
     if opened: invoke("close_tab", {"id": opened})
     if was: invoke("select_tab", {"id": was})
 print(f"{failed} wrong" if failed else "nothing wrong")
