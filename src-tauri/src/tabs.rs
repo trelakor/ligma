@@ -848,7 +848,12 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
         });
         id
     };
-    create_webview(app, id, url)?;
+    if let Err(error) = create_webview(app, id, url) {
+        // Selecting it tries again
+        with_tab(app, id, |tab| tab.asleep = true);
+        push_state(app);
+        return Err(error);
+    }
     select(app, id)
 }
 
@@ -995,7 +1000,8 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     let window = with_tab(app, id, |tab| tab.window.clone())
         .and_then(|label| app.get_window(&label))
         .or_else(|| app.get_window(MAIN))
-        .expect("main window exists");
+        // Gone as Ligma quits
+        .ok_or(tauri::Error::WindowNotFound)?;
     let made = starting(id);
     let (nav_app, popup_app, title_app) = (app.clone(), app.clone(), app.clone());
     // Ligma's home page, which Home may load whatever the setting was when
@@ -3865,7 +3871,7 @@ pub async fn window_control(webview: Webview, action: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::lean;
+    use super::*;
 
     #[test]
     fn a_page_s_script_is_ascii_with_no_lines_of_comments() {
@@ -3890,5 +3896,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// As one a click opens while Ligma's quitting, which would be reported as
+    /// a crash the next time it starts
+    #[cfg(windows)]
+    #[test]
+    fn a_tab_opened_with_no_window_left() {
+        let app = crate::test_app::build(|_| {});
+        assert!(open(app.handle(), HOME_URL.parse().unwrap()).is_err());
+        let state = app.state::<Tabs>();
+        let state = state.inner().0.lock().unwrap();
+        assert!(state.tabs[0].asleep, "it would stay blank when selected");
     }
 }
