@@ -388,6 +388,9 @@ struct TabState {
     actives: HashMap<String, u32>,
     /// Each window's tab that was active before its active one
     previous: HashMap<String, u32>,
+    /// Windows closed with their last tab, which can be found for a moment
+    /// after, though no tab may go there
+    closing: HashSet<String>,
     /// Each window's split view, if any: its tabs in the first and second
     /// half (see split.rs)
     splits: HashMap<String, [u32; 2]>,
@@ -2177,10 +2180,8 @@ fn close_tabs(app: &AppHandle, ids: &[u32]) -> tauri::Result<()> {
         }
         crate::native_renderer::tab_closed(&label(id));
     }
-    for window in emptied.iter().filter(|window| *window != MAIN) {
-        if let Some(window) = app.get_window(window) {
-            window.destroy()?;
-        }
+    for window in &emptied {
+        close_if_empty(app, window);
     }
     push_state(app);
     Ok(())
@@ -2232,6 +2233,9 @@ fn move_to_window(app: &AppHandle, id: u32, target: &str, index: usize, back: bo
             return Ok(());
         };
         let source = state.tabs[from].window.clone();
+        if state.closing.contains(target) {
+            return Ok(());
+        }
         if source == target {
             drop(state);
             move_tab(app, id, index);
@@ -2254,12 +2258,8 @@ fn move_to_window(app: &AppHandle, id: u32, target: &str, index: usize, back: bo
     }
     match next {
         Some(Some(next)) => select(app, next)?,
-        Some(None) if source != MAIN => {
-            if let Some(window) = app.get_window(&source) {
-                window.destroy()?;
-            }
-        }
-        _ => {}
+        Some(None) => _ = close_if_empty(app, &source),
+        None => {}
     }
     select(app, id)?;
     if close_if_empty(app, target) {
@@ -2293,7 +2293,14 @@ fn put_in(app: &AppHandle, webview: &Webview, window: &Window) -> tauri::Result<
 /// Closes window `label`, and says so, if it has no tabs, as when the one it
 /// was made for was closed on its way there
 fn close_if_empty(app: &AppHandle, label: &str) -> bool {
-    let empty = label != MAIN && app.state::<Tabs>().inner().0.lock().unwrap().tabs_in(label).next().is_none();
+    let empty = {
+        let mut state = app.state::<Tabs>().inner().0.lock().unwrap();
+        let empty = label != MAIN && state.tabs_in(label).next().is_none();
+        if empty {
+            state.closing.insert(label.to_owned());
+        }
+        empty
+    };
     if let Some(window) = app.get_window(label).filter(|_| empty) {
         let _ = window.destroy();
     }
