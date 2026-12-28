@@ -67,7 +67,8 @@ const listeners = {};
 const tell = (type, event = {}) => listeners[type]?.forEach((run) => run(event));
 let committed = 0;
 const scope = {
-  window: { figma, requestIdleCallback: true },
+  // No plugin runs here
+  window: { figma, __ligmaFigma: Object.assign(() => figma, { away: () => false, back: async () => {} }), requestIdleCallback: true },
   document: { visibilityState: "visible" },
   addEventListener: (type, run) => (listeners[type] ??= []).push(run),
   requestIdleCallback: (run) => setTimeout(timed(() => run({ timeRemaining: () => 40 })), 1),
