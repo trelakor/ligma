@@ -1015,6 +1015,12 @@ fn start_framing(ctx: &Ctx, webview: &Webview) -> bool {
 
 static CTX: Mutex<Option<Arc<Ctx>>> = Mutex::new(None);
 
+/// Empties `slot` if what's in it is `own`, not another put there since, and
+/// whether it was
+fn take_own<T>(slot: &Mutex<Option<Arc<T>>>, own: &Arc<T>) -> bool {
+    slot.lock().unwrap().take_if(|current| Arc::ptr_eq(current, own)).is_some()
+}
+
 /// Lets go of what tabs handed over that's not taken yet if the renderer's
 /// off, images of megabytes and whole scenes, which nothing would till it's on
 /// again. Called once it's off and after each that comes, so none slips by
@@ -1240,7 +1246,8 @@ fn open(app: &AppHandle) -> Result<(), String> {
             ctx.stop.store(true, Ordering::Relaxed);
             ctx.hub.stop.store(true, Ordering::Relaxed);
             let _ = ctx.messages.send(Msg::Quit);
-            *CTX.lock().unwrap() = None;
+            // Turned off and on as it started, another may be running
+            take_own(&CTX, &ctx);
             return Err(error);
         }
     }
@@ -1292,9 +1299,7 @@ fn window_event(events: &Arc<Ctx>, event: &WindowEvent) {
             events.hub.poke();
             let _ = events.messages.send(Msg::Quit);
             events.stopped();
-            let mut current = CTX.lock().unwrap();
-            if current.as_ref().is_some_and(|current| Arc::ptr_eq(current, events)) {
-                *current = None;
+            if take_own(&CTX, events) {
                 TICKS.lock().unwrap().run(false);
             }
         }
@@ -3919,6 +3924,16 @@ mod ring {
             open_at_last(open, |ms| waited.push(ms));
             assert_eq!((asked, waited), (waits.len() + 1, waits));
         }
+    }
+
+    /// One that couldn't start leaves another started meanwhile alone
+    #[test]
+    fn only_its_own_is_let_go_of() {
+        let (first, second) = (Arc::new(1), Arc::new(1));
+        let slot = Mutex::new(Some(second.clone()));
+        assert!(!take_own(&slot, &first) && slot.lock().unwrap().is_some());
+        assert!(take_own(&slot, &second) && slot.lock().unwrap().is_none());
+        assert!(!take_own(&slot, &second));
     }
 
     /// A tab with no canvas, as a prototype's, isn't asked about for good as
