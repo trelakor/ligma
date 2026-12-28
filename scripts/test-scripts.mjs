@@ -1728,6 +1728,26 @@ const FILE_CHECKS = async () => {
     spot.innerHTML = was;
     is([page.children.length, other.children.length], [2, 0], "fills on its page, and the other");
   });
+  await check("Vectorize's colors leave a layer colored by hand since as it is", async () => {
+    const node = file.layer("photo", undefined, { fills: [own("photo")] });
+    figma.currentPage.selection = [node];
+    answer = (kind, job) => window.__ligmaJob.done(job, JSON.stringify({ svg: '<svg width="1" height="1"></svg>', areas: {} }));
+    await tool("data-ligma-vectorize");
+    await until(() => document.querySelector("[data-ligma-recolor] [data-mode]"), "no colors to pick from");
+    const vector = figma.currentPage.children.find((each) => each !== node).findAll((each) => each.type === "VECTOR")[0];
+    const mode = (name) => document.querySelector(`[data-ligma-recolor] [data-mode="${name}"]`).click();
+    const [red] = vector.fills;
+    mode("GRAYSCALE");
+    is(vector.fills[0].color, { r: 0.299, g: 0.299, b: 0.299 }, "in grays");
+    vector.fills = [theirs];
+    mode("BLACK_AND_WHITE");
+    mode("COLOR");
+    is(vector.fills, [theirs], "colored by hand");
+    // As undoing it leaves it, with an opacity of its own
+    vector.fills = [{ ...red, opacity: 0.5 }];
+    mode("BLACK_AND_WHITE");
+    is(vector.fills, [{ ...red, opacity: 0.5, color: { r: 0, g: 0, b: 0 } }], "in black and white once that's undone");
+  });
   return checks;
 };
 const fileChecks = async () => {

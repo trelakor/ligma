@@ -607,7 +607,7 @@ const PAGE_JS: &str = r##"(() => {
         const paint = fillsOf(node).find((fill) => fill.type === "SOLID");
         if (!paint) continue;
         const key = colorKey(paint.color);
-        paints.push({ node, paint, key, shown: key });
+        paints.push({ node, key, shown: key, given: new Set([key]) });
         if (!palette.has(key)) palette.set(key, { key, color: paint.color, area: areas.get(`#${key}`) ?? 0 });
       }
     }
@@ -707,7 +707,11 @@ const PAGE_JS: &str = r##"(() => {
         const key = colorKey(color);
         if (key === entry.shown || entry.node.removed) continue;
         try {
-          entry.node.fills = [{ ...entry.paint, color }];
+          // Left alone once it's been colored by hand
+          const fills = fillsOf(entry.node);
+          if (fills.length !== 1 || fills[0].type !== "SOLID" || !entry.given.has(colorKey(fills[0].color))) continue;
+          entry.given.add(key);
+          entry.node.fills = [{ ...fills[0], color }];
           entry.shown = key;
         } catch {}
       }
