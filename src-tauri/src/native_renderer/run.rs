@@ -1525,7 +1525,7 @@ fn sync(ctx: Arc<Ctx>) {
         // All of it only where it isn't there, as it's tens of kilobytes,
         // sent through the browser to the page and read by it each time
         let ready = match eval_shown(&ctx, &file.webview, "window.__ligmaNative ? 'ready' : null") {
-            Some(Value::Null) => eval_shown(&ctx, &file.webview, PAGE_JS),
+            Some(Value::Null) => eval_shown(&ctx, &file.webview, &crate::tabs::lean(PAGE_JS)),
             ready => ready,
         };
         match ready.as_ref().and_then(Value::as_str) {
@@ -1729,7 +1729,7 @@ static HOOKED: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::colle
 fn hook(webview: &Webview) {
     let _ = webview.eval("sessionStorage.removeItem('ligmaNativeOff')");
     let new = HOOKED.lock().unwrap().insert(webview.label().into());
-    crate::webview2::hook_and_reload(webview, new.then_some(super::PAGE_HOOK_JS));
+    crate::webview2::hook_and_reload(webview, new.then(|| crate::tabs::lean(super::PAGE_HOOK_JS)));
 }
 
 /// Loads every Figma tab again as the renderer's switched, so nothing of

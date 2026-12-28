@@ -162,7 +162,7 @@ pub fn drop_request_filters(webview: &Webview) {
 /// it doesn't have it yet, as each of its pages starts from now on, then
 /// loads it again so it runs. For a tab opened before the native renderer
 /// was turned on
-pub fn hook_and_reload(webview: &Webview, script: Option<&'static str>) {
+pub fn hook_and_reload(webview: &Webview, script: Option<String>) {
     let _ = webview.with_webview(move |platform| unsafe {
         let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
             return;

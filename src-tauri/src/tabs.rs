@@ -939,6 +939,43 @@ fn remake(app: &AppHandle, id: u32, why: &str) {
     });
 }
 
+/// A page's script as it's given to the page, which holds on to the text of
+/// it for as long as it's open. In ASCII, as one other character in it has
+/// the browser keep all of it at two bytes a character, 1.4 MB more a tab with
+/// every setting on. And with nothing on the lines that are only a comment,
+/// but the lines still there, for the numbers in errors
+pub fn lean(script: &str) -> String {
+    let mut lean = String::with_capacity(script.len());
+    for line in script.split_inclusive('\n') {
+        let text = line.trim_start();
+        if text.starts_with("//") && !text.starts_with("//#") {
+            lean.push_str(if line.ends_with('\n') { "\n" } else { "" });
+            continue;
+        }
+        for c in line.chars() {
+            if c.is_ascii() {
+                lean.push(c);
+            } else {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    lean.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+    }
+    lean
+}
+
+trait PageScript {
+    /// `initialization_script` with a script that's `lean`
+    fn page_script(self, script: impl AsRef<str>) -> Self;
+}
+
+impl<R: tauri::Runtime> PageScript for WebviewBuilder<R> {
+    fn page_script(self, script: impl AsRef<str>) -> Self {
+        self.initialization_script(lean(script.as_ref()))
+    }
+}
+
 /// Loads tab `id`'s webview, for a new tab or one waking from sleep or
 /// reopened from the last session
 fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
@@ -979,63 +1016,63 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
                 finish_loading(webview.app_handle(), id);
             }
         })
-        .initialization_script(BEFOREUNLOAD_JS)
-        .initialization_script(crate::dom::PAGE_JS)
-        .initialization_script(crate::file_load::PAGE_JS)
-        .initialization_script(crate::figma_flags::page_js())
-        .initialization_script(crate::auth::PAGE_JS)
-        .initialization_script(NEW_WINDOW_JS)
-        .initialization_script(MAIN_MENU_JS)
-        .initialization_script(DESKTOP_APP_JS)
-        .initialization_script(crate::plugins::page_js())
-        .initialization_script(crate::appearance::page_js(app))
-        .initialization_script(crate::loading_logo::PAGE_JS)
-        .initialization_script(crate::modules::PAGE_JS)
-        .initialization_script(crate::layers::page_js())
-        .initialization_script(crate::frame_colors::page_js())
-        .initialization_script(crate::home::page_js())
-        .initialization_script(crate::new_home::SETTINGS_JS)
-        .initialization_script(crate::toolbar::page_js())
-        .initialization_script(crate::keyboard::page_js())
-        .initialization_script(crate::adjustments::page_js())
-        .initialization_script(crate::color_adjustments::page_js())
-        .initialization_script(crate::ai_actions::page_js())
-        .initialization_script(crate::three_d::page_js())
-        .initialization_script(crate::copy_code::page_js())
-        .initialization_script(crate::lasso::page_js())
-        .initialization_script(crate::effects::page_js(id))
-        .initialization_script(crate::page_avatars::PAGE_JS)
-        .initialization_script(crate::mcp_bridge::PANEL_JS)
-        .initialization_script(crate::split::PAGE_JS)
-        .initialization_script(crate::split::CARRY_JS)
-        .initialization_script(crate::view_state::PAGE_JS);
+        .page_script(BEFOREUNLOAD_JS)
+        .page_script(crate::dom::PAGE_JS)
+        .page_script(crate::file_load::PAGE_JS)
+        .page_script(crate::figma_flags::page_js())
+        .page_script(crate::auth::PAGE_JS)
+        .page_script(NEW_WINDOW_JS)
+        .page_script(MAIN_MENU_JS)
+        .page_script(DESKTOP_APP_JS)
+        .page_script(crate::plugins::page_js())
+        .page_script(crate::appearance::page_js(app))
+        .page_script(crate::loading_logo::PAGE_JS)
+        .page_script(crate::modules::PAGE_JS)
+        .page_script(crate::layers::page_js())
+        .page_script(crate::frame_colors::page_js())
+        .page_script(crate::home::page_js())
+        .page_script(crate::new_home::SETTINGS_JS)
+        .page_script(crate::toolbar::page_js())
+        .page_script(crate::keyboard::page_js())
+        .page_script(crate::adjustments::page_js())
+        .page_script(crate::color_adjustments::page_js())
+        .page_script(crate::ai_actions::page_js())
+        .page_script(crate::three_d::page_js())
+        .page_script(crate::copy_code::page_js())
+        .page_script(crate::lasso::page_js())
+        .page_script(crate::effects::page_js(id))
+        .page_script(crate::page_avatars::PAGE_JS)
+        .page_script(crate::mcp_bridge::PANEL_JS)
+        .page_script(crate::split::PAGE_JS)
+        .page_script(crate::split::CARRY_JS)
+        .page_script(crate::view_state::PAGE_JS);
     if home_page {
-        builder = builder.initialization_script(crate::new_home::page_js());
+        builder = builder.page_script(crate::new_home::page_js());
     }
     // Figma's canvas drawn by Ligma, under a transparent page
     #[cfg(windows)]
     if crate::settings::current(app).experimental {
-        builder = builder.initialization_script(crate::native_renderer::GPU_COUNT_JS);
+        builder = builder.page_script(crate::native_renderer::GPU_COUNT_JS);
     }
     #[cfg(windows)]
     let hooked = crate::native_renderer::hooks_tabs(app);
     #[cfg(windows)]
     if hooked {
-        builder = builder.initialization_script(crate::native_renderer::PAGE_HOOK_JS).transparent(true);
+        builder = builder.page_script(crate::native_renderer::PAGE_HOOK_JS).transparent(true);
     }
     #[cfg(target_os = "macos")]
     {
         builder = builder
             .user_agent(USER_AGENT)
-            .initialization_script(NEW_TAB_JS)
-            .initialization_script(TEXT_UNDO_JS);
+            .page_script(NEW_TAB_JS)
+            .page_script(TEXT_UNDO_JS);
     }
     // Chromium on Windows (WebView2) and Linux (Electron)
     #[cfg(not(target_os = "macos"))]
     {
         builder = builder
-            .initialization_script(LOCAL_NETWORK_ACCESS_JS)
-            .initialization_script(TITLE_EMOJI_JS);
+            .page_script(LOCAL_NETWORK_ACCESS_JS)
+            .page_script(TITLE_EMOJI_JS);
     }
     #[cfg(target_os = "linux")]
     {
@@ -3754,4 +3791,34 @@ pub async fn window_control(webview: Webview, action: String) {
         "settings" => crate::settings::open_window(window.app_handle()),
         _ => Ok(()),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lean;
+
+    #[test]
+    fn a_page_s_script_is_ascii_with_no_lines_of_comments() {
+        let script = "a = \"…\"; // …\n  // It's gone\n\nb = /[−😀]/u;\n//# sourceURL=c.js\n// Last";
+        let expected = "a = \"\\u2026\"; // \\u2026\n\n\nb = /[\\u2212\\ud83d\\ude00]/u;\n//# sourceURL=c.js\n";
+        assert_eq!(lean(script), expected);
+    }
+
+    /// `\\…` would become a backslash and then "u2026"
+    #[test]
+    fn no_page_s_script_escapes_what_lean_does() {
+        let mut folders = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|kind| kind == "rs" || kind == "js") && !path.ends_with("tabs.rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let escaped = text.char_indices().find(|&(at, c)| !c.is_ascii() && text[..at].ends_with('\\'));
+                    assert!(escaped.is_none(), "{}: {escaped:?}", path.display());
+                }
+            }
+        }
+    }
 }

@@ -15158,7 +15158,7 @@ fn load(webview: &Webview, tab: u32) {
     if !ON.load(Ordering::Relaxed) || has(&LOADED, tab) {
         return;
     }
-    if webview.eval(page_js_now()).is_ok() {
+    if webview.eval(crate::tabs::lean(&page_js_now())).is_ok() {
         mark(&LOADED, tab, true);
     }
 }
