@@ -3510,6 +3510,9 @@ impl Painter {
                 self.filling = false;
                 next
             };
+            // What's left waits for no longer than it takes to begin the next
+            #[cfg(test)]
+            assert!(!self.cut || next == Some(Duration::ZERO), "a pass was cut, and the next waits {next:?}");
             #[cfg(test)]
             {
                 PASSES_CUT[0].fetch_add(self.cut as usize, std::sync::atomic::Ordering::Relaxed);
@@ -4774,7 +4777,7 @@ impl Painter {
             let started = Instant::now();
             self.vello_or_skia(&keys, exact);
             self.evict_vello(&keep, &spare, furthest);
-            if later && moving {
+            if later && moving && !self.cut {
                 self.ahead_from = self.ahead_from.max(Instant::now() + started.elapsed());
                 return Some(started.elapsed());
             }
