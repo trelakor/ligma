@@ -11,8 +11,8 @@ use super::super::super::packed;
 use super::super::super::present::Device;
 use super::super::super::shader_cache::{Made, MADE};
 use super::super::super::vello::{instance_flags, start};
-use super::super::Gpu;
-use super::{all_packed, open, scenes, view};
+use super::super::{Gpu, AT_ONCE};
+use super::{all_packed, open, scenes, software, view, Look, Set};
 
 /// One at a time, as what's compiled is counted for all
 static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -126,6 +126,17 @@ fn skias() {
     told("of_skia");
 }
 
+/// Scenes that have layers Skia draws for Vello, as in perspective, which takes
+/// another program by how much of one is in a tile. Which tiles come first
+/// depends on how fast they're drawn, so they're drawn on the way there from
+/// closer up and further out as well
+const IN_PARTS: [&str; 5] = ["frosted", "in_patterns", "panes", "turned3d", "turned_things"];
+
+/// How many pictures Skia's given at once as it's seen what it asks for. It
+/// puts what's alike together as far as it has it, and asks for another by
+/// what it did, and how much it's given depends on how fast that's drawn
+const AT_ONCES: [usize; 5] = [1, 2, 4, 8, usize::MAX];
+
 fn vello_starts() -> Vec<Made> {
     let _one = watch();
     let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
@@ -152,12 +163,15 @@ fn of_vello() {
 }
 
 /// All that's to be packed, for `npm run programs`, which has it done with a
-/// GPU and without one
+/// GPU and without one, by a few processes at once, each saying which it is in
+/// `LIGMA_PROGRAMS_PART`
 #[test]
 #[ignore = "makes what's in the app"]
 fn left_to_pack() {
-    vello_starts();
-    skias();
+    if std::env::var("LIGMA_PROGRAMS_PART").is_ok_and(|part| part == "1") {
+        vello_starts();
+        skias();
+    }
     met();
 }
 
@@ -189,7 +203,8 @@ fn pack(name: &str, from: PathBuf, block: usize) {
 }
 
 /// Every one met as every scene's drawn, by Skia alone and by Vello: the ones
-/// Skia puts together from what's drawn, which there are too many of to ask for
+/// Skia puts together from what's drawn, which there are too many of to ask
+/// for
 #[test]
 #[ignore = "takes minutes, and other tests fail where one's too slow"]
 fn of_scenes() {
@@ -199,19 +214,57 @@ fn of_scenes() {
 fn met() {
     let _one = watch();
     let only = std::env::var("LIGMA_VISUAL_SCENES").ok();
+    // Those that asked for any with a GPU, before it's done without one: which
+    // of Skia's parts a scene takes is the same, though what they compile to
+    // may not be, and most take none that others don't, minutes each in all
+    let asked = std::env::var_os("LIGMA_PROGRAMS").map(|to| PathBuf::from(to).join("asked"));
+    let known = asked.clone().filter(|asked| software() && asked.exists());
     for vello in [false, true] {
         for (scene, views) in scenes::TESTED {
             if only.as_ref().is_some_and(|only| !only.split_whitespace().any(|name| name == *scene)) {
                 continue;
             }
+            let name = format!("{scene} by {}", if vello { "Vello" } else { "Skia" });
+            if known.as_ref().is_some_and(|known| !known.join(&name).exists()) {
+                continue;
+            }
+            // Each by whichever process comes to it first
+            let taken = asked.as_ref().map(|asked| asked.with_file_name(if software() { "taken without" } else { "taken" }));
+            if taken.is_some_and(|taken| std::fs::create_dir_all(&taken).is_err() || std::fs::File::create_new(taken.join(&name)).is_err()) {
+                continue;
+            }
             let had = MADE.lock().unwrap().as_ref().unwrap().len();
+            let since = std::time::Instant::now();
             open(&format!("scenes/{scene}"), vello, |open| {
                 for at in *views {
-                    open.fresh(view(scene, at));
+                    let to = view(scene, at);
+                    let at_onces = if vello { &[0][..] } else if software() { &AT_ONCES[..1] } else { &AT_ONCES[..] };
+                    for &at_once in at_onces {
+                        let _as_many = Set::to(&AT_ONCE, at_once);
+                        open.start(to).still();
+                    }
+                    for from in scenes::around(to).into_iter().filter(|_| vello && IN_PARTS.contains(scene)) {
+                        let stage = open.start(from);
+                        stage.still();
+                        // At rest on the way too, so it's the same each time
+                        for t in [0.35, 0.7, 1.0] {
+                            let mix = |a: f64, b: f64| a + (b - a) * t;
+                            stage.look(Look { x: mix(from.x, to.x), y: mix(from.y, to.y), scale: from.scale * (to.scale / from.scale).powf(t), ..to });
+                            stage.still();
+                        }
+                    }
                 }
             });
-            for made in &mut MADE.lock().unwrap().as_mut().unwrap()[had..] {
-                made.what = format!("{} in {scene} by {}", made.what, if vello { "Vello" } else { "Skia" });
+            let mut made = MADE.lock().unwrap();
+            let new = &mut made.as_mut().unwrap()[had..];
+            println!("  {name}: {} in {:.1} s", new.len(), since.elapsed().as_secs_f64());
+            for made in &mut *new {
+                made.what = format!("{} in {name}", made.what);
+            }
+            if let Some(asked) = asked.as_ref().filter(|_| !new.is_empty()) {
+                let to = if software() { asked.with_extension("without") } else { asked.clone() };
+                std::fs::create_dir_all(&to).unwrap();
+                std::fs::write(to.join(&name), new.iter().map(|made| format!("{:032x}\n", made.key)).collect::<String>()).unwrap();
             }
         }
     }

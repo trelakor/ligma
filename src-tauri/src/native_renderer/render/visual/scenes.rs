@@ -30,14 +30,19 @@ fn same_from(test: &str, scene: &str, from: Look, to: Look) {
     });
 }
 
+/// Closer than `to`, and further out
+pub(super) fn around(to: Look) -> [Look; 2] {
+    [to.zoomed(to.scale * 2.6).moved(900.0, 400.0), to.zoomed(to.scale * 0.23).moved(-90.0, 50.0)]
+}
+
 fn same_after_zooming_out(scene: &str, at: &str) {
     let to = view(scene, at);
-    same_from(&format!("scenes::{scene}::{at}::same_after_zooming_out"), scene, to.zoomed(to.scale * 2.6).moved(900.0, 400.0), to);
+    same_from(&format!("scenes::{scene}::{at}::same_after_zooming_out"), scene, around(to)[0], to);
 }
 
 fn same_after_zooming_in(scene: &str, at: &str) {
     let to = view(scene, at);
-    same_from(&format!("scenes::{scene}::{at}::same_after_zooming_in"), scene, to.zoomed(to.scale * 0.23).moved(-90.0, 50.0), to);
+    same_from(&format!("scenes::{scene}::{at}::same_after_zooming_in"), scene, around(to)[1], to);
 }
 
 macro_rules! scenes {

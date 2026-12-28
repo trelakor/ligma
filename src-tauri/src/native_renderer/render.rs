@@ -1831,6 +1831,11 @@ static NO_SLICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 #[cfg(test)]
 static SEEMS_SLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// How many of a tile's pictures Skia's given at once, unless it's 0, rather
+/// than by how fast they're drawn
+#[cfg(test)]
+static AT_ONCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn tile_slice() -> Duration {
     #[cfg(test)]
     if NO_SLICE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -11597,6 +11602,11 @@ impl Painter {
                 return None;
             }
             let end = (pending.next + pending.group.max(least).min(most - self.sliced)).min(pending.pictures.len());
+            #[cfg(test)]
+            let end = match AT_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
+                0 => end,
+                count => pending.next.saturating_add(count).min(pending.pictures.len()),
+            };
             let at = Instant::now();
             play(pending.scratch.canvas(), &pending.pictures[pending.next..end], pending.offset, scale);
             let flushing = Instant::now();

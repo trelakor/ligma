@@ -234,12 +234,15 @@ fn check(test: &str, shown: &Picture, what: &str, expected: &Picture, allow: &Al
 
 /// What `draws` gives, which fails where it asks Skia for programs that don't
 /// come with the app, compiled already. Not with a GPU, as one of another make
-/// may have other text for each
+/// may have other text for each. One picture at a time there, as `programs`
+/// has them, not by how fast they're drawn
 fn all_packed<T>(draws: impl FnOnce() -> T) -> T {
     MISSING.lock().unwrap().clear();
+    let one = Set::to(&super::AT_ONCE, software() as usize);
     let drawn = draws();
+    drop(one);
     let missing = std::mem::take(&mut *MISSING.lock().unwrap());
-    if std::env::var_os("LIGMA_VISUAL_SOFTWARE").is_some() {
+    if software() {
         assert!(missing.is_empty(), "{} of Skia's programs don't come with the app, which `npm run programs` has them do: {missing:?}", missing.len());
     }
     drawn

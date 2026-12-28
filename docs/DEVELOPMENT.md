@@ -81,7 +81,7 @@ npm run test:renderer -- --checks       # with D3D12 checking what it's asked, a
 npm run test:renderer -- --no-build     # with the last build
 ```
 
-The app comes with its shaders compiled already, in `src-tauri/src/native_renderer/programs/`, so neither its first start nor what's first drawn with one waits for that: Vello's, and Skia's as the scenes need them. After a change to a shader, `src-tauri/vendor/vello*`, Skia or a scene, `programs`, and with `--software` `scenes` and `skia`, fail until they're made anew, which takes minutes and gives the same files each time:
+The app comes with its shaders compiled already, in `src-tauri/src/native_renderer/programs/`, so neither its first start nor what's first drawn with one waits for that: Vello's, and Skia's as the scenes need them. After a change to a shader, `src-tauri/vendor/vello*`, Skia or a scene, `programs`, and with `--software` `scenes` and `skia`, fail until they're made anew, which takes about a quarter of an hour. Which programs Skia asks for depends a little on when images arrive, so making them again can add or drop a few:
 
 ```powershell
 npm run programs

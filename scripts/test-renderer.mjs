@@ -144,16 +144,22 @@ if (accept) env.LIGMA_VISUAL_ACCEPT = "1";
 if (software) env.LIGMA_VISUAL_SOFTWARE = "1";
 if (checks) Object.assign(env, { LIGMA_NATIVE_DEV: "1", LIGMA_NATIVE_D3D_DEBUG: process.env.LIGMA_NATIVE_D3D_DEBUG || "1" });
 
-// What's compiled can be another where there's no GPU, so it's both
+// What's compiled can be another where there's no GPU, so it's both. Of the
+// scenes each process draws a share
 if (programs) {
   const left = path.join(out, "programs");
   fs.rmSync(left, { recursive: true, force: true });
   fs.mkdirSync(left, { recursive: true });
-  for (const [test, more] of [["left_to_pack", {}], ["left_to_pack", { LIGMA_VISUAL_SOFTWARE: "1" }], ["packs", {}]]) {
-    const { status } = spawnSync(exe, [`${PREFIX}programs::${test}`, "--exact", "--ignored", "--nocapture"], { env: { ...env, ...more, LIGMA_PROGRAMS: left }, stdio: "inherit" });
-    if (status !== 0) process.exit(status ?? 1);
+  const run = (test, more) =>
+    new Promise((resolve) => {
+      const child = spawn(exe, [`${PREFIX}programs::${test}`, "--exact", "--ignored", "--nocapture"], { env: { ...env, ...more, LIGMA_PROGRAMS: left }, stdio: "inherit" });
+      child.on("close", (code) => resolve(code === 0));
+    });
+  for (const more of [{}, { LIGMA_VISUAL_SOFTWARE: "1" }]) {
+    const parts = await Promise.all(Array.from({ length: jobs }, (_, at) => run("left_to_pack", { ...more, LIGMA_PROGRAMS_PART: `${at + 1}` })));
+    if (parts.includes(false)) process.exit(1);
   }
-  process.exit();
+  process.exit((await run("packs", {})) ? 0 : 1);
 }
 
 if (waits || steady) {
