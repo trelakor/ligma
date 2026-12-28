@@ -3809,7 +3809,9 @@ impl Painter {
         let ((ox, phase_x), (oy, phase_y)) = (super::present::phase(view.x * px as f64), super::present::phase(view.y * px as f64));
         let phase = if preview { (0.0, 0.0) } else { (phase_x, phase_y) };
         self.phase = phase;
-        let in_view = Self::tiles_over(ox, oy, width, height, pxb, 0);
+        // Not one past the view's edge where that's a tile's too, which Vello
+        // never draws, and the view would wait for to be sharp
+        let in_view = Self::tiles_over(ox, oy, width - 1, height - 1, pxb, 0);
         let mut around: Vec<TileKey> = Self::tiles_over(ox, oy, width, height, pxb, 1).into_iter().filter(|key| !in_view.contains(key)).collect();
         // Where a pan is headed, so its tiles are drawn before it gets there
         let moving = self.moved.elapsed() < Duration::from_millis(150);
