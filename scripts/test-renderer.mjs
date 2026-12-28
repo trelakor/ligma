@@ -214,19 +214,21 @@ if (!names.length) fail(`no test has ${args.join(" or ")} in its name`);
 // Those of a recording together, in a process of their own, as they share
 // what's drawn of it. The longest first, so the last to finish is short
 const groups = new Map();
-// Those that draw their own, some for a minute and more, a few to a process
-const FEW = { editing: 2, lost: 3, memory: 6, others: 3, rounds: 3, settings: 7 };
+// Those that draw their own, some for a minute and more, a few to a process,
+// and fewer where the processor draws, as one part would wait for them
+const FEW = software ? { bursts: 1, editing: 1, lost: 1, memory: 3, others: 1, rounds: 3, settings: 4, soak: 1, "moving::resized": 4, "figma::in_patterns": 4 } : { editing: 2, lost: 3, memory: 6, others: 3, rounds: 3, settings: 7 };
 const nth = {};
 for (const name of names) {
   const [kind, recording] = name.slice(PREFIX.length).split("::");
-  const key = { scenes: recording, figma: recording, seams: recording, moving: recording, edits: `edits ${recording}`, skia: `skia ${recording}`, close: name, pieces: name, shuffled: name }[kind] ?? (FEW[kind] ? `${kind} ${Math.floor((nth[kind] = (nth[kind] ?? -1) + 1) / FEW[kind])}` : kind);
+  const few = (of) => FEW[of] && `${of} ${Math.floor((nth[of] = (nth[of] ?? -1) + 1) / FEW[of])}`;
+  const key = few(`${kind}::${recording}`) ?? { scenes: recording, figma: recording, seams: recording, moving: recording, edits: `edits ${recording}`, skia: `skia ${recording}`, close: name, pieces: name, shuffled: name }[kind] ?? few(kind) ?? kind;
   groups.set(key, [...(groups.get(key) ?? []), name]);
 }
 const shares = Array.from({ length: parts }, () => []);
 // How long each takes next to one of Figma's pictures, 1.5 s with a GPU and 4 s
-// without, from what "Longest" said
+// without, from what "Took" said
 const WEIGHTS = software
-  ? [[/^close::seen.*(layers|groups)/, 75], [/^close::seen/, 55], [/^close::/, 25], [/^shuffled::images/, 10], [/^shuffled::looks/, 60], [/^shuffled::/, 150], [/^editing::/, 40], [/^bursts::/, 30], [/^lost::/, 25], [/^others::/, 20], [/^moving::resized/, 12], [/^memory::/, 11], [/^rounds::/, 8], [/^pieces::.*glass/, 5], [/^figma::(in_patterns|glass_(groups|layers|settings)|glass)::/, 5], [/^figma::(fading|blurs)::/, 4], [/^figma::(glass|dense|faraway|blends|interface)/, 2], [/^settings::/, 3]]
+  ? [[/^close::seen.*(layers|groups)/, 65], [/^close::seen/, 40], [/^close::/, 25], [/^shuffled::images/, 10], [/^shuffled::looks/, 65], [/^shuffled::/, 130], [/^editing::/, 45], [/^bursts::/, 55], [/^lost::/, 30], [/^soak::/, 24], [/^others::/, 18], [/^moving::resized/, 12], [/^memory::/, 8], [/^rounds::/, 8], [/^settings::/, 5], [/^pieces::.*glass/, 5], [/^figma::in_patterns/, 14], [/^figma::(glass_(groups|layers|settings)|glass|fading|blurs)::/, 4], [/^figma::(turned_things|panes)::/, 3], [/^figma::(glass|dense|faraway|blends|interface|photos)/, 2]]
   : [[/^close::deep/, 45], [/^close::seen/, 7], [/^close::/, 25], [/^shuffled::images/, 4], [/^shuffled::/, 20], [/^editing::/, 6], [/^rounds::/, 5], [/^memory::/, 5]];
 const weight = (group) => group.length * (WEIGHTS.find(([which]) => which.test(group[0].slice(PREFIX.length)))?.[1] ?? 1);
 const size = (share) => share.reduce((sum, group) => sum + weight(group), 0);
@@ -404,7 +406,7 @@ await Promise.all(beside);
 if (tty) process.stdout.write("\r\x1b[K");
 if (whole) console.log(`${others} tests of the rest of Ligma passed`);
 // For parts that take as long as each other
-if (parts > 1) console.log(`Longest: ${lasted.sort((a, b) => b[0] - a[0]).slice(0, 8).map(([took, first, count]) => `${took} s for the ${count} from ${first}`).join(", ")}`);
+if (parts > 1) console.log(`Took: ${lasted.sort((a, b) => b[0] - a[0]).map(([took, first, count]) => `${took} s for the ${count} from ${first}`).join(", ")}`);
 
 // Where Figma's pictures were compared with, against fixed limits too, as
 // figma.json only keeps them from getting further off than they were. Not

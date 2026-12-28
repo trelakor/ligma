@@ -47,7 +47,7 @@ On Windows a few of them go through tabs, windows and splits at random, in a hid
 | Any other script Ligma adds to Figma's page | `npm run test:scripts` |
 | How `effects.rs` makes an effect again as its original changes | `npm run test:effects` |
 
-A pull request that changes the renderer has its pictures checked by GitHub too, without a GPU, and Ligma checked to build on macOS and Linux (`.github/workflows/renderer.yml`). The pictures of what's off are the run's artifacts. Its parts are weighed by what each kind of test took (`WEIGHTS` in `scripts/test-renderer.mjs`), which each says at its end (`Longest`)
+A pull request that changes the renderer has its pictures checked by GitHub too, without a GPU, and Ligma checked to build on macOS and Linux (`.github/workflows/renderer.yml`). The pictures of what's off are the run's artifacts. Its parts are weighed by what each kind of test took (`WEIGHTS` in `scripts/test-renderer.mjs`), which each says at its end (`Took`)
 
 ## Testing how effects follow their original
 
