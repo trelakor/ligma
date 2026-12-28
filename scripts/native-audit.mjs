@@ -2,11 +2,11 @@
 // by view, and lists where they differ and which layers are there.
 //
 // Needs a dev build with the native renderer on and WebView2's remote
-// debugging open, as `LIGMA_NATIVE_RENDERER=1 LIGMA_NATIVE_WINDOW=1
-// LIGMA_NATIVE_DEV=1` and
+// debugging open, as `LIGMA_NATIVE_RENDERER=1 LIGMA_NATIVE_DEV=1` and
 // `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222`, with
-// a Figma Design file open. It moves Figma's view and clears the selection
-// while it runs, and puts both back after
+// a Figma Design file open. While it runs, it has Figma draw its canvas
+// itself, moves its view and clears the selection, and puts all of it back
+// after
 //
 //   node scripts/native-audit.mjs                     the view as it is
 //   node scripts/native-audit.mjs --frames 20         20 top-level layers, fit and at 100%
@@ -32,10 +32,7 @@ const zooms = option("zooms", "fit,1").split(",");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function connect(match) {
-  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-  const target = targets.find((t) => t.type === "page" && t.url.includes(match));
-  if (!target) throw new Error(`no page matching ${match}`);
+async function connect(target) {
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
     ws.addEventListener("open", resolve);
@@ -69,31 +66,78 @@ async function connect(match) {
   return { send, evaluate, close: () => ws.close() };
 }
 
-const figma = await connect("figma.com/design");
-const native = await connect("native.html");
+const pages = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).filter((t) => t.type === "page");
+// Ligma's tab bar, which a dev build takes dev actions from
+const bar = pages.find((t) => /^(http:\/\/tauri\.localhost|tauri:\/\/localhost)\/(index\.html)?$/.test(t.url));
+if (!bar) throw new Error("Ligma's tab bar wasn't found");
+const ligma = await connect(bar);
+// The tab on screen, the one whose frames Ligma is handed
+let figma;
+for (const target of pages.filter((t) => t.url.includes("figma.com/design"))) {
+  const page = await connect(target);
+  if (await page.evaluate("return !document.hidden && !!window.__ligmaHook?.pushTo")) {
+    figma = page;
+    break;
+  }
+  page.close();
+}
+if (!figma) throw new Error("no tab on screen that Ligma draws");
 
 // Figma's canvas as drawn: its buffer, read back, which leaves out the
 // interface over it and the browser's resampling when it's composited at a
 // fraction of a pixel
 async function screenshot() {
   const view = await figma.evaluate("return window.__ligmaNative.view()");
-  const data = await figma.evaluate('return document.querySelector("canvas").toDataURL("image/png").split(",")[1]');
-  const canvas = await figma.evaluate("const c = document.querySelector('canvas'); return { width: c.width, height: c.height }");
-  return { view, data, crop: [0, 0, canvas.width, canvas.height] };
+  const { data, width, height } = await figma.evaluate(`
+    const canvas = document.querySelector(".gpu-view-content canvas") ?? document.querySelector("canvas");
+    return { data: canvas.toDataURL("image/png").split(",")[1], width: canvas.width, height: canvas.height };
+  `);
+  return { view, data, crop: [0, 0, width, height] };
 }
 
-// A screenshot once Figma has stopped drawing: two in a row the same
+// A screenshot once Figma has stopped drawing: four in a row the same, as
+// its worker loads the images it shows anew
 async function settled() {
   await sleep(500);
   let last = await screenshot();
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0, same = 1; i < 40 && same < 4; i++) {
     await sleep(400);
     const next = await screenshot();
-    if (next.data === last.data) return next;
+    same = next.data === last.data ? same + 1 : 1;
     last = next;
   }
   return last;
 }
+
+// Has Figma draw its canvas while Ligma goes on being handed its frames.
+// False if Figma drew it already
+async function handOver() {
+  const already = await figma.evaluate(`
+    const hook = window.__ligmaHook;
+    if (!hook.replacing) return true;
+    hook.workerScene = false;
+    hook.replace(false);
+    return false;
+  `);
+  if (already) return false;
+  // Figma sends its worker the whole scene once something changes, so the
+  // view's set to where it is. Till the worker says it has shown a scene,
+  // its canvas is empty, as it's a fresh worker
+  for (let i = 0; i < 120; i++) {
+    const shown = await figma.evaluate(`
+      const hook = window.__ligmaHook;
+      figma.viewport.center = figma.viewport.center;
+      if (!hook.workerScene) return false;
+      const shown = hook.canvasWorker._channel.request("getCanvasPresentedSceneGeneration", {}).catch(() => 0);
+      return Number(await Promise.race([shown, new Promise((resolve) => setTimeout(resolve, 5000, 0))])) > 0;
+    `);
+    if (shown) return true;
+    await sleep(500);
+  }
+  await takeBack();
+  throw new Error("Figma didn't draw its canvas");
+}
+const takeBack = () => figma.evaluate("window.__ligmaHook.replace(true)");
 
 const saved = await figma.evaluate(
   "return { center: figma.viewport.center, zoom: figma.viewport.zoom, selection: figma.currentPage.selection.map((n) => n.id) }",
@@ -122,6 +166,7 @@ if (frames || ids.length) {
 
 const shots = mkdtempSync(join(tmpdir(), "ligma-audit-"));
 const reports = [];
+const handed = await handOver();
 try {
   await figma.evaluate("figma.currentPage.selection = []");
   // Keep Figma's hover outline off the canvas
@@ -147,7 +192,7 @@ try {
     writeFileSync(path, Buffer.from(data, "base64"));
     const spec = JSON.stringify({ view, figma: path, crop, name });
     const report = JSON.parse(
-      await native.evaluate(`return await window.__TAURI_INTERNALS__.invoke("native_action", { action: ${JSON.stringify(`audit:${spec}`)} })`),
+      await ligma.evaluate(`return await window.__TAURI_INTERNALS__.invoke("native_action", { action: ${JSON.stringify(`audit:${spec}`)} })`),
     );
     reports.push(report);
     console.log(
@@ -160,6 +205,7 @@ try {
     figma.viewport.center = ${JSON.stringify(saved.center)};
     figma.currentPage.selection = ${JSON.stringify(saved.selection)}.map((id) => figma.getNodeById(id)).filter(Boolean);
   `);
+  if (handed) await takeBack();
 }
 
 // The worst regions over every view, with their layers' names
@@ -197,4 +243,4 @@ for (const region of summary.worst.slice(0, 20)) {
   console.log(`  ${region.pixels} px, mean ${region.meanError}, max ${region.maxError} in ${region.view}: ${region.layers.at(-1) ?? "background"}`);
 }
 figma.close();
-native.close();
+ligma.close();
