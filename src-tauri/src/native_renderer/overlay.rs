@@ -34,19 +34,68 @@ use super::rt::{Raw, Schema, Value};
 use super::tree::{Align, Grid, Guides, Kind};
 
 /// A frame's overlay, ready to draw over the scene in device pixels
-pub type Overlay = Option<Drawn>;
+pub type Overlay = Option<Picture>;
 
-/// A frame's overlay: what's on the canvas, moved with it where the view's
-/// moved on from Figma's frame, and the rulers, which stay put but for
-/// their marks, which move with the canvas along each, within it
-#[derive(Clone)]
-pub struct Drawn {
-    pub canvas: Picture,
-    pub rulers: Option<Picture>,
-    /// The marks of the ruler across the top, and of the one down the left,
-    /// with where each ruler shows them
-    pub across: Option<(Picture, Rect)>,
-    pub down: Option<(Picture, Rect)>,
+/// One command drawn, in device pixels, and whether it's drawn where the
+/// screen is rather than the canvas, as the rulers are
+struct Item {
+    picture: Picture,
+    screen: bool,
+    /// Whether it's the layout guides
+    guides: bool,
+}
+
+/// `items` as one picture, the rulers over the rest, as page guides, sent
+/// after them, go under them. Each is a band Figma fills along the top or
+/// the left, with marks along it. Those that span a band are the ruler
+/// itself, the rest its marks and where the selection is
+fn compose(items: &[Item]) -> Option<Picture> {
+    let band = |across: bool| {
+        items.iter().enumerate().filter(|(_, item)| item.screen).map(|(i, item)| (i, item.picture.cull_rect())).find(|(_, r)| match across {
+            true => r.top <= 1.0 && r.width() >= 8.0 * r.height() && r.height() >= 8.0,
+            false => r.left <= 1.0 && r.height() >= 8.0 * r.width() && r.width() >= 8.0,
+        })
+    };
+    let (top, left) = (band(true), band(false));
+    let first = top.iter().chain(&left).map(|(i, _)| *i).min().unwrap_or(usize::MAX);
+    let (top, left) = (top.map(|(_, r)| r), left.map(|(_, r)| r));
+    // Across a band, wherever along it, as marks run past its ends. A
+    // picture's bounds leave room for the miters of its strokes
+    let within = |from: f32, to: f32, start: f32, end: f32| from >= start - 4.0 && to <= end + 4.0;
+    let inside = |i: usize, r: &Rect, band: Option<Rect>| {
+        i >= first
+            && band.is_some_and(|band| match band.width() > band.height() {
+                true => within(r.top, r.bottom, band.top, band.bottom),
+                false => within(r.left, r.right, band.left, band.right),
+            })
+    };
+    let mut parts: [Vec<&Picture>; 4] = Default::default();
+    for (i, item) in items.iter().enumerate() {
+        let r = item.picture.cull_rect();
+        let which = match (item.screen, inside(i, &r, top), inside(i, &r, left)) {
+            (true, true, false) if top.is_some_and(|band| r.width() < band.width() / 2.0) => 2,
+            (true, false, true) if left.is_some_and(|band| r.height() < band.height() / 2.0) => 3,
+            (true, true, _) | (true, _, true) => 1,
+            _ => 0,
+        };
+        parts[which].push(&item.picture);
+    }
+    // Each ruler's marks within it, past where the other crosses it
+    let across = top.map(|band| Rect::from_ltrb(left.map_or(band.left, |left| left.right.max(band.left)), band.top, band.right, band.bottom));
+    let down = left.map(|band| Rect::from_ltrb(band.left, top.map_or(band.top, |top| top.bottom.max(band.top)), band.right, band.bottom));
+    let mut recorder = PictureRecorder::new();
+    let canvas = recorder.begin_recording(Rect::from_xywh(-1e5, -1e5, 2e5, 2e5), false);
+    for (part, clip) in parts.iter().zip([None, None, across, down]) {
+        canvas.save();
+        if let Some(clip) = clip {
+            canvas.clip_rect(clip, skia_safe::ClipOp::Intersect, true);
+        }
+        for picture in part {
+            canvas.draw_picture(picture, None, None);
+        }
+        canvas.restore();
+    }
+    recorder.finish_recording_as_picture(None)
 }
 
 /// Where a frame shows Figma's canvas, as its header says: a unit of it in
@@ -58,95 +107,6 @@ pub struct Place {
     pub origin: (f64, f64),
     pub size: (f64, f64),
     pub dpr: f64,
-}
-
-/// One command drawn, in device pixels, and whether it's drawn where the
-/// screen is rather than the canvas, as the rulers are
-struct Item {
-    picture: Picture,
-    screen: bool,
-    /// Whether it's the layout guides
-    guides: bool,
-}
-
-impl Drawn {
-    /// The rulers are drawn where the screen is, last, each a band Figma
-    /// fills along the top or the left, with marks along it. Those that
-    /// span a band are the ruler itself, the rest its marks and where the
-    /// selection is
-    fn compose(items: &[Item]) -> Option<Drawn> {
-        let band = |across: bool| {
-            items.iter().enumerate().filter(|(_, item)| item.screen).map(|(i, item)| (i, item.picture.cull_rect())).find(|(_, r)| match across {
-                true => r.top <= 1.0 && r.width() >= 8.0 * r.height() && r.height() >= 8.0,
-                false => r.left <= 1.0 && r.height() >= 8.0 * r.width() && r.width() >= 8.0,
-            })
-        };
-        let (top, left) = (band(true), band(false));
-        let first = top.iter().chain(&left).map(|(i, _)| *i).min().unwrap_or(usize::MAX);
-        let (top, left) = (top.map(|(_, r)| r), left.map(|(_, r)| r));
-        // Across a band, wherever along it, as marks run past its ends. A
-        // picture's bounds leave room for the miters of its strokes
-        let within = |from: f32, to: f32, start: f32, end: f32| from >= start - 4.0 && to <= end + 4.0;
-        let inside = |i: usize, r: &Rect, band: Option<Rect>| {
-            i >= first
-                && band.is_some_and(|band| match band.width() > band.height() {
-                    true => within(r.top, r.bottom, band.top, band.bottom),
-                    false => within(r.left, r.right, band.left, band.right),
-                })
-        };
-        let bounds = Rect::from_xywh(-1e5, -1e5, 2e5, 2e5);
-        let mut recorders: [PictureRecorder; 4] = std::array::from_fn(|_| PictureRecorder::new());
-        let mut used = [false; 4];
-        for recorder in &mut recorders {
-            recorder.begin_recording(bounds, false);
-        }
-        for (i, item) in items.iter().enumerate() {
-            let r = item.picture.cull_rect();
-            let (in_top, in_left) = (inside(i, &r, top), inside(i, &r, left));
-            let which = match (item.screen, in_top, in_left) {
-                (true, true, false) if top.is_some_and(|band| r.width() < band.width() / 2.0) => 2,
-                (true, false, true) if left.is_some_and(|band| r.height() < band.height() / 2.0) => 3,
-                (true, true, _) | (true, _, true) => 1,
-                _ => 0,
-            };
-            used[which] = true;
-            if let Some(canvas) = recorders[which].recording_canvas() {
-                canvas.draw_picture(&item.picture, None, None);
-            }
-        }
-        let [canvas, rulers, across, down] = recorders.map(|mut recorder| recorder.finish_recording_as_picture(None));
-        let canvas = canvas?;
-        let rulers = rulers.filter(|_| used[1]);
-        // Each ruler's marks within it, past where the other crosses it
-        let across = across.filter(|_| used[2]).zip(top.map(|band| Rect::from_ltrb(left.map_or(band.left, |left| left.right.max(band.left)), band.top, band.right, band.bottom)));
-        let down = down.filter(|_| used[3]).zip(left.map(|band| Rect::from_ltrb(band.left, top.map_or(band.top, |top| top.bottom.max(band.top)), band.right, band.bottom)));
-        Some(Drawn { canvas, rulers, across, down })
-    }
-
-    /// Draws it over the scene, stretched as the scene is and moved with it,
-    /// `ahead` pixels on from Figma's frame
-    pub fn paint(&self, canvas: &Canvas, (sx, sy): (f32, f32), (ax, ay): (f32, f32)) {
-        canvas.save();
-        canvas.translate((-ax, -ay));
-        canvas.scale((sx, sy));
-        canvas.draw_picture(&self.canvas, None, None);
-        canvas.restore();
-        // The rulers stay put, their marks moved with the scene along each,
-        // within it
-        let rulers = self.rulers.as_ref().map(|picture| (picture, (0.0, 0.0), None));
-        let across = self.across.as_ref().map(|(picture, within)| (picture, (ax, 0.0), Some(within)));
-        let down = self.down.as_ref().map(|(picture, within)| (picture, (0.0, ay), Some(within)));
-        for (picture, (bx, by), within) in [rulers, across, down].into_iter().flatten() {
-            canvas.save();
-            canvas.scale((sx, sy));
-            if let Some(within) = within {
-                canvas.clip_rect(within, skia_safe::ClipOp::Intersect, true);
-            }
-            canvas.translate((-bx / sx, -by / sy));
-            canvas.draw_picture(picture, None, None);
-            canvas.restore();
-        }
-    }
 }
 
 /// Frames in a row whose overlay can't be read, and for how long, before
@@ -200,7 +160,7 @@ struct Last {
     place: Place,
     /// Whether it has layout guides, which the place moves too
     guided: bool,
-    drawn: Drawn,
+    drawn: Picture,
 }
 
 struct Cropped {
@@ -296,7 +256,7 @@ impl Decoder {
                 }
             }
         }
-        let drawn = Drawn::compose(&items)?;
+        let drawn = compose(&items)?;
         let guided = items.iter().any(|item| item.guides);
         self.last = Some(Last { bytes: bytes.to_vec(), place, guided, drawn: drawn.clone() });
         Some(drawn)

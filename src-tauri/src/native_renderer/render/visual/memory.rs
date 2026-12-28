@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Graphics::{Direct3D12::*, Dxgi::{Common::*, *}};
 
-use skia_safe::{Color4f, Paint, PaintStyle, Path, PathBuilder, PictureRecorder, Point, Rect};
+use skia_safe::{Color4f, Paint, PaintStyle, Path, PathBuilder, Picture, PictureRecorder, Point, Rect};
 
 use super::super::super::committed;
 use super::super::super::effect_host::{Host, MOST};
 use super::super::super::effects::{self, HELD_RUNNING, HELD_TIMES, HOSTS};
-use super::super::super::overlay::{self, Decoder, Drawn};
+use super::super::super::overlay::{self, Decoder};
 use super::super::super::present::{Device, CACHED, COARSE_SHOWN, SHOWN};
 use super::super::super::rt::{Schema, Value};
 use super::super::super::run;
@@ -47,17 +47,17 @@ fn big() -> Path {
 }
 
 /// As at another zoom, each of which has outlines of its own
-fn zoomed(drawn: Drawn, scale: f32) -> Drawn {
+fn zoomed(drawn: Picture, scale: f32) -> Picture {
     let mut recorder = PictureRecorder::new();
     let canvas = recorder.begin_recording(Rect::from_wh(1e4, 1e4), false);
     canvas.scale((scale, scale));
-    canvas.draw_picture(&drawn.canvas, None, None);
+    canvas.draw_picture(&drawn, None, None);
     let mut paint = Paint::new(Color4f::new(0.05, 0.6, 1.0, 1.0), None);
     paint.set_anti_alias(true);
     canvas.draw_path(&big(), &paint);
     paint.set_style(PaintStyle::Stroke).set_stroke_width(1.5);
     canvas.draw_path(&big(), &paint);
-    Drawn { canvas: recorder.finish_recording_as_picture(None).expect("a picture"), ..drawn }
+    recorder.finish_recording_as_picture(None).expect("a picture")
 }
 
 /// What Skia makes to draw selections, outlines and labels over the scene

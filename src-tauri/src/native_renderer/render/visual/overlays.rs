@@ -49,12 +49,12 @@ fn play(fixture: &Fixture) -> HashMap<String, Result<Picture, String>> {
     states
 }
 
-fn raster(drawn: Option<&overlay::Drawn>, (width, height): (f64, f64)) -> Picture {
+fn raster(drawn: Option<&skia_safe::Picture>, (width, height): (f64, f64)) -> Picture {
     let (width, height) = (width.round() as u32, height.round() as u32);
     let mut surface = skia_safe::surfaces::raster_n32_premul((width as i32, height as i32)).unwrap();
     surface.canvas().clear(skia_safe::Color::from_rgb(230, 230, 230));
     if let Some(drawn) = drawn {
-        drawn.paint(surface.canvas(), (1.0, 1.0), (0.0, 0.0));
+        surface.canvas().draw_picture(drawn, None, None);
     }
     let info = skia_safe::ImageInfo::new((width as i32, height as i32), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
     let mut rgba = vec![0; (width * height * 4) as usize];

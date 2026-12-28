@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use skia_safe::gpu::d3d::{BackendContext, TextureResourceInfo};
 use skia_safe::gpu::{self, BackendRenderTarget, BackendTexture, DirectContext, Protected, SurfaceOrigin, SyncCpu};
-use skia_safe::{AlphaType, Color4f, ColorType, Data, FilterMode, Image, Matrix, MipmapMode, Paint, Rect, SamplingOptions, Surface, TileMode};
+use skia_safe::{AlphaType, Color4f, ColorType, Data, FilterMode, Image, Matrix, MipmapMode, Paint, Picture, Rect, SamplingOptions, Surface, TileMode};
 use windows::core::Interface;
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Graphics::Direct3D12::{
@@ -513,7 +513,7 @@ impl Hub {
 
     /// Frame `seq` of the render tree: its view, what Figma draws over the
     /// canvas in it, whether it `edits` the scene, and how long it took
-    pub fn frame_view(&self, seq: u64, view: View, overlay: Overlay, edits: bool, made: Option<Made>, sent: f64) {
+    pub fn frame_view(&self, seq: u64, view: View, overlay: Overlay, edits: bool, made: Option<Made>, _sent: f64) {
         let mut frames = self.frames.lock().unwrap();
         // Lost track: those before go
         if frames.back().is_some_and(|last| last.seq >= seq) {
@@ -522,7 +522,7 @@ impl Hub {
             self.page_says.store(false, Ordering::Relaxed);
         }
         let nth = self.came.fetch_add(1, Ordering::Relaxed) + 1;
-        frames.push_back(FrameView { nth, seq, view: view.clone(), overlay, edits, made, came: Instant::now(), sent });
+        frames.push_back(FrameView { nth, seq, view: view.clone(), overlay, edits, made, came: Instant::now() });
         while frames.len() > 256 {
             frames.pop_front();
         }
@@ -550,7 +550,7 @@ impl Hub {
     fn pick(&self, seq: u64, timed: u64) -> Result<Picked, Option<Duration>> {
         let mut frames = self.frames.lock().unwrap();
         if frames.is_empty() {
-            return self.view.lock().unwrap().clone().map(|view| Picked { view, overlay: None, nth: timed, seq, oldest: None, wait: None, came: None, sent: 0.0, gate: None }).ok_or(None);
+            return self.view.lock().unwrap().clone().map(|view| Picked { view, overlay: None, nth: timed, seq, oldest: None, wait: None, gate: None }).ok_or(None);
         }
         let mut take = None;
         let mut wait = None;
@@ -585,7 +585,7 @@ impl Hub {
         let oldest = frames.iter().take(take + 1).filter(|frame| frame.nth > timed).find_map(|frame| frame.made);
         frames.drain(..take);
         let frame = frames.front().ok_or(wait)?;
-        Ok(Picked { view: frame.view.clone(), overlay: frame.overlay.clone(), nth: frame.nth, seq: frame.seq, oldest, wait, came: Some(frame.came), sent: frame.sent, gate })
+        Ok(Picked { view: frame.view.clone(), overlay: frame.overlay.clone(), nth: frame.nth, seq: frame.seq, oldest, wait, gate })
     }
 
     /// Waits till the page has drawn frame `seq`, or `until`
@@ -636,8 +636,6 @@ struct FrameView {
     edits: bool,
     made: Option<Made>,
     came: Instant,
-    /// When Figma sent it, in ms since the epoch
-    sent: f64,
 }
 
 struct Picked {
@@ -649,9 +647,6 @@ struct Picked {
     /// How long till a frame after it that changes the scene is shown
     /// without waiting for it
     wait: Option<Duration>,
-    /// When it came and when Figma sent it, for frames between Figma's
-    came: Option<Instant>,
-    sent: f64,
     /// Presented once the page has drawn this frame, or at the latest then
     gate: Option<(u64, Instant)>,
 }
@@ -693,12 +688,11 @@ pub struct Piece {
 }
 
 /// What decides a frame's pixels but for its view, what's over it and its
-/// size: the frame of Figma's, how far the view's moved on from it, the
-/// background, and each piece's texture as of when it was drawn and where
+/// size: the frame of Figma's, the background, and each piece's texture as of when it was drawn and where
 /// it goes. Layers only marked out of date look the same
-type Look = (u64, (u32, u32), [u32; 4], bool, bool, Vec<(usize, u64, [u32; 4], Vec<skia_safe::IRect>, bool)>);
+type Look = (u64, [u32; 4], bool, bool, Vec<(usize, u64, [u32; 4], Vec<skia_safe::IRect>, bool)>);
 
-fn look_of(snapshot: &Snapshot, pieces: &[Piece], seq: u64, ahead: (f32, f32)) -> Look {
+fn look_of(snapshot: &Snapshot, pieces: &[Piece], seq: u64) -> Look {
     let pieces = pieces
         .iter()
         .map(|piece| {
@@ -707,7 +701,7 @@ fn look_of(snapshot: &Snapshot, pieces: &[Piece], seq: u64, ahead: (f32, f32)) -
             (Arc::as_ptr(&layer.tex) as usize, layer.drawn, dest, skia_safe::region::Iterator::new(&piece.clip).collect(), piece.square)
         })
         .collect();
-    (seq, (ahead.0.to_bits(), ahead.1.to_bits()), snapshot.background.as_array().map(f32::to_bits), snapshot.transparent, snapshot.dark, pieces)
+    (seq, snapshot.background.as_array().map(f32::to_bits), snapshot.transparent, snapshot.dark, pieces)
 }
 
 /// What a frame of `view` in a window `size` is composed of: `layers`
@@ -1181,8 +1175,6 @@ struct Composed {
 
 pub struct Screen {
     context: DirectContext,
-    /// The window frames go to
-    window: isize,
     layer: Option<Composed>,
     swap_chain: IDXGISwapChain3,
     /// Signaled when the swap chain takes another frame, so each frame is
@@ -1208,11 +1200,6 @@ pub struct Screen {
     owed: Option<Made>,
     timed: u64,
     timed_at: f64,
-    /// Where the view's headed between Figma's frames (see `ahead`)
-    pan: Pan,
-    /// How far ahead of Figma's last frame the frame being drawn is, in
-    /// device pixels, which what Figma draws over the scene moves by too
-    ahead_px: (f32, f32),
     /// For the trace, presents not seen on screen yet: the swap chain's
     /// count of each, the frame and when it was presented
     on_screen: std::collections::VecDeque<(u32, u64, f64)>,
@@ -2086,9 +2073,6 @@ impl Screen {
             Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
             ..Default::default()
         };
-        let window = match output {
-            Output::Window(hwnd) | Output::Layer(hwnd) => hwnd,
-        };
         let (swap_chain, layer): (IDXGISwapChain3, Option<Composed>) = match output {
             Output::Window(hwnd) => {
                 let chain: IDXGISwapChain1 = unsafe { device.factory.CreateSwapChainForHwnd(&backend.queue, HWND(hwnd as *mut _), &desc(false), None, None) }
@@ -2120,7 +2104,6 @@ impl Screen {
         };
         let mut screen = Screen {
             context,
-            window,
             layer,
             swap_chain,
             waitable,
@@ -2137,8 +2120,6 @@ impl Screen {
             timed: 0,
             lost: false,
             timed_at: 0.0,
-            pan: Pan::default(),
-            ahead_px: (0.0, 0.0),
             on_screen: std::collections::VecDeque::new(),
             _adapters: device.adapters.clone(),
             clocks: super::clocks::Clocks::new(&device.device, unsafe { device.adapter.GetDesc1() }.map_or(0, |desc| desc.VendorId)),
@@ -2377,7 +2358,7 @@ impl Screen {
             }
             drop(taking);
             let picked = current.as_ref().ok_or(None).and_then(|snapshot| hub.pick(snapshot.changes, self.timed).map(|picked| (snapshot.clone(), picked)));
-            let (snapshot, Picked { view, overlay, nth, seq, oldest, wait, came, sent, gate }) = match picked {
+            let (snapshot, Picked { view, overlay, nth, seq, oldest, wait, gate }) = match picked {
                 Ok(picked) => picked,
                 Err(wait) => {
                     // The render thread pokes once there's more, and the GPU
@@ -2452,34 +2433,15 @@ impl Screen {
                     shown = None;
                     look = None;
                 }
-                self.pan.canvas = at.map(|(x, y)| (self.window, (x, y, self.size.0 as i32, self.size.1 as i32)));
             }
-            // Between Figma's frames, the view moved on as it's moving,
-            // where what's drawn covers it there
-            let age = came.map_or(f64::INFINITY, |came| came.elapsed().as_secs_f64() * 1000.0);
-            let px = view.px(self.size.0) as f64;
-            let ahead = (predicting() && came.is_some()).then(|| self.pan.ahead(seq, sent, age, &view, px)).flatten();
-            let (view, by) = match ahead {
-                Some((moved, by)) if cover_over(&snapshot.layers, snapshot.layers.len(), snapshot.content, &moved, self.size).1.is_none() => (moved, by),
-                Some((moved, by)) => {
-                    let hole = cover_over(&snapshot.layers, snapshot.layers.len(), snapshot.content, &moved, self.size).1.map(|hole| *hole.bounds());
-                    let kinds: Vec<String> = snapshot.layers.iter().map(|layer| format!("{:?}@{},{} {}x{} px={:.3}", layer.kind, layer.x, layer.y, layer.tex.width, layer.tex.height, layer.px)).take(6).collect();
-                    super::render::trace(|| format!("present not ahead by {:.1},{:.1}: hole {hole:?}, {} layers {kinds:?}", by.0 * px, by.1 * px, snapshot.layers.len()));
-                    self.pan.not_ahead();
-                    (view, (0.0, 0.0))
-                }
-                None => (view, (0.0, 0.0)),
-            };
-            self.ahead_px = ((by.0 * px) as f32, (by.1 * px) as f32);
-            let wake = if predicting() { self.pan.wake(age) } else { None };
-            let now = (snapshot.serial, view.clone(), overlay.as_ref().map(|drawn| drawn.canvas.unique_id()), self.size);
+            let now = (snapshot.serial, view.clone(), overlay.as_ref().map(|drawn| drawn.unique_id()), self.size);
             if shown.as_ref() == Some(&now) {
                 // Nothing to show that isn't on screen already, so it's
                 // not waiting for anything
                 self.owed = None;
                 self.let_go_of_read();
                 drop(snapshot);
-                seen = hub.wait(seen, self.longest(wait.into_iter().chain(wake).min()));
+                seen = hub.wait(seen, self.longest(wait));
                 continue;
             }
             // Each frame is of one snapshot, all of one moment of the page,
@@ -2589,14 +2551,14 @@ impl Screen {
             if hole.is_some() && !again {
                 path = 3;
             }
-            let then = (source.serial, view.clone(), overlay.as_ref().map(|drawn| drawn.canvas.unique_id()), self.size);
+            let then = (source.serial, view.clone(), overlay.as_ref().map(|drawn| drawn.unique_id()), self.size);
             if shown.as_ref() == Some(&then) {
                 // As on screen already, till what's new to the view's
                 // waited for long enough
                 self.owed = None;
                 drop((snapshot, source, before));
                 let hold = standing.then(|| HOLD_MOST.saturating_sub(held.map_or(Duration::ZERO, |at| at.elapsed())));
-                seen = hub.wait(seen, self.longest(wait.into_iter().chain(wake).chain(hold).min()));
+                seen = hub.wait(seen, self.longest(wait.into_iter().chain(hold).min()));
                 continue;
             }
             if !(hole.is_some() && undrawn) && !standing {
@@ -2606,7 +2568,7 @@ impl Screen {
             // The same pixels as on screen aren't presented again, as when
             // an edit's handed over before it's drawn and its layer's only
             // marked out of date, which took the GPU as it began drawing it
-            let looks = (path == 0).then(|| look_of(&source, &pieces, seq, self.ahead_px));
+            let looks = (path == 0).then(|| look_of(&source, &pieces, seq));
             if let Some(looks) = &looks {
                 let same = look.as_ref().is_some_and(|(was, at)| shown.as_ref() == Some(at) && (&at.1, at.2, at.3) == (&then.1, then.2, then.3) && was == looks);
                 if same && *hub.whole_tab.lock().unwrap() == source.tab {
@@ -2619,7 +2581,7 @@ impl Screen {
                     shown = Some(then);
                     complete_view = Some(view.clone());
                     complete = Some(kept_of(&source, &pieces));
-                    seen = hub.wait(seen, self.longest(wait.into_iter().chain(wake).min()));
+                    seen = hub.wait(seen, self.longest(wait));
                     continue;
                 }
             }
@@ -2743,7 +2705,7 @@ impl Screen {
     /// Shows `pieces` of `snapshot` at `view`, and what Figma draws over it
     /// in frame `seq`, presented once the page has drawn the frame `gate` is
     /// for, as the GPU draws it meanwhile
-    fn frame(&mut self, snapshot: &Snapshot, pieces: &[Piece], view: &View, overlay: Option<&super::overlay::Drawn>, seq: u64, gate: Option<(&Hub, (u64, Instant))>) {
+    fn frame(&mut self, snapshot: &Snapshot, pieces: &[Piece], view: &View, overlay: Option<&Picture>, seq: u64, gate: Option<(&Hub, (u64, Instant))>) {
         let framing = super::span::span("frame");
         let start = Instant::now();
         self.drew = start;
@@ -2763,7 +2725,10 @@ impl Screen {
         record(&mut self.context, &self.patterns, snapshot, &images, pieces, view, size, seq);
         if let Some(overlay) = overlay {
             let (sx, sy) = view.stretch(size);
-            overlay.paint(canvas, (sx as f32, sy as f32), self.ahead_px);
+            canvas.save();
+            canvas.scale((sx as f32, sy as f32));
+            canvas.draw_picture(overlay, None, None);
+            canvas.restore();
         }
         #[cfg(test)]
         if let Some(tap) = self.tap.as_mut().filter(|_| !super::span::watched() && !super::render::bare() && self.layer.as_ref().is_none_or(|layer| layer.at.is_some())) {
@@ -2890,7 +2855,7 @@ impl Screen {
             let used: Vec<String> = used.iter().filter(|(_, _, shown)| *shown > 0.0).map(|(layer_px, kind, shown)| format!("{:.2}{kind:?}{:.0}%", layer_px / px, shown / area * 100.0)).collect();
             let coarsest = pieces.iter().filter(|piece| !piece.clip.is_empty()).map(|piece| snapshot.layers[piece.layer].px / px).fold(1.0f32, f32::min);
             format!(
-                "present seq={seq} at={presented:.2} px={px:.3} layers={} encoded={:.1} rendered={:.1} holes=false x={} y={} placed={:?} drawn={} coarse={:.2} coarsest={coarsest:.2} serial={} path={} used={} ahead={:.1},{:.1} pan={} call={call_at:.2}",
+                "present seq={seq} at={presented:.2} px={px:.3} layers={} encoded={:.1} rendered={:.1} holes=false x={} y={} placed={:?} drawn={} coarse={:.2} coarsest={coarsest:.2} serial={} path={} used={} call={call_at:.2}",
                 pieces.len(),
                 encoded.as_secs_f64() * 1000.0,
                 rendered.as_secs_f64() * 1000.0,
@@ -2902,9 +2867,6 @@ impl Screen {
                 snapshot.serial,
                 PATH.load(Ordering::Relaxed),
                 used.join(","),
-                self.ahead_px.0,
-                self.ahead_px.1,
-                if self.pan.following() { "pointer" } else if self.pan.wheel.is_some() { "wheel" } else if self.pan.velocity.is_some() { "velocity" } else { "-" }
             )
         });
         // Once a frame of Figma's, not again as what's drawn under it gets
