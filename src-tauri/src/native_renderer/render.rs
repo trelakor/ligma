@@ -4055,7 +4055,7 @@ impl Painter {
         // tiles are shown, which a frame only moves
         // Not with a button held, as the view's about to be dragged again,
         // and drawing all of it can take the GPU hundreds of milliseconds
-        let still = self.moved.elapsed() >= PHASE_STILL && !super::present::pointer_held();
+        let still = self.moved.elapsed() >= PHASE_STILL;
         let sharp = in_view.iter().all(|key| self.tiles.get(key).is_some_and(|tile| !tile.stale && tile.exact));
         let whole_at = self.whole.as_ref().is_some_and(|whole| whole.covers((ox, oy, pxb), width, height) && whole.layer.phase == phase && !whole.stale && whole.patch.is_empty() && !whole.rough && whole.vello && !whole.patched);
         let unchecked_at = self.unchecked.as_ref().is_some_and(|unchecked| unchecked.at == (ox, oy, pxb) && unchecked.layer.covers(unchecked.at, width, height) && unchecked.layer.phase == phase);
@@ -4086,7 +4086,7 @@ impl Painter {
             Some(at) => Some(whole_later.unwrap_or(Duration::MAX).min(at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))),
             None => whole_later,
         };
-        let whole_later = match (chunk && !still && !super::present::pointer_held()).then(|| PHASE_STILL.saturating_sub(self.moved.elapsed()).max(Duration::from_millis(1))) {
+        let whole_later = match (chunk && !still).then(|| PHASE_STILL.saturating_sub(self.moved.elapsed()).max(Duration::from_millis(1))) {
             Some(phase_later) => Some(whole_later.map_or(phase_later, |later| later.min(phase_later))),
             None => whole_later,
         };

@@ -1259,11 +1259,6 @@ pub enum Presented {
     Frame { seq: u64, drawn: u64, view: View, rgba: Vec<u8>, size: (u32, u32) },
 }
 
-/// Whether a mouse button is held. Nothing samples the pointer, so never
-pub(super) fn pointer_held() -> bool {
-    false
-}
-
 impl Drop for Screen {
     fn drop(&mut self) {
         let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.waitable) };
