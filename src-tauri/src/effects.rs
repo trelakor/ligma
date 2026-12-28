@@ -1776,6 +1776,10 @@ const PAGE_JS: &str = r##"(() => {
     while (page && page.type !== "PAGE") page = page.parent;
     if (page) page.selection = nodes;
   };
+  // What to make an effect from: while a stack's made again that's given, as
+  // another page may be shown by then, with its own selection
+  let making = null;
+  const pickedFor = (figma, run) => (run && making) || figma.currentPage.selection;
   // An effect with others made from it
   const underOthers = (group) => stackOf(group).indexOf(group) > 0;
   // While a stack's made again, each effect in it doesn't commit on its
@@ -1865,7 +1869,7 @@ const PAGE_JS: &str = r##"(() => {
 
   const openRepeater = (figma, edit = false, run = null) => {
     if (repeating || disintegrating || crushing || filtering || filling || vectoring) return;
-    const selected = figma.currentPage.selection;
+    const selected = pickedFor(figma, run);
     if (selected.length !== 1) {
       figma.notify(selected.length ? "Select one layer to repeat" : "Select a layer to repeat", { timeout: 2000 });
       return;
@@ -1917,7 +1921,7 @@ const PAGE_JS: &str = r##"(() => {
       try {
         current.wrap = figma.group([source], parent, current.home.index);
         current.wrap.name = `Repeater · ${plainName(source.name)}`;
-        figma.currentPage.selection = [current.wrap];
+        selectOwn([current.wrap]);
       } catch {
         current.wrap = null;
       }
@@ -3492,7 +3496,7 @@ const PAGE_JS: &str = r##"(() => {
 
   const openDisintegrate = async (figma, edit = false, run = null) => {
     if (repeating || disintegrating || crushing || filtering || filling || vectoring) return;
-    const selected = figma.currentPage.selection;
+    const selected = pickedFor(figma, run);
     if (selected.length !== 1) {
       figma.notify(selected.length ? "Select one layer to disintegrate" : "Select a layer to disintegrate", { timeout: 2000 });
       return;
@@ -3580,7 +3584,7 @@ const PAGE_JS: &str = r##"(() => {
       current.result.setSharedPluginData(PLUGIN, ROLE, "result");
       current.result.visible = false;
     }
-    figma.currentPage.selection = [current.wrap ?? current.group ?? current.result];
+    selectOwn([current.wrap ?? current.group ?? current.result]);
     current.ready = true;
     if (run) return applyDisintegrate(current);
     refreshDisintegrate(current);
@@ -4376,7 +4380,7 @@ const PAGE_JS: &str = r##"(() => {
 
   const openBitcrush = async (figma, edit = false, run = null) => {
     if (repeating || disintegrating || crushing || filtering || filling || vectoring) return;
-    const selected = figma.currentPage.selection;
+    const selected = pickedFor(figma, run);
     if (selected.length !== 1) {
       figma.notify(selected.length ? "Select one layer to bitcrush" : "Select a layer to bitcrush", { timeout: 2000 });
       return;
@@ -4462,7 +4466,7 @@ const PAGE_JS: &str = r##"(() => {
       current.result.setSharedPluginData(PLUGIN, ROLE, "result");
       current.result.visible = false;
     }
-    figma.currentPage.selection = [current.wrap ?? current.group ?? current.result];
+    selectOwn([current.wrap ?? current.group ?? current.result]);
     current.ready = true;
     if (run) return applyBitcrush(current);
     refreshBitcrush(current);
@@ -5621,7 +5625,7 @@ const PAGE_JS: &str = r##"(() => {
 
   const openFilter = async (spec, figma, edit = false, run = null) => {
     if (repeating || disintegrating || crushing || filtering || filling || vectoring) return;
-    const selected = figma.currentPage.selection;
+    const selected = pickedFor(figma, run);
     if (selected.length !== 1) {
       figma.notify(selected.length ? `Select one layer for ${spec.name}` : `Select a layer for ${spec.name}`, { timeout: 2000 });
       return;
@@ -5704,7 +5708,7 @@ const PAGE_JS: &str = r##"(() => {
       current.result.setSharedPluginData(PLUGIN, ROLE, "result");
       current.result.visible = false;
     }
-    figma.currentPage.selection = [current.wrap ?? current.group ?? current.result];
+    selectOwn([current.wrap ?? current.group ?? current.result]);
     current.ready = true;
     if (run) return applyFilter(current);
     refreshFilter(current);
@@ -10155,7 +10159,7 @@ const PAGE_JS: &str = r##"(() => {
   };
   const openFill = async (figma, edit = false, run = null) => {
     if (repeating || disintegrating || crushing || filtering || filling || vectoring) return;
-    const selected = figma.currentPage.selection;
+    const selected = pickedFor(figma, run);
     if (!selected.length) {
       figma.notify("Select a shape or text to fill, and the layers to fill it with", { timeout: 2500 });
       return;
@@ -10224,7 +10228,7 @@ const PAGE_JS: &str = r##"(() => {
       try {
         current.wrap = figma.group([container], parent, current.home.index);
         current.wrap.name = `Shape Fill · ${plainName(container.name)}`;
-        figma.currentPage.selection = [current.wrap];
+        selectOwn([current.wrap]);
       } catch {
         current.wrap = null;
       }
@@ -10465,7 +10469,7 @@ const PAGE_JS: &str = r##"(() => {
       } catch {
         current.figma.notify("Couldn't use that layer", { timeout: 2000 });
       }
-      current.figma.currentPage.selection = [current.wrap ?? current.group ?? current.container].filter((one) => one && !one.removed);
+      selectOwn([current.wrap ?? current.group ?? current.container].filter((one) => one && !one.removed));
       refill(current);
       show();
     });
@@ -11316,7 +11320,7 @@ const PAGE_JS: &str = r##"(() => {
 
   const openVector = async (spec, figma, edit = false, run = null) => {
     if (repeating || disintegrating || crushing || filtering || filling || vectoring) return;
-    const selected = figma.currentPage.selection;
+    const selected = pickedFor(figma, run);
     if (!selected.length) {
       figma.notify(spec.ask, { timeout: 2500 });
       return;
@@ -11399,7 +11403,7 @@ const PAGE_JS: &str = r##"(() => {
       try {
         current.wrap = figma.group([source], parent, current.home.index);
         current.wrap.name = `${spec.name} · ${plainName(source.name)}`;
-        figma.currentPage.selection = [current.wrap];
+        selectOwn([current.wrap]);
       } catch {
         current.wrap = null;
       }
@@ -11749,7 +11753,7 @@ const PAGE_JS: &str = r##"(() => {
             } catch {
               current.figma.notify("Couldn't use that layer", { timeout: 2000 });
             }
-            current.figma.currentPage.selection = [current.wrap ?? current.group ?? current.source].filter((one) => one && !one.removed);
+            selectOwn([current.wrap ?? current.group ?? current.source].filter((one) => one && !one.removed));
             scheduleVector(current);
             show();
           });
@@ -14781,7 +14785,8 @@ const PAGE_JS: &str = r##"(() => {
       if (top.getSharedPluginData(PLUGIN, ROLE) === "source") top.setSharedPluginData(PLUGIN, ROLE, "");
       top.visible = true;
       for (const { group, effect, settings, off } of [...layers].reverse()) {
-        figma.currentPage.selection = [top];
+        making = [top];
+        selectOwn(making);
         await effect.open(figma, false, settings);
         // Made from what was given
         const made = top.parent;
@@ -14872,6 +14877,7 @@ const PAGE_JS: &str = r##"(() => {
       } catch {}
       throw error;
     } finally {
+      making = null;
       if (copy) window.__ligmaUnfinished?.done(copy);
     }
   };
@@ -14908,13 +14914,13 @@ const PAGE_JS: &str = r##"(() => {
         // from isn't, so an edit to it still waiting is still followed
         for (let at = top; at && at !== under && effectOf(at); at = sourceOf(at)) forgetFollowed(at);
       }
-      figma.currentPage.selection = [top];
+      selectOwn([top]);
       try {
         figma.commitUndo();
       } catch {}
     } catch {
       try {
-        if (!outer.removed) figma.currentPage.selection = [outer];
+        if (!outer.removed) selectOwn([outer]);
       } catch {}
       figma.notify("Couldn't change the effects", { timeout: 2000 });
     }

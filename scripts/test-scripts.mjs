@@ -240,6 +240,7 @@ const FILE = () => {
   const steps = [];
   let made = 0;
   const { figma } = window;
+  const inInstance = (node) => !!node && (node.type === "INSTANCE" || inInstance(node.parent));
   class Layer {
     constructor(type, more) {
       Object.assign(this, { id: `7:${made++}`, type, name: type, removed: false, parent: null, visible: true, opacity: 1, width: 40, height: 30, relativeTransform: [[1, 0, 0], [0, 1, 0]], data: {} }, more);
@@ -264,8 +265,9 @@ const FILE = () => {
     }
     remove() {
       this.use();
-      const { currentPage } = figma;
-      currentPage.selection = currentPage.selection.filter((each) => each !== this);
+      if (inInstance(this.parent)) throw new Error("Removing this node is not allowed");
+      const within = new Set([this, ...this.findAll(() => true)]);
+      for (const page of pages) page.deselect(within);
       this.take();
       this.gone();
     }
@@ -273,6 +275,7 @@ const FILE = () => {
     insertChild(at, child) {
       this.use();
       child.use();
+      if (inInstance(this) || inInstance(child.parent)) throw new Error("Cannot move node. New parent is an instance or is inside of an instance");
       if (child.parent === this && this.children.indexOf(child) < at) at--;
       if (child.parent !== this) child.take();
       else this.children = this.children.filter((each) => each !== child);
@@ -314,10 +317,26 @@ const FILE = () => {
     if (!this.children) Object.defineProperty(copy, "fillGeometry", Object.getOwnPropertyDescriptor(this, "fillGeometry"));
     return copy;
   };
+  // An instance with what's in it, which can't be moved or taken out
+  Layer.prototype.createInstance = function () {
+    const instance = new Layer("INSTANCE", { name: this.name, width: this.width, height: this.height, relativeTransform: this.relativeTransform, mainComponent: this, children: [] });
+    const fill = (from, to) => {
+      for (const child of from.children ?? []) {
+        const { id, parent, children, data, ...rest } = child;
+        const own = shape(child.type, { ...rest, id: `I${instance.id};${id}`, data: { ...data }, parent: to, ...(children && { children: [] }) });
+        to.children.push(own);
+        fill(child, own);
+      }
+    };
+    fill(this, instance);
+    figma.currentPage.appendChild(instance);
+    return instance;
+  };
   const pageOf = (id) => {
     let selection = [];
     const page = new Layer("PAGE", { id, children: [] });
     nodes.set(id, page);
+    page.deselect = (gone) => (selection = selection.filter((each) => !gone.has(each)));
     return Object.defineProperty(page, "selection", {
       get: () => selection,
       set: (now) => {
@@ -1806,6 +1825,42 @@ const FILE_CHECKS = async (half) => {
       figma.notify = notify;
       is([tree(page), said.length], [before, 1], type);
       for (const node of [...page.children]) node.remove();
+    }
+  });
+  await check("effects made again with another page shown meanwhile are all made", async () => {
+    const [page, other] = file.pages;
+    const top = effect("disintegrate", "Disintegrate", {}, ["result", "source"]);
+    top.source.remove();
+    const mid = effect("bitcrush", "Bitcrush", {}, ["result", "source"], top.group);
+    mid.source.remove();
+    const under = effect("repeater", "Repeater", { copies: 1 }, ["copy", "source"], mid.group);
+    for (const { group } of [mid, under]) group.data["repeater-role"] = "source";
+    const { exportAsync } = under.source;
+    under.source.exportAsync = async function (...args) { figma.currentPage = other; return exportAsync.apply(this, args); };
+    page.selection = [top.group];
+    const [said, { notify }] = [[], figma];
+    figma.notify = (text) => said.push(text);
+    await press("Remove Repeater");
+    await until(() => under.group.removed || said.length, "never made again");
+    await wait(300);
+    figma.notify = notify;
+    is([said, page.children.length, page.findAll(() => true).length, under.source.removed, other.children.length], [[], 1, 5, false, 0], "what's made");
+  });
+  await check("a picture effect opened with another page shown meanwhile stays open", async () => {
+    const [page, other] = file.pages;
+    for (const name of ["Bitcrush", "Disintegrate", "Dither"]) {
+      figma.currentPage = page;
+      const source = file.layer("source", page, { width: 60 });
+      const { exportAsync } = source;
+      source.exportAsync = async function (...args) { figma.currentPage = other; return exportAsync.apply(this, args); };
+      page.selection = [source];
+      await press("Add a Ligma effect");
+      await say(name);
+      await until(() => source.parent !== page && !source.visible, `${name}: not open`);
+      await apply();
+      await until(() => !document.querySelector("[data-ligma-effects-ui]"), `${name}: still open`);
+      is([page.children.length, source.parent.data["repeater-role"], source.data["repeater-role"], other.children.length], [1, undefined, "source", 0], name);
+      page.children[0].remove();
     }
   });
   await check("what another tab has open is left alone, and what one that's gone read from is taken out", async () => {
