@@ -450,6 +450,12 @@ const CHECKS = async () => {
     holder.replaceWith(view);
     await null;
     is(editor(), true, "with it moved");
+    view.className = "";
+    await null;
+    is(editor(), false, "with what held it there, but for something else");
+    view.className = "gpu-view-content";
+    await null;
+    is(editor(), true, "with what's there made to hold one");
   });
 
   await check("the rail shows a plugin, and is put back as Figma draws its own again", async () => {

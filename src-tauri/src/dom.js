@@ -45,7 +45,7 @@
     }
     // What's gone from the page isn't kept from being let go of
     for (const entry of kept.values()) if (many || (entry.found && !entry.found.isConnected)) spoil(entry);
-    if (elements || many) mark();
+    mark();
     if (elements) tell();
   };
 
