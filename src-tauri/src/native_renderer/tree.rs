@@ -2767,8 +2767,10 @@ pub struct Drawer<'a> {
     pub sharper_images: Vec<(String, f64)>,
     pub used_images: Vec<(String, f64)>,
     pub aa: bool,
-    /// Whether `px` is just what it's drawn at, rather than near it
-    pub exact: bool,
+    /// How far into a pixel it's drawn from, where `px` is just what it's
+    /// drawn at, rather than near it, and whether anything went by that
+    pub phase: Option<(f32, f32)>,
+    pub phased: bool,
     /// Edges aren't smoothed, though all else is as it would be
     hard: bool,
     pub draft: bool,
@@ -2855,7 +2857,8 @@ impl<'a> Drawer<'a> {
             sharper_images: Vec::new(),
             used_images: Vec::new(),
             aa: true,
-            exact: false,
+            phase: None,
+            phased: false,
             hard: false,
             draft: false,
             cast: false,
@@ -4120,7 +4123,8 @@ impl<'a> Drawer<'a> {
         let shown = if self.lens.is_some() { 0.0 } else { shown };
         // Figma takes one texel of it for each of a pattern's
         let shown = (!self.hard).then_some(shown);
-        let placed = self.exact && self.patterns == 0 && self.lens.is_none();
+        let placed = self.phase.filter(|_| self.patterns == 0 && self.lens.is_none());
+        self.phased |= placed.is_some();
         draw::image_shader(self.kit, img, to_node, tile, &ctm, self.px, shown, self.aa, placed, self.cast.then_some(paint.opacity.unwrap_or(1.0)))
     }
 

@@ -15,6 +15,7 @@ mod close;
 mod cpu;
 mod dragging;
 mod driver;
+mod fallback;
 mod figma;
 mod gpu_times;
 mod heap;

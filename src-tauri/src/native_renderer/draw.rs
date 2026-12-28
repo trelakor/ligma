@@ -970,9 +970,10 @@ pub(super) fn image_scale(to_node: &Matrix) -> f32 {
 /// maps to the canvas, drawn at `px` pixels a unit where the whole image
 /// shows `shown` pixels wide, or isn't to be smoothed where that's None.
 /// `cast`, a fill's opacity, draws the silhouette it casts. `placed` if `px`
-/// is just what it's drawn at, `SAMPLES` times over each way
+/// is just what it's drawn at, `SAMPLES` times over each way: how far into a
+/// pixel it's drawn from
 #[allow(clippy::too_many_arguments)]
-pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode, transform: &Matrix, px: f32, shown: Option<f32>, aa: bool, placed: bool, cast: Option<f32>) -> Option<Shader> {
+pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode, transform: &Matrix, px: f32, shown: Option<f32>, aa: bool, placed: Option<(f32, f32)>, cast: Option<f32>) -> Option<Shader> {
     let cast = cast.map(|opacity| cut_out(casts_from(opacity)));
     let (iw, ih) = (img.original.0 as f32, img.original.1 as f32);
     let kept = img.image.width() as f32;
@@ -998,15 +999,16 @@ pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode
             }
         }
         sampled(&img.image, FilterMode::Linear, MipmapMode::Linear)
-    } else if texels > 4.0 && !whole && !(placed && texels <= 8.0) {
+    } else if texels > 4.0 && !whole && !(placed.is_some() && texels <= 8.0) {
         sampled(&img.image, FilterMode::Linear, MipmapMode::Linear)
     } else {
         // Each of the 16 samples Skia takes has one of the places Figma's
         // are at in it, but not in its middle. With 4 to 8 texels a pixel
         // Figma takes those of the copy half as big
-        if placed && shown.is_some() {
+        if let (Some(phase), true) = (placed, shown.is_some()) {
             let mut to_samples = *transform;
             to_samples.post_scale((px * SAMPLES, px * SAMPLES), None);
+            to_samples.post_translate((-phase.0 * SAMPLES, -phase.1 * SAMPLES));
             to_samples.pre_concat(&local);
             let halved = texels > 4.0 && !whole;
             if let (Some(effect), Some(back)) = (&kit.placed[halved as usize], to_samples.invert()) {

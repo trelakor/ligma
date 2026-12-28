@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use super::super::{pace, FITS, NO_SLICE, SEEMS_SLOW, SLICES, TILE};
+use super::super::{pace, EXACT_DRAWN, FITS, NO_SLICE, SEEMS_SLOW, SLICES, TILE};
 use super::bursts::{Cards, ACROSS, APART, GRAY};
 use super::picture::Picture;
 use super::resized::Editing;
@@ -25,6 +25,11 @@ fn stage(vello: bool, look: Look) -> Stage {
     stage
 }
 
+/// How many exact tiles Skia drew, and slices of them
+fn drawn() -> [usize; 2] {
+    [&EXACT_DRAWN, &SLICES[0]].map(|count| count.load(Ordering::Relaxed))
+}
+
 /// How many of the cards' left edges are over more than the pixel they're in,
 /// of how many
 fn soft(shown: &Picture, look: Look) -> (usize, usize) {
@@ -42,6 +47,38 @@ fn soft(shown: &Picture, look: Look) -> (usize, usize) {
         }
     }
     (soft, edges)
+}
+
+/// Where Skia draws, it's drawn from there, once each tile in view, and nothing after
+#[test]
+fn sharp_between_pixels() {
+    let whole = Look::new(-20.0, -20.0, SCALE, SIZE).on_pixels();
+    let mut stage = stage(false, whole);
+    let before = drawn();
+    // On whole pixels it's all as it's to stay
+    stage.look(whole.moved(3.0, 2.0));
+    let shown = stage.still();
+    assert_eq!(soft(&shown, whole.moved(3.0, 2.0)).0, 0);
+    assert_eq!(drawn(), before, "drawn again on whole pixels");
+    let look = whole.moved(3.37, 2.71);
+    stage.look(look);
+    let (moved, edges) = soft(&stage.now(), look);
+    let (rested, _) = soft(&stage.still(), look);
+    println!("edges soft: {moved} of {edges} as it's moved, {rested} at rest");
+    assert!(edges > 100 && moved > edges / 2, "{moved} of {edges}");
+    assert_eq!(rested, 0, "of {edges}");
+    let once = drawn()[0] - before[0];
+    let most = (SIZE.0 as usize).div_ceil(TILE as usize) + 1;
+    assert!(once <= most * most, "{once} tiles drawn again for a view of {most} by {most} at most");
+    // Nor after, whatever has it looked at again, nor once it's moved by
+    // whole pixels
+    for moves in 0..3 {
+        std::thread::sleep(Duration::from_millis(500));
+        stage.look(look.moved(moves as f64, 0.0));
+        let shown = stage.still();
+        assert_eq!(soft(&shown, look.moved(moves as f64, 0.0)).0, 0);
+    }
+    assert_eq!(drawn()[0] - before[0], once, "drawn again once it's sharp");
 }
 
 /// Where the view ends just where a tile does, as anywhere else
@@ -203,4 +240,35 @@ fn drawn_in_parts_though_still_edited() {
         assert!(began.elapsed() < Duration::from_secs(10), "never drawn between whole pixels while it's edited");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A pan begun while it's drawn has it wait, and is of the tiles there are
+#[test]
+fn stops_for_a_pan() {
+    let whole = Look::new(-20.0, -20.0, SCALE, SIZE).on_pixels();
+    let mut stage = stage(false, whole);
+    let look = whole.moved(0.4, 0.6);
+    NO_SLICE.store(true, Ordering::Relaxed);
+    let before = drawn();
+    stage.look(look);
+    let since = Instant::now();
+    while drawn()[1] < before[1] + 3 && since.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let begun = drawn();
+    assert!(begun[1] > before[1], "nothing's drawn at rest");
+    stage.look(look.moved(0.3, 0.1));
+    stage.now();
+    let stopped = drawn();
+    for step in 1..20 {
+        std::thread::sleep(Duration::from_millis(16));
+        stage.look(look.moved(0.3 + step as f64 * 0.2, 0.1));
+        stage.now();
+    }
+    let after = drawn();
+    let shown = stage.still();
+    NO_SLICE.store(false, Ordering::Relaxed);
+    println!("slices: {} before the pan, {} in it", begun[1] - before[1], after[1] - stopped[1]);
+    assert_eq!(after, stopped, "drawn while it pans");
+    assert_eq!(soft(&shown, look.moved(4.1, 0.1)).0, 0);
 }

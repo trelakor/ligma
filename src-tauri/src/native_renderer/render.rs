@@ -544,7 +544,7 @@ struct Unit {
 #[derive(Clone)]
 enum Drawn {
     Picture(Picture),
-    Image(Image, (i32, i32)),
+    Image(Image, (f32, f32)),
     /// A thumb (see `Painter::thumb`): where it is on its page, in the
     /// page's pixels, the area it covers, in units, and whether it's drawn
     /// with what's under it, so it replaces that
@@ -570,7 +570,7 @@ fn play(canvas: &skia_safe::Canvas, drawn: &[Drawn], offset: (f32, f32), scale: 
                 canvas.restore();
             }
             Drawn::Image(image, (x, y)) => {
-                canvas.draw_image(image, (offset.0 + *x as f32, offset.1 + *y as f32), None);
+                canvas.draw_image(image, (offset.0 + x, offset.1 + y), None);
             }
             Drawn::Thumb(image, from, to, over) => {
                 canvas.save();
@@ -701,6 +701,8 @@ struct Thumb {
 struct Raster {
     image: Image,
     at: (i32, i32),
+    /// How far into a pixel it's drawn from
+    phase: (f32, f32),
     /// The picture it was drawn from
     picture: u32,
     used: u64,
@@ -1052,6 +1054,8 @@ fn usable(encoded: &Encoded, stamp: u64, own: bool, images: &HashMap<String, Img
 
 struct Recorded {
     picture: Picture,
+    /// How far into a pixel it's to be drawn from, where that matters
+    phase: Option<(f32, f32)>,
     counts: Counts,
     missing: Vec<String>,
     /// Images it has nothing to draw for yet
@@ -1826,6 +1830,11 @@ const TILE_SLICE: Duration = Duration::from_millis(4);
 /// Slices of exact tiles Skia drew, and those sent before the last was drawn
 #[cfg(test)]
 static SLICES: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+/// Exact tiles it drew, and when the last of them was done
+#[cfg(test)]
+static EXACT_DRAWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static LAST_EXACT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 #[cfg(test)]
 static NO_SLICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1860,6 +1869,8 @@ fn dirt_of<'a>(key: TileKey, areas: impl Iterator<Item = &'a Rect>) -> Option<Ve
 /// A tile partly drawn (see `Painter::step_tile`)
 struct Pending {
     key: TileKey,
+    /// See `Tile::phase`
+    phase: (f32, f32),
     exact: bool,
     draft: bool,
     /// Images in it came sharper since its pictures were made
@@ -2086,6 +2097,8 @@ struct Tile {
     /// As this context's image of `tex`
     image: Image,
     tex: Arc<Tex>,
+    /// How far into a pixel it's drawn from, see `Layer::phase`
+    phase: (f32, f32),
     used: u64,
     counts: Counts,
     /// Out of date, shown until it's drawn again
@@ -2672,6 +2685,9 @@ pub struct Painter {
     /// another zoom, so the view never waits on the next
     last_whole: Option<Layer>,
     hub: Arc<Hub>,
+    /// How far into a pixel Skia draws tiles of the zoom in view from, and
+    /// that zoom, as bits: where the view last rested
+    rest: (u32, (f32, f32)),
     /// An image came since the last frame, for the dev timeline
     fresh: bool,
     /// When images were last fitted to what's drawn
@@ -3087,6 +3103,7 @@ impl Painter {
             live: None,
             fitted: Instant::now(),
             fresh: false,
+            rest: (0, (0.0, 0.0)),
             average: skia_safe::RuntimeEffect::make_for_shader(AVERAGE, None)
                 .map_err(|error| log::warn!("native renderer: average: {error}"))
                 .ok(),
@@ -4130,6 +4147,16 @@ impl Painter {
         if refine.is_zero() {
             order.extend(rough.iter().map(|&key| (key, true)));
         }
+        let vello = self.vello.is_some();
+        // From where in a pixel the view is, as Figma draws, so each pixel of
+        // a tile is one of the window's. While a pan goes on, from where the
+        // tiles there are were, as all are moved with it anyway
+        if self.rest.0 != pxb || refine.is_zero() {
+            self.rest = (pxb, phase);
+        }
+        let rest = if vello { (0.0, 0.0) } else { self.rest.1 };
+        let from = |key: &TileKey| if key.px == pxb { rest } else { (0.0, 0.0) };
+        let soft: Vec<TileKey> = in_view.iter().copied().filter(|key| !vello && self.tiles.get(key).is_some_and(|tile| !tile.stale && !tile.draft && tile.exact && tile.phase != phase)).collect();
         // Then the furthest level, all there is, which zooming out shows
         // till what's nearer is drawn, so none ever waits. Once drawn it's
         // shown, while out of date too, so it's drawn again only when idle
@@ -4138,7 +4165,6 @@ impl Painter {
         // only stand in where it falls behind, which the furthest level
         // does, drawn once the view's been still a while, as a tile of it
         // is hundreds of milliseconds no frame can be drawn in
-        let vello = self.vello.is_some();
         let still = VELLO_STILL.saturating_sub(self.moved.elapsed().min(self.since_edit()));
         if !vello || still.is_zero() {
             order.extend(pyramid.iter().copied().filter(|key| Some(key.px) == furthest && !self.tiles.contains_key(key)).map(|key| (key, false)));
@@ -4149,6 +4175,12 @@ impl Painter {
         if !vello {
             order.extend(around.iter().copied().filter(|key| !ready(&self.tiles, key)).map(|key| (key, false)));
             order.extend(coarse_view.iter().chain(&coarse_around).copied().filter(|key| !ready(&self.tiles, key) && key.px != pxb).map(|key| (key, false)));
+            // Then those of the view drawn from elsewhere in a pixel, soft
+            // where they're shown moved from there, once it's been still a
+            // while. Each shows till it's drawn again
+            if still.is_zero() {
+                order.extend(soft.iter().map(|&key| (key, true)));
+            }
             // And the levels between, so zooming out shows them less blurred
             order.extend(pyramid.iter().copied().filter(|key| !self.tiles.contains_key(key)).map(|key| (key, false)));
         }
@@ -4173,7 +4205,7 @@ impl Painter {
                 }
                 self.tiles_sent = None;
             }
-            let tile = self.draw_tile(key, exact, key.px != pxb && !self.pyramid.contains(&key.px));
+            let tile = self.draw_tile(key, from(&key), exact, key.px != pxb && !self.pyramid.contains(&key.px));
             if skia {
                 #[cfg(test)]
                 SLICES[1].fetch_add(self.tiles_sent.is_some_and(|(sent, ..)| self.gpu.passed() < sent) as usize, std::sync::atomic::Ordering::Relaxed);
@@ -4211,7 +4243,7 @@ impl Painter {
                 return Some(Duration::ZERO);
             }
             if let Some(&key) = pyramid.iter().find(|key| !self.tiles.get(key).is_some_and(|tile| !tile.stale)) {
-                if let Some(tile) = self.draw_tile(key, false, false) {
+                if let Some(tile) = self.draw_tile(key, from(&key), false, false) {
                     self.put_tile(key, tile);
                     self.drew = true;
                 }
@@ -4220,7 +4252,11 @@ impl Painter {
                 return Some(Duration::ZERO);
             }
         }
-        (!rough.is_empty()).then_some(refine)
+        match (rough.is_empty(), soft.is_empty()) {
+            (false, _) => Some(refine),
+            (true, false) => Some(still),
+            (true, true) => None,
+        }
     }
 
     /// Vello, once it's started and while it works
@@ -4926,7 +4962,7 @@ impl Painter {
         }
         // Wrapped once, as Skia keeps track of a texture's state by the wrap
         let Some((tex, image)) = self.blank.clone() else { return false };
-        self.put_tile(key, Tile { image, tex, used: self.frame, counts: Counts::default(), stale: false, dirt: Vec::new(), seen: false, exact: true, draft: false, photos: false, soft: Vec::new(), lacks: Default::default(), lacked: false, resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: true, drawn: 0 });
+        self.put_tile(key, Tile { image, tex, phase: (0.0, 0.0), used: self.frame, counts: Counts::default(), stale: false, dirt: Vec::new(), seen: false, exact: true, draft: false, photos: false, soft: Vec::new(), lacks: Default::default(), lacked: false, resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: true, drawn: 0 });
         self.drew = true;
         self.dirty = true;
         true
@@ -4959,7 +4995,7 @@ impl Painter {
         self.settle_tiles();
         let key = keys[0];
         trace(|| format!("  Skia drew tile {},{} px={:.4}: {}", key.x, key.y, key.px(), self.vello_cant.get(&key).map_or("not said", |cant| &cant.why)));
-        if let Some(tile) = self.draw_tile(key, exact, false) {
+        if let Some(tile) = self.draw_tile(key, (0.0, 0.0), exact, false) {
             self.put_tile(key, tile);
             self.drew = true;
         }
@@ -5407,7 +5443,7 @@ impl Painter {
                 continue;
             };
             self.vello_cant.remove(&key);
-            self.put_tile(key, Tile { image, tex, used: self.frame, counts: drawn.counts, stale, dirt, seen, exact, draft, photos, soft, lacks, lacked, resized, coarse, #[cfg(test)] drew, vello: true, drawn: 0 });
+            self.put_tile(key, Tile { image, tex, phase: (0.0, 0.0), used: self.frame, counts: drawn.counts, stale, dirt, seen, exact, draft, photos, soft, lacks, lacked, resized, coarse, #[cfg(test)] drew, vello: true, drawn: 0 });
         }
         self.drew = true;
         self.dirty = true;
@@ -6472,7 +6508,7 @@ impl Painter {
             }
             let at = Instant::now();
             let level = self.level(&self.units[unit], px, false);
-            if let Some((drawn, drawn_counts)) = self.drawn(unit, level, true, px) {
+            if let Some((drawn, drawn_counts)) = self.drawn(unit, level, true, px, ((0.0, 0.0), 1.0)) {
                 counts += drawn_counts;
                 pictures.push(drawn);
             }
@@ -6782,7 +6818,7 @@ impl Painter {
             if !self.pictures.contains_key(&(self.units[unit].slot, level, true)) {
                 recorded += 1;
             }
-            if let Some((drawn, _)) = self.drawn(unit, level, true, px) {
+            if let Some((drawn, _)) = self.drawn(unit, level, true, px, ((0.0, 0.0), 1.0)) {
                 pictures.push((self.units[unit].bounds, drawn));
             }
         }
@@ -7507,14 +7543,14 @@ impl Painter {
             return;
         }
         let Some(tile) = self.tiles.get(&key).filter(|tile| tile.exact && !tile.stale) else { return };
-        let tex = tile.tex.clone();
+        let (tex, phase) = (tile.tex.clone(), tile.phase);
         let Some(had) = self.read_tex(&tex) else { return };
         self.verifying = true;
         let old = self.tiles.remove(&key);
         let pending = self.pending.take();
         let mut again = None;
         for _ in 0..1000 {
-            again = self.draw_tile(key, true, false);
+            again = self.draw_tile(key, phase, true, false);
             if again.is_some() {
                 break;
             }
@@ -7751,7 +7787,7 @@ impl Painter {
                 tex: tile.tex.clone(),
                 x: key.x * TILE,
                 y: key.y * TILE,
-                phase: (0.0, 0.0),
+                phase: tile.phase,
                 px: key.px(),
                 counts: tile.counts,
                 drawn: tile.drawn,
@@ -10879,10 +10915,15 @@ impl Painter {
     /// Unit `unit`'s picture for zoom `level`, recorded if it isn't yet,
     /// with anti-aliased edges if `aa`
     fn picture(&mut self, unit: usize, level: i32, aa: bool) -> Option<&Recorded> {
+        self.picture_from(unit, level, aa, (0.0, 0.0))
+    }
+
+    /// `picture`, to be drawn from `phase` of a pixel
+    fn picture_from(&mut self, unit: usize, level: i32, aa: bool, phase: (f32, f32)) -> Option<&Recorded> {
         let _span = super::span::span("record picture");
         let (slot, bounds) = (self.units[unit].slot, self.units[unit].bounds);
         let key = (slot, level, aa);
-        if !self.pictures.contains_key(&key) {
+        if !self.pictures.get(&key).is_some_and(|recorded| recorded.phase.is_none_or(|drawn| drawn == phase)) {
             let started = Instant::now();
             let slow = |pictures: &IdMap<_, Recorded>| {
                 let took = started.elapsed();
@@ -10902,9 +10943,10 @@ impl Painter {
             drawer.page = self.page_color().filter(|_| !self.off_page);
             drawer.draft = is_draft(level);
             drawer.aa = aa;
-            drawer.exact = level >= EXACT_LEVEL;
+            drawer.phase = (level >= EXACT_LEVEL).then_some(phase);
             drawer.place(place);
             let counts = drawer.counts;
+            let phase = drawer.phased.then_some(phase);
             let drew: Vec<String> = drawer.used_images.iter().chain(&drawer.missing_images).chain(&drawer.sharper_images).map(|(key, _)| key.clone()).collect();
             if drawer.draft {
                 drawer.missing_images.clear();
@@ -10920,7 +10962,7 @@ impl Painter {
             let missing: Vec<String> = images.into_iter().map(|(key, _)| key).collect();
             self.wait_for(missing.iter().map(String::as_str), bounds);
             self.drew_with(drew.iter().map(String::as_str), slot, ANY_ZOOM);
-            self.pictures.insert(key, Recorded { picture, counts, missing, waiting, uses });
+            self.pictures.insert(key, Recorded { picture, phase, counts, missing, waiting, uses });
             slow(&self.pictures);
         }
         self.pictures.get(&key)
@@ -10949,21 +10991,23 @@ impl Painter {
     /// Unit `unit` as drawn at `scale` device pixels a unit, with its
     /// picture for `level`: an image of it drawn once for that scale where
     /// that comes out the same, so a unit over several tiles, or tiles and
-    /// whole views, is drawn once rather than for each
-    fn drawn(&mut self, unit: usize, level: i32, aa: bool, scale: f32) -> Option<(Drawn, Counts)> {
-        let recorded = self.picture(unit, level, aa)?;
+    /// whole views, is drawn once rather than for each. `phase` is how far
+    /// into a pixel of `level`'s zoom it's drawn from, `ss` times bigger
+    fn drawn(&mut self, unit: usize, level: i32, aa: bool, scale: f32, (phase, ss): ((f32, f32), f32)) -> Option<(Drawn, Counts)> {
+        let recorded = self.picture_from(unit, level, aa, phase)?;
+        let from = (phase.0 * ss, phase.1 * ss);
         let (picture, counts) = (recorded.picture.clone(), recorded.counts);
         let (slot, bounds, alone) = (self.units[unit].slot, self.units[unit].bounds, self.units[unit].alone);
-        let device: skia_safe::IRect = Rect::from_ltrb(bounds.left * scale, bounds.top * scale, bounds.right * scale, bounds.bottom * scale).round_out();
+        let device: skia_safe::IRect = Rect::from_ltrb(bounds.left * scale, bounds.top * scale, bounds.right * scale, bounds.bottom * scale).with_offset((-from.0, -from.1)).round_out();
         let device = device.with_outset((1, 1));
         if self.rasters_off || !alone || device.width() > RASTER_SIDE || device.height() > RASTER_SIDE || device.width().max(device.height()) < RASTER_MIN {
             return Some((Drawn::Picture(picture), counts));
         }
         let key = (slot, level, aa, scale.to_bits());
         let frame = self.frame;
-        if let Some(raster) = self.rasters.get_mut(&key).filter(|raster| raster.picture == picture.unique_id()) {
+        if let Some(raster) = self.rasters.get_mut(&key).filter(|raster| raster.picture == picture.unique_id() && raster.phase == phase) {
             raster.used = frame;
-            return Some((Drawn::Image(raster.image.clone(), raster.at), counts));
+            return Some((Drawn::Image(raster.image.clone(), (raster.at.0 as f32 + from.0, raster.at.1 as f32 + from.1)), counts));
         }
         if self.rasters_made >= RASTERS_A_DRAW {
             return Some((Drawn::Picture(picture), counts));
@@ -10975,12 +11019,12 @@ impl Painter {
         };
         let canvas = surface.canvas();
         canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
-        canvas.translate((-device.left as f32, -device.top as f32));
+        canvas.translate((-device.left as f32 - from.0, -device.top as f32 - from.1));
         canvas.scale((scale, scale));
         canvas.draw_picture(&picture, None, None);
         let image = surface.image_snapshot();
         let bytes = footprint(&image);
-        if let Some(old) = self.rasters.insert(key, Raster { image: image.clone(), at: (device.left, device.top), picture: picture.unique_id(), used: frame }) {
+        if let Some(old) = self.rasters.insert(key, Raster { image: image.clone(), at: (device.left, device.top), phase, picture: picture.unique_id(), used: frame }) {
             self.raster_bytes -= footprint(&old.image);
         }
         self.raster_bytes += bytes;
@@ -11000,7 +11044,7 @@ impl Painter {
                 }
             }
         }
-        Some((Drawn::Image(image, (device.left, device.top)), counts))
+        Some((Drawn::Image(image, (device.left as f32 + from.0, device.top as f32 + from.1)), counts))
     }
 
     /// Unit `unit` as a thumb, for drawing at `scale` while the view moves:
@@ -11518,11 +11562,11 @@ impl Painter {
     /// Draws tile `key`: every unit over it, in order. Exact tiles take
     /// Figma's 16 samples a pixel, others one with anti-aliased edges, which
     /// is many times quicker
-    fn draw_tile(&mut self, key: TileKey, exact: bool, draft: bool) -> Option<Tile> {
+    fn draw_tile(&mut self, key: TileKey, phase: (f32, f32), exact: bool, draft: bool) -> Option<Tile> {
         let _span = super::span::span("draw tile");
         let _purpose = super::gpu_census::purpose("drawing tiles");
         let exact = exact && !draft;
-        if let Some(pending) = self.pending.take_if(|pending| (pending.key, pending.exact, pending.draft) == (key, exact, draft)) {
+        if let Some(pending) = self.pending.take_if(|pending| (pending.key, pending.phase, pending.exact, pending.draft) == (key, phase, exact, draft)) {
             return self.step_tile(pending);
         }
         self.rasters_made = 0;
@@ -11566,7 +11610,7 @@ impl Painter {
             }
             let level = self.level(&self.units[unit], px, exact);
             let level = if draft { DRAFT_LEVEL + level } else { level };
-            if let Some((drawn, drawn_counts)) = self.drawn(unit, level, aa, px * ss as f32) {
+            if let Some((drawn, drawn_counts)) = self.drawn(unit, level, aa, px * ss as f32, (phase, ss as f32)) {
                 counts += drawn_counts;
                 pictures.push(drawn);
             }
@@ -11579,9 +11623,10 @@ impl Painter {
             // Outside Skia's cache, so its memory goes as soon as it does
             None => self.gpu.own_surface(TILE * ss, TILE * ss, samples)?,
         };
-        let offset = ((-key.x * TILE * ss) as f32, (-key.y * TILE * ss) as f32);
+        let offset = ((-key.x * TILE * ss) as f32 - phase.0 * ss as f32, (-key.y * TILE * ss) as f32 - phase.1 * ss as f32);
         let mut pending = Pending {
             key,
+            phase,
             exact,
             draft,
             blurry: false,
@@ -11666,7 +11711,7 @@ impl Painter {
                 pending.group = (pending.group * 2).min(64);
             }
         }
-        let Pending { key, exact, draft, blurry, pictures, mut scratch, ss, msaa, counts, timing, started, recorded, played, flushed, before, steps, longest, .. } = pending;
+        let Pending { key, phase, exact, draft, blurry, pictures, mut scratch, ss, msaa, counts, timing, started, recorded, played, flushed, before, steps, longest, .. } = pending;
         let px = key.px();
         let tail = Instant::now();
         if timing {
@@ -11720,7 +11765,12 @@ impl Painter {
             });
         }
         self.scratch.push((if msaa { 0 } else { ss }, scratch));
-        Some(Tile { image, tex, used: self.frame, counts, stale: false, dirt: Vec::new(), seen: false, exact, draft: draft || blurry, photos: false, soft: Vec::new(), lacks: Default::default(), lacked: false, resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: false, drawn: 0 })
+        #[cfg(test)]
+        if exact {
+            EXACT_DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *LAST_EXACT.lock().unwrap() = Some(Instant::now());
+        }
+        Some(Tile { image, tex, phase, used: self.frame, counts, stale: false, dirt: Vec::new(), seen: false, exact, draft: draft || blurry, photos: false, soft: Vec::new(), lacks: Default::default(), lacked: false, resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: false, drawn: 0 })
     }
 
     /// The color of the page, which what's right on it and blends blends
@@ -11815,6 +11865,9 @@ impl Painter {
         // Tiles land on whole pixels, as Figma's do, which keeps them sharp
         let ox = (view.x * px as f64).round() as i32;
         let oy = (view.y * px as f64).round() as i32;
+        if self.tiles.values().any(|tile| tile.phase != (0.0, 0.0)) {
+            self.clear_tiles();
+        }
         let pxb = px.to_bits();
         let mut needed: Vec<TileKey> = Vec::new();
         for y in oy.div_euclid(TILE)..=(oy + height).div_euclid(TILE) {
@@ -11837,11 +11890,11 @@ impl Painter {
             order.extend(needed.iter().copied().find(|key| self.tiles.get(key).is_some_and(|tile| !tile.stale && !tile.exact)));
         }
         for key in order {
-            let mut tile = self.draw_tile(key, true, false);
+            let mut tile = self.draw_tile(key, (0.0, 0.0), true, false);
             // It's drawn a slice at a time, and here there's no next frame for
             // the rest
             while tile.is_none() && self.pending.is_some() {
-                tile = self.draw_tile(key, true, false);
+                tile = self.draw_tile(key, (0.0, 0.0), true, false);
             }
             if let Some(tile) = tile {
                 self.put_tile(key, tile);
@@ -12395,7 +12448,7 @@ impl Painter {
                     post.pre_scale((px, px), None);
                     super::emit::unit(post);
                 }
-                if let Some((drawn, _)) = self.drawn(unit, level, true, px) {
+                if let Some((drawn, _)) = self.drawn(unit, level, true, px, ((0.0, 0.0), 1.0)) {
                     pictures.push(drawn);
                     units.push(unit);
                 }
