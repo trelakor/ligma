@@ -65,14 +65,13 @@ pub fn handle(app: &AppHandle, tab: u32, job: u64, bytes: &[u8]) -> Result<Strin
 
 #[cfg(birefnet)]
 mod esrgan {
-    use std::io::Cursor;
     use std::path::Path;
     use std::sync::Arc;
 
     use base64::Engine;
     use image::codecs::png::{CompressionType, FilterType as PngFilter};
     use image::imageops::{self, FilterType};
-    use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, RgbImage, RgbaImage};
+    use image::{DynamicImage, ImageEncoder, RgbImage, RgbaImage};
     use ort::session::builder::AutoDevicePolicy;
     use ort::session::{RunOptions, Session};
     use ort::value::TensorRef;
@@ -117,7 +116,7 @@ mod esrgan {
     }
 
     pub fn upscale(app: &AppHandle, tab: u32, job: u64, scale: f32, quality: &str, bytes: &[u8]) -> Result<String, &'static str> {
-        let image = decode(bytes)?;
+        let (image, _) = crate::models::decode(bytes).map_err(failed)?;
         let factor = factor(image.width(), image.height(), scale).ok_or("large")?;
         let (model, file, most) = match quality {
             "fast" => (&UPSCALE_FAST, REAL_ESRGAN.file, FAST_READ),
@@ -428,19 +427,6 @@ mod esrgan {
             }
             size <<= 1;
         }
-    }
-
-    /// The image in `bytes`, turned as its orientation says
-    fn decode(bytes: &[u8]) -> Result<RgbaImage, &'static str> {
-        let mut decoder = ImageReader::new(Cursor::new(bytes))
-            .with_guessed_format()
-            .map_err(failed)?
-            .into_decoder()
-            .map_err(failed)?;
-        let orientation = decoder.orientation().map_err(failed)?;
-        let mut image = DynamicImage::from_decoder(decoder).map_err(failed)?;
-        image.apply_orientation(orientation);
-        Ok(image.into_rgba8())
     }
 
     /// `image` made `factor` times as large with the model at `model`, ONNX
@@ -825,7 +811,7 @@ mod esrgan {
             let (Ok(model), Ok(path)) = (std::env::var("LIGMA_UPSCALE"), std::env::var("LIGMA_UPSCALE_IMAGE")) else {
                 return;
             };
-            let image = decode(&std::fs::read(&path).unwrap()).unwrap();
+            let (image, _) = crate::models::decode(&std::fs::read(&path).unwrap()).unwrap();
             let options = RunOptions::new().unwrap();
             let started = std::time::Instant::now();
             let factor = factor(image.width(), image.height(), 4.0).unwrap();

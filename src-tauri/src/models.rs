@@ -31,6 +31,20 @@ pub fn supported() -> bool {
 #[cfg(birefnet)]
 pub use download::*;
 
+/// The image in `bytes`, turned as its orientation says, as Figma shows it,
+/// and its color profile
+#[cfg(birefnet)]
+pub fn decode(bytes: &[u8]) -> image::ImageResult<(image::RgbaImage, Option<Vec<u8>>)> {
+    use image::ImageDecoder;
+
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?.into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let profile = decoder.icc_profile().ok().flatten();
+    let mut image = image::DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    Ok((image.into_rgba8(), profile))
+}
+
 /// The model Settings names: "background", "objects", "upscale",
 /// "upscale-fast" or "upscale-art"
 #[cfg(birefnet)]
