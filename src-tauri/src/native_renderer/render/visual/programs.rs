@@ -1,11 +1,13 @@
 //! What the GPU's programs take to compile: whatever's first drawn with one
 //! waits for it, unless it's compiled beforehand
 
+use std::path::PathBuf;
 use std::sync::MutexGuard;
 
 use skia_safe::{shaders, BlendMode, Color, ColorType, Data, FilterMode, ImageInfo, Matrix, MipmapMode, Paint, Rect, SamplingOptions, TileMode};
 
 use super::super::super::draw::Kit;
+use super::super::super::packed;
 use super::super::super::present::Device;
 use super::super::super::shader_cache::{Made, MADE};
 use super::super::super::vello::start;
@@ -23,7 +25,7 @@ fn watch() -> MutexGuard<'static, ()> {
 
 /// Prints the slowest of what's compiled since `watch`, and fails where one's
 /// slower than any may be
-fn told(what: &str) {
+fn told(what: &str) -> Vec<Made> {
     let mut made: Vec<Made> = MADE.lock().unwrap().take().unwrap();
     made.sort_by_key(|made| std::cmp::Reverse(made.cpu));
     println!("programs::{what}: {} compiled, {:.1} s in all, {} over 100 ms", made.len(), made.iter().map(|made| made.cpu.as_secs_f64()).sum::<f64>(), made.iter().filter(|made| made.cpu.as_millis() > 100).count());
@@ -33,6 +35,7 @@ fn told(what: &str) {
     assert!(!made.is_empty(), "nothing's compiled");
     let slow: Vec<&str> = made.iter().filter(|made| made.cpu > made.most).map(|made| made.what.as_str()).collect();
     assert!(slow.is_empty(), "too long to compile: {slow:?}");
+    made
 }
 
 /// Each of Ligma's own shaders and blends that Skia draws with, on the page
@@ -94,15 +97,50 @@ fn of_skia() {
     told("of_skia");
 }
 
-/// All of Vello's and those of blurs and glass, which it starts with
-#[test]
-fn of_vello() {
+fn vello_starts() -> Vec<Made> {
     let _one = watch();
     let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
     let opened = gpu.vello.take();
     let vello = start(&gpu.device, gpu.adapters.vello.clone(), opened).recv().unwrap().unwrap();
-    told("of_vello");
+    let made = told("of_vello");
     drop(vello);
+    made
+}
+
+/// All of Vello's and those of blurs and glass, which it starts with, are what
+/// the app has compiled already
+#[test]
+fn of_vello() {
+    let made = vello_starts();
+    let missing: Vec<&str> = made.iter().filter(|made| packed::vello(made.key).as_ref() != Some(&made.program)).map(|made| made.what.as_str()).collect();
+    assert!(missing.is_empty(), "{} of {} aren't in the app as they're compiled now, which `npm run programs` puts there: {missing:?}", missing.len(), made.len());
+}
+
+/// Leaves what Vello starts with here to be packed, for `npm run programs`,
+/// which has one with a GPU and one without do it
+#[test]
+#[ignore = "makes what's in the app"]
+fn left_to_pack() {
+    let to = PathBuf::from(std::env::var_os("LIGMA_PROGRAMS").expect("where to"));
+    for made in vello_starts() {
+        std::fs::write(to.join(format!("{:032x}", made.key)), &made.program).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "makes what's in the app"]
+fn packs() {
+    let from = PathBuf::from(std::env::var_os("LIGMA_PROGRAMS").expect("where from"));
+    let programs: std::collections::BTreeMap<u128, Vec<u8>> = std::fs::read_dir(from)
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .map(|file| (u128::from_str_radix(file.file_name().unwrap().to_str().unwrap(), 16).unwrap(), std::fs::read(&file).unwrap()))
+        .collect();
+    assert!(!programs.is_empty());
+    // Each on its own, as the threads that start Vello each unpack theirs
+    let pack = packed::pack(&programs, 0);
+    println!("{} programs, {} KB in {} KB", programs.len(), programs.values().map(Vec::len).sum::<usize>() >> 10, pack.len() >> 10);
+    std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/src/native_renderer/programs/vello.pack"), pack).unwrap();
 }
 
 /// Every one met as every scene's drawn, by Skia alone and by Vello: the ones

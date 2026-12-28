@@ -15,6 +15,7 @@
     "google-fonts": "node scripts/google-fonts.mjs",
     "prune": "node scripts/prune-worktrees.mjs",
     "test:renderer": "node scripts/test-renderer.mjs",
+    "programs": "node scripts/test-renderer.mjs --programs",
     "test:effects": "node scripts/test-effects.mjs",
     "test:images": "node scripts/test-images.mjs",
     "test:page": "node scripts/test-page.mjs",

@@ -71,6 +71,8 @@ mod overlay;
 #[cfg(windows)]
 mod overlay_icons;
 #[cfg(windows)]
+mod packed;
+#[cfg(windows)]
 mod pool;
 #[cfg(windows)]
 mod present;

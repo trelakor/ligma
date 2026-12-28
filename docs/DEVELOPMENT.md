@@ -67,6 +67,12 @@ npm run test:renderer -- --software     # without a GPU
 npm run test:renderer -- --checks       # with D3D12 checking what it's asked, as for memory freed too soon, failing a test on what it finds
 ```
 
+The app comes with Vello's shaders compiled already, in `src-tauri/src/native_renderer/programs/`, so its first start needn't wait for that. After a change to them or to `src-tauri/vendor/vello*`, `programs::of_vello` fails until they're made anew, which gives the same file each time:
+
+```powershell
+npm run programs
+```
+
 What's off is listed with why, and `src-tauri/target/visual/report.html` shows each picture next to the one it should be and where they differ. The tests are in `src-tauri/src/native_renderer/render/visual/`:
 
 | Tests | Catch |

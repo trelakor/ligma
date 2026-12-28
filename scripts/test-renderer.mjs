@@ -27,6 +27,8 @@
 //   npm run test:renderer -- --part 1/4       a quarter of them, for four computers
 //                                             to do all between them
 //   npm run test:renderer -- --no-build       with the last build
+//   npm run programs                          compiles the programs the app has
+//                                             ready anew
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -47,6 +49,7 @@ const checks = flag("--checks");
 const speed = flag("--speed");
 const waits = flag("--waits");
 const steady = flag("--steady");
+const programs = flag("--programs");
 const build = !flag("--no-build");
 let jobs = 3;
 if (args.includes("--jobs")) jobs = Math.max(1, Number(args.splice(args.indexOf("--jobs"), 2)[1]) || jobs);
@@ -108,7 +111,7 @@ if (!build) {
 // 26200, where the one Microsoft gives out for testing doesn't
 const warp = path.join(path.dirname(exe), "d3d10warp.dll");
 const WARP = { version: "1.0.23", sha256: "700769c2beeea43561f0a0e4337532fbd712be37db8a005ab72f17823f34f3f5" };
-if (software && !fs.existsSync(warp)) {
+if ((software || programs) && !fs.existsSync(warp)) {
   const response = await fetch(`https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.warp/${WARP.version}/microsoft.direct3d.warp.${WARP.version}.nupkg`);
   if (!response.ok) fail(`Microsoft's software renderer couldn't be downloaded: ${response.status}`);
   const bytes = Buffer.from(await response.arrayBuffer());
@@ -136,6 +139,18 @@ delete env.LIGMA_VISUAL_SOFTWARE;
 if (accept) env.LIGMA_VISUAL_ACCEPT = "1";
 if (software) env.LIGMA_VISUAL_SOFTWARE = "1";
 if (checks) Object.assign(env, { LIGMA_NATIVE_DEV: "1", LIGMA_NATIVE_D3D_DEBUG: process.env.LIGMA_NATIVE_D3D_DEBUG || "1" });
+
+// What's compiled can be another where there's no GPU, so it's both
+if (programs) {
+  const left = path.join(out, "programs");
+  fs.rmSync(left, { recursive: true, force: true });
+  fs.mkdirSync(left, { recursive: true });
+  for (const [test, more] of [["left_to_pack", {}], ["left_to_pack", { LIGMA_VISUAL_SOFTWARE: "1" }], ["packs", {}]]) {
+    const { status } = spawnSync(exe, [`${PREFIX}programs::${test}`, "--exact", "--ignored", "--nocapture"], { env: { ...env, ...more, LIGMA_PROGRAMS: left }, stdio: "inherit" });
+    if (status !== 0) process.exit(status ?? 1);
+  }
+  process.exit();
+}
 
 if (waits || steady) {
   const { status } = spawnSync(exe, [`${PREFIX}${waits ? "speed::waits" : "steady::steady"}`, "--exact", "--ignored", "--nocapture", "--test-threads=1"], { env: { ...env, LIGMA_VISUAL_SPEED: args.join(" ") }, stdio: "inherit" });

@@ -2,7 +2,8 @@
 //! many threads each time it started, up to 15 s on a busy machine, with
 //! nothing drawn meanwhile. wgpu has no way to keep what comes out, so DXC's own
 //! table of functions is pointed here, which keeps it on disk as
-//! `shader_cache` does what D3DCompile makes
+//! `shader_cache` does what D3DCompile makes, and reads those the app has
+//! compiled already
 
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
@@ -76,15 +77,26 @@ unsafe extern "system" fn cached(this: *mut c_void, source: *const DxcBuffer, ar
     }
     let text = std::slice::from_raw_parts((*source).Ptr as *const u8, (*source).Size);
     let args: Vec<&[u16]> = (0..count as usize).map(|index| (*args.add(index)).as_wide()).collect();
-    let file = cache.dir.join(format!("{:032x}.dxil", key(text, &args)));
+    let key = key(text, &args);
+    let file = cache.dir.join(format!("{key:032x}.dxil"));
     #[cfg(test)]
     let watched = super::shader_cache::MADE.lock().unwrap().is_some();
     #[cfg(not(test))]
     let watched = false;
-    if let Some(kept) = super::shader_cache::kept(&file).filter(|_| !watched).and_then(|bytes| Kept::new(&bytes).ok()) {
+    #[cfg(test)]
+    if let Some(kept) = super::shader_cache::made_before(key).and_then(|bytes| Kept::new(&bytes).ok()) {
         *result = IDxcResult::from(kept).into_raw();
         return HRESULT(0);
     }
+    let from = [|key, _: &std::path::Path| super::packed::vello(key), |_, file: &std::path::Path| super::shader_cache::kept(file)];
+    for (from, count) in from.iter().zip(&super::packed::FROM).filter(|_| !watched) {
+        if let Some(kept) = from(key, &file).and_then(|bytes| Kept::new(&bytes).ok()) {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *result = IDxcResult::from(kept).into_raw();
+            return HRESULT(0);
+        }
+    }
+    super::packed::FROM[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let start = std::time::Instant::now();
     #[cfg(test)]
     let had = super::shader_cache::thread_time();
@@ -92,7 +104,9 @@ unsafe extern "system" fn cached(this: *mut c_void, source: *const DxcBuffer, ar
     #[cfg(test)]
     let keeps = {
         let entry = args.iter().position(|arg| String::from_utf16_lossy(arg) == "-E").and_then(|at| args.get(at + 1)).map(|entry| String::from_utf16_lossy(entry)).unwrap_or_default();
-        super::shader_cache::made(&format!("Vello's {entry}"), text.len(), had, super::shader_cache::BEFOREHAND) && !watched
+        let program = IDxcResult::from_raw_borrowed(&*result).filter(|_| status.is_ok()).and_then(|result| program(result));
+        let program = program.map_or(Vec::new(), |program| std::slice::from_raw_parts(program.GetBufferPointer() as *const u8, program.GetBufferSize()).to_vec());
+        super::shader_cache::made(&format!("Vello's {entry}"), (key, program), text.len(), had, super::shader_cache::BEFOREHAND) && !watched
     };
     #[cfg(not(test))]
     let keeps = true;

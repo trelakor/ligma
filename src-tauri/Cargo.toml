@@ -108,6 +108,9 @@ wgpu = { version = "30", default-features = false, features = ["std", "parking_l
 mach-dxcompiler-rs = "0.1"
 pollster = "0.4"
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
+# Programs the app has compiled already (src/native_renderer/packed.rs), as
+# Tauri has it for its own pages
+brotli = "9"
 # JPEG images decoded straight to an eighth, a quarter or half their size
 # where that's all the view needs (src/native_renderer/run.rs)
 jpeg-decoder = { version = "0.3", default-features = false }

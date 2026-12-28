@@ -279,6 +279,8 @@ pub struct Made {
     /// How long it may take
     pub most: std::time::Duration,
     pub bytes: usize,
+    pub key: u128,
+    pub program: Vec<u8>,
     pub what: String,
     pub thread: String,
 }
@@ -300,16 +302,22 @@ pub static SLOW: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new(
 /// where that took too long, which isn't to be kept, or what asks for it next
 /// would never be found out
 #[cfg(test)]
-pub fn made(what: &str, bytes: usize, had: std::time::Duration, most: std::time::Duration) -> bool {
+pub fn made(what: &str, (key, program): (u128, Vec<u8>), bytes: usize, had: std::time::Duration, most: std::time::Duration) -> bool {
     let cpu = thread_time().saturating_sub(had);
     let thread = std::thread::current().name().unwrap_or("a thread").to_string();
     if cpu > most {
         SLOW.lock().unwrap().push(format!("{what}, {bytes} bytes, took {:.1} s to compile on {thread}", cpu.as_secs_f64()));
     }
     if let Some(all) = MADE.lock().unwrap().as_mut() {
-        all.push(Made { cpu, most, bytes, what: what.to_string(), thread });
+        all.push(Made { cpu, most, bytes, key, program, what: what.to_string(), thread });
     }
     cpu <= most
+}
+
+/// Program `key`, compiled since all are counted
+#[cfg(test)]
+pub fn made_before(key: u128) -> Option<Vec<u8>> {
+    MADE.lock().unwrap().as_ref()?.iter().find(|made| made.key == key && !made.program.is_empty()).map(|made| made.program.clone())
 }
 
 /// The processor time this thread has had
@@ -369,7 +377,7 @@ unsafe fn cached_inner(
     let result = compile();
     let took = start.elapsed();
     #[cfg(test)]
-    let file = Some(made("a program", text.len(), had, SLOWEST)).filter(|quick| *quick).and(file);
+    let file = Some(made("a program", (key, Vec::new()), text.len(), had, SLOWEST)).filter(|quick| *quick).and(file);
     if result.is_ok() && !(*code).is_null() {
         let made = ID3DBlob::from_raw_borrowed(&*code).unwrap();
         let bytes = std::slice::from_raw_parts(made.GetBufferPointer() as *const u8, made.GetBufferSize());

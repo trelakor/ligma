@@ -334,8 +334,10 @@ pub fn start(device: &ID3D12Device, adapter: Result<wgpu::Adapter, String>, open
         let made = opened.map_or_else(|| open_device(&adapter?), Ok).and_then(|opened| Vello::new(&device.0, opened));
         match &made {
             Ok(_) => {
-                log::info!("native renderer: Vello started in {:.0}ms", started.elapsed().as_secs_f64() * 1000.0);
-                super::render::trace(|| format!("Vello started in {:.0}ms", started.elapsed().as_secs_f64() * 1000.0));
+                let from = super::packed::FROM.each_ref().map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
+                let said = format!("Vello started in {:.0}ms, {} of its programs from the app, {} from disk and {} compiled", started.elapsed().as_secs_f64() * 1000.0, from[0], from[1], from[2]);
+                log::info!("native renderer: {said}");
+                super::render::trace(|| said);
             }
             Err(error) => {
                 log::warn!("native renderer: Vello didn't start: {error}");
