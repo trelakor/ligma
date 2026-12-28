@@ -1670,6 +1670,19 @@ const FILE_CHECKS = async () => {
     await go("Cancel");
     is(node.fills, [own("before", { visible: true }), theirs, theirs], "its fills");
   });
+  await check("vectorizing with another page shown leaves Ligma's tools working", async () => {
+    const [page, other] = file.pages;
+    const node = file.layer("photo", page, { fills: [own("photo")] });
+    page.selection = [node];
+    answer = (kind, job) => {
+      figma.currentPage = other;
+      window.__ligmaJob.done(job, JSON.stringify({ svg: '<svg width="1" height="1"></svg>', areas: {} }));
+    };
+    await tool("data-ligma-vectorize");
+    await until(() => !node.visible, "it's not vectorized");
+    is(page.children.length, 2, "its layers");
+    await until(() => document.querySelector("[data-ligma-vectorize]:not([disabled])"), "Vectorize stays off");
+  });
   return checks;
 };
 const fileChecks = async () => {

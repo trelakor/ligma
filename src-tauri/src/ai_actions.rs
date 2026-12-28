@@ -498,7 +498,10 @@ const PAGE_JS: &str = r##"(() => {
       try {
         figma.commitUndo();
       } catch {}
-      figma.currentPage.selection = frames;
+      // Not if another page is shown since
+      try {
+        figma.currentPage.selection = frames;
+      } catch {}
     }
     busy = false;
     stopShimmer();
@@ -1281,7 +1284,9 @@ const PAGE_JS: &str = r##"(() => {
     if (picking !== current) return;
     if (layer) {
       closePicking();
-      figma.currentPage.selection = [layer];
+      try {
+        figma.currentPage.selection = [layer];
+      } catch {}
     } else showPicks();
   };
 
