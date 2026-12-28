@@ -371,6 +371,7 @@ const PAGE_JS: &str = r##"(() => {
     if (!fillsOnly && Math.abs(b) < 1e-6 && Math.abs(c) < 1e-6 && a > 0 && d > 0) return node.exportAsync(settings);
     // Turned or flipped, here or by a parent: a copy that isn't
     const copy = node.clone();
+    window.__ligmaUnfinished?.keep(copy, { temp: [copy.id] });
     try {
       figma.currentPage.appendChild(copy);
       copy.relativeTransform = [
@@ -400,6 +401,7 @@ const PAGE_JS: &str = r##"(() => {
       return await copy.exportAsync(settings);
     } finally {
       copy.remove();
+      window.__ligmaUnfinished?.done(copy);
     }
   };
 

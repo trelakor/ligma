@@ -1908,6 +1908,22 @@ const FILE_CHECKS = async () => {
     }
     delete window.__modelImage;
   });
+  await check("a copy a turned layer's read from is taken out if the tab's closed meanwhile", async () => {
+    const [page] = file.pages;
+    const node = file.layer("photo", page, { fills: [own("photo")], relativeTransform: [[0, -1, 0], [1, 0, 0]] });
+    let stop;
+    node.exportAsync = () => new Promise((_, reject) => (stop = reject));
+    page.selection = [node];
+    await tool("data-ligma-vectorize");
+    await until(() => stop, "it's not read");
+    const kept = () => Object.entries(localStorage).filter(([key]) => key.startsWith("ligma-unfinished:")).map(([, what]) => JSON.parse(what));
+    const during = kept();
+    const [copy] = page.children.filter((each) => each !== node);
+    stop("failed");
+    await until(() => copy.removed, "it's still there");
+    await wait(50);
+    is([during, kept()], [[{ temp: [copy.id] }], []], "kept to take out while it's read, and after");
+  });
   return checks;
 };
 const fileChecks = async () => {
