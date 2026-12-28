@@ -14464,7 +14464,7 @@ const PAGE_JS: &str = r##"(() => {
     return h;
   };
   const followed = new Map();
-  const follows = (group, sig, made) => followed.set(group.id, { sig, changed: 0, wait: 0, built: null, undos: 0, made: new Map([[sig, made]]), last: made, lastAt: 0 });
+  const follows = (group, sig, made) => followed.set(group.id, { sig, changed: 0, wait: 0, built: null, mine: false, undone: null, made: new Map([[sig, made]]), makes: new Map(), last: made, lastAt: 0 });
   // Once Ligma makes an effect again itself, in its panel or by making the
   // stack again, what it made is new to the follower, which would otherwise
   // take its new layers, under the same group, frame or component, for an
@@ -14516,16 +14516,19 @@ const PAGE_JS: &str = r##"(() => {
       known.sig = sig;
       known.changed = 0;
       if (known.built !== sig) known.built = null;
-      known.undos = 0;
+      known.undone = null;
       return false;
     }
     // What was made for the original as it is now has been undone,
     // in however many steps undo takes it: what the original's change
-    // was is undone too, so undo takes back both. Never more than a few
-    // Only as undo swaps its layers back for those made before, as one
-    // taken out, or made by another's Ligma, would undo something else
-    if (known.built === sig && madeIn(group, source).some((child) => known.before.has(child.id))) {
-      if (known.undos++ >= 8) return false;
+    // was is undone too, so undo takes back both. Only as undo swaps its
+    // layers back for those made before, as one taken out, or made by
+    // another's Ligma, would undo something else. So would undoing a change
+    // that was another's, or again once it's done nothing here
+    const was = known.makes.get(sig);
+    if (was && known.sig === sig && !known.changed && madeIn(group, source).some((child) => was.before.has(child.id))) {
+      if (!was.mine || known.undone === made) return false;
+      known.undone = made;
       try {
         figma.triggerUndo();
       } catch {}
@@ -14550,10 +14553,13 @@ const PAGE_JS: &str = r##"(() => {
       // Changed by someone else, their Ligma makes it again if they've got
       // it, so it's given the time to. Not all others at once after that
       const ours = now - (pickedAt.get(group.id) ?? -Infinity) < 2000 || selectedGroups(figma).has(group.id) || alone(figma);
-      Object.assign(known, { sig, changed: now, wait: ours ? 450 : 4000 + Math.random() * 4000 });
+      Object.assign(known, { sig, changed: now, mine: ours, wait: ours ? 450 : 4000 + Math.random() * 4000 });
       return true;
     }
     if (!known.changed) return false;
+    // What was made for it may be the next to be done again, and making it
+    // now would leave nothing to be
+    if (redoing) return false;
     if (known.wait > 450 && known.lastAt >= known.changed) {
       known.changed = 0;
       known.made.set(sig, made);
@@ -14562,8 +14568,11 @@ const PAGE_JS: &str = r##"(() => {
     // Once it's stopped changing for a moment
     if (now - known.changed <= known.wait) return true;
     known.changed = 0;
-    known.before = new Set(madeIn(group, source).map((child) => child.id));
+    const before = new Set(madeIn(group, source).map((child) => child.id));
     refreshVector(figma, group, effect, settings);
+    // Undone by itself, not with whatever's done next. Not in the middle of
+    // a drag, which would be undone in two
+    if (!pressed && !underOthers(group)) commitUndo(figma);
     // As it is now, the group fitted to what's made again
     const after = shapeSignature(source, group);
     known.last = madeSignature(group, source);
@@ -14573,7 +14582,8 @@ const PAGE_JS: &str = r##"(() => {
     known.built = after;
     known.builtAt = performance.now();
     known.own = new Set(madeIn(group, source).map((child) => child.id));
-    known.undos = 0;
+    known.undone = null;
+    for (const each of [sig, after]) known.makes.set(each, { before, mine: known.mine });
     return false;
   };
   const firstSeen = new Map();
@@ -14615,6 +14625,19 @@ const PAGE_JS: &str = r##"(() => {
   let movedView = 0;
   let viewWas = "";
   for (const type of ["pointerdown", "pointerup", "keydown", "keyup", "input", "paste", "drop"]) addEventListener(type, () => (touched = performance.now()), { capture: true, passive: true });
+  let pressed = false;
+  for (const type of ["pointerdown", "pointerup", "pointercancel"]) addEventListener(type, () => (pressed = type === "pointerdown"), { capture: true, passive: true });
+  // Whether the last thing done was a redo
+  let redoing = false;
+  addEventListener("pointerdown", () => (redoing = false), { capture: true, passive: true });
+  addEventListener(
+    "keydown",
+    ({ key, code, ctrlKey, metaKey, shiftKey }) => {
+      if (["Control", "Meta", "Shift", "Alt"].includes(key)) return;
+      redoing = (ctrlKey || metaKey) && (code === "KeyY" || (shiftKey && code === "KeyZ"));
+    },
+    { capture: true, passive: true },
+  );
   // The effects' groups the selection is or is in
   const selectedGroups = (figma) => {
     const groups = new Map();

@@ -1491,7 +1491,7 @@ const FILE_CHECKS = async (half) => {
   };
   const names = (group) => group.children.map((each) => each.name.split(" ")[0]).join(" ");
   const settled = async () => {
-    dispatchEvent(new Event("pointerdown"));
+    for (const type of ["pointerdown", "pointerup"]) dispatchEvent(new PointerEvent(type));
     await wait(1500);
   };
 
@@ -1529,6 +1529,102 @@ const FILE_CHECKS = async (half) => {
     group.insertChild(0, layers[0]);
     await settled();
     is([undone, source.width], [1, 40], "steps undone once what's made is undone");
+  });
+  // Undo and redo as Figma's: each commit a step, with what's not committed
+  // yet part of the next one
+  const history = () => {
+    const shot = () => new Map([...file.nodes.values()].map((node) => [node, { ...node, data: { ...node.data } }]));
+    const look = (now) => JSON.stringify([...now].filter(([{ type }, was]) => type !== "PAGE" && !was.removed).map(([, was]) => [was.id, was.width, was.relativeTransform, was.parent?.id, was.children?.map(({ id }) => id)]));
+    const put = (was) => {
+      for (const node of file.nodes.values()) Object.assign(node, was.get(node) ?? { removed: true, parent: null });
+      for (const page of file.pages) page.deselect(new Set(page.selection.filter((each) => each.removed)));
+    };
+    const all = [shot()];
+    let at = 0;
+    const commit = () => {
+      const now = shot();
+      if (look(now) === look(all[at])) return;
+      all.length = ++at;
+      all.push(now);
+    };
+    const go = (by) => (by < 0 && commit(), all[at + by] && put(all[(at += by)]));
+    figma.commitUndo = commit;
+    figma.triggerUndo = () => go(-1);
+    const key = (shiftKey) => dispatchEvent(new KeyboardEvent("keydown", { key: shiftKey ? "Z" : "z", code: "KeyZ", ctrlKey: true, shiftKey }));
+    return { commit, undo: () => (key(false), go(-1)), redo: () => (key(true), go(1)) };
+  };
+  for (const how of ["undone", "done again"])
+    await check(`what's done after a shadow's followed is ${how} by itself, and the rest stays to be`, async () => {
+      const [page] = file.pages;
+      const { commitUndo, triggerUndo } = figma;
+      try {
+        const { group, source, layers } = effect("longShadow", "Shadow", { length: 40 }, ["made", "source"]);
+        const other = file.layer("other", page);
+        const now = () => [source.width, group.children[0].id, other.x];
+        const steps = history();
+        page.selection = [source];
+        await settled();
+        const seen = [now()];
+        for (const width of [90, 60]) {
+          source.width = width;
+          steps.commit();
+          await settled();
+          seen.push(now());
+        }
+        is(new Set(seen.map(([, made]) => made)).size, 3, "times it's made");
+        other.relativeTransform = [[1, 0, 500], [0, 1, 0]];
+        steps.commit();
+        await settled();
+        seen.push(now());
+        for (const was of [...seen].reverse().slice(1)) {
+          steps.undo();
+          await settled();
+          is(now(), was, "undone once more");
+        }
+        is(layers[0].removed, false, "the first shadow's gone");
+        if (how === "undone") return;
+        // A step for the change, and one for what was made for it
+        for (let i = 0; i < 5; i++) {
+          steps.redo();
+          await wait(900);
+        }
+        is(now(), seen.at(-1), "all done again");
+        // Undone and done again just once, it's made once something else is done
+        for (let i = 0; i < 3; i++) (steps.undo(), await settled());
+        steps.redo();
+        await wait(900);
+        is(now().slice(0, 2), [90, layers[0].id], "done again once");
+        await settled();
+        is([source.width, layers[0].removed], [90, true], "with something else done after");
+      } finally {
+        Object.assign(figma, { commitUndo, triggerUndo });
+      }
+    });
+  await check("undoing a shadow made for another's change leaves your own steps", async () => {
+    const { random } = Math;
+    Math.random = () => 0;
+    try {
+      const page = (figma.currentPage = file.pages[1]);
+      const { group, source, layers } = effect("longShadow", "Shadow", { length: 40 }, ["made", "source"]);
+      file.users = [7, 9];
+      page.selection = [source];
+      await settled();
+      page.selection = [];
+      await wait(2100);
+      let undone = 0;
+      for (let i = 0; i < 9; i++) file.steps.push(() => undone++);
+      source.width = 90;
+      await until(() => layers[0].removed, "it's not made again", 8000);
+      group.children[0].remove();
+      layers[0].removed = false;
+      group.insertChild(0, layers[0]);
+      page.selection = [source];
+      await settled();
+      await settled();
+      is(undone, 0, "your steps undone");
+    } finally {
+      Math.random = random;
+    }
   });
   await check("a shadow changed by a plugin waits for another's Ligma only with someone else there", async () => {
     const { random } = Math;
