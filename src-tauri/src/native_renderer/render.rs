@@ -2465,6 +2465,11 @@ pub struct Painter {
     content: Option<Rect>,
     /// By unit, zoom level and whether edges are anti-aliased
     pictures: IdMap<(usize, bool, i32, bool), Recorded>,
+    /// The images of units whose pictures were let go of, as the view zoomed
+    /// or an image of theirs came, and the zoom those were for, till they're
+    /// recorded again: with nothing saying they're in view, they were made
+    /// small past the budget only to be asked for again, without end
+    unrecorded: IdMap<(usize, bool), (f32, Vec<(String, f64)>)>,
     images: Images,
     /// Widths images were asked for at
     asked: HashMap<String, f64>,
@@ -3053,6 +3058,7 @@ impl Painter {
             units: Vec::new(),
             content: None,
             pictures: Default::default(),
+            unrecorded: Default::default(),
             images: Images::default(),
             asked: HashMap::new(),
             wanted: HashMap::new(),
@@ -7543,6 +7549,7 @@ impl Painter {
         self.aliases.clear();
         self.pyramid.clear();
         self.pictures.clear();
+        self.unrecorded.clear();
         // Which otherwise waits for the next render
         self.vello_paths.prune();
         if !self.parked.is_empty() {
@@ -7918,6 +7925,7 @@ impl Painter {
                 self.scene = *scene;
                 self.tab.clone_from(&self.scene.tab);
                 self.pictures.clear();
+                self.unrecorded.clear();
                 self.thumbs.clear();
                 self.clear_rasters();
                 self.clear_tiles();
@@ -8372,12 +8380,16 @@ impl Painter {
                 areas.push(area);
             }
         }
-        for picture in waiting {
-            self.pictures.remove(&picture);
-        }
-        // Pictures holding it at another size let that go, drawn
-        // again when next needed
-        self.pictures.retain(|_, recorded| !recorded.uses.iter().any(|(used, _)| *used == key));
+        // And pictures holding it at another size let that go, drawn again
+        // when next needed
+        let unrecorded = &mut self.unrecorded;
+        self.pictures.retain(|at, recorded| {
+            let goes = waiting.contains(at) || recorded.uses.iter().any(|(used, _)| *used == key);
+            if goes && !is_draft(at.2) {
+                unrecorded.insert((at.0, at.1), (level_px(at.2), std::mem::take(&mut recorded.uses)));
+            }
+            !goes
+        });
         self.kit.forget_patterns(Some(&key));
         if let Some(tree) = &self.tree {
             tree.forget_patterns(Some(&key));
@@ -8873,6 +8885,7 @@ impl Painter {
             self.unmatched = None;
             self.waiting_areas.clear();
             self.pictures.clear();
+            self.unrecorded.clear();
             self.thumbs.clear();
             self.clear_rasters();
             self.clear_tiles();
@@ -9229,14 +9242,19 @@ impl Painter {
         let current = picture_level(px.max(1e-6));
         let exact = EXACT_LEVEL + (px * EXACT_STEPS).round() as i32;
         if px > 0.0 {
-            self.pictures.retain(|&(_, _, level, _), _| {
-                if level >= EXACT_LEVEL {
+            let unrecorded = &mut self.unrecorded;
+            self.pictures.retain(|&(slot, section, level, _), recorded| {
+                let stays = if level >= EXACT_LEVEL {
                     level == exact
                 } else if is_draft(level) {
                     (level - DRAFT_LEVEL - current).abs() <= 3
                 } else {
                     (level - current).abs() <= 1
+                };
+                if !stays && !is_draft(level) {
+                    unrecorded.insert((slot, section), (level_px(level), std::mem::take(&mut recorded.uses)));
                 }
+                stays
             });
         }
         // What's near the view needs its images; elsewhere they can go, as
@@ -9276,11 +9294,15 @@ impl Painter {
         // draw the others at, with whether levels are yet to be drawn with them
         let mut fine_use: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut coarse_need: HashMap<String, (f64, bool)> = HashMap::new();
+        let mut at_this_zoom: std::collections::HashSet<(usize, bool)> = Default::default();
         for (&(slot, section, level, _), recorded) in &self.pictures {
             let Some(&(shown, close)) = near_units.get(&(slot, section)) else {
                 continue;
             };
             let this_zoom = level == current || level == exact;
+            if this_zoom {
+                at_this_zoom.insert((slot, section));
+            }
             for (key, width) in &recorded.uses {
                 let entry = need.entry(key.clone()).or_insert(0.0);
                 if this_zoom {
@@ -9296,6 +9318,20 @@ impl Painter {
                 } else if !this_zoom && !is_draft(level) {
                     let entry = &mut coarse_need.entry(key.clone()).or_default().0;
                     *entry = entry.max(*width);
+                }
+            }
+        }
+        self.unrecorded.retain(|unit, _| near_units.contains_key(unit) && !at_this_zoom.contains(unit));
+        for (unit, (drawn_px, uses)) in &self.unrecorded {
+            let (shown, close) = near_units[unit];
+            for (key, width) in uses {
+                let entry = need.entry(key.clone()).or_insert(0.0);
+                *entry = entry.max(width * (px / drawn_px.max(1e-6)) as f64);
+                if shown {
+                    in_view.insert(key.clone());
+                }
+                if close {
+                    fine_use.insert(key.clone());
                 }
             }
         }

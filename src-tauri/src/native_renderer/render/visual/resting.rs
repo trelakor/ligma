@@ -1,11 +1,12 @@
 //! What a view at rest between whole pixels shows
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use super::super::{pace, NO_SLICE, SEEMS_SLOW, SLICES, TILE};
 use super::bursts::{Cards, ACROSS, APART, GRAY};
 use super::picture::Picture;
-use super::stage::{Look, Stage};
+use super::stage::{Look, Stage, Till};
 
 const SIZE: (u32, u32) = (900, 500);
 /// Cards' edges are between whole pixels at it, wherever the view is
@@ -111,4 +112,26 @@ fn ends_however_slow() {
     let tiles = tiles * ((SIZE.1 as usize).div_ceil(TILE as usize) + 1);
     println!("{slices} slices of {tiles} tiles at most");
     assert!(slices > 3 && slices <= tiles * (pace::SLICES + 1), "{slices} slices of {tiles} tiles at most");
+}
+
+/// More photos in view than images may take aren't had again and again: as one
+/// came, those drawn with it were made small till that was recorded again, and
+/// asked for again then, for a minute or without end where drawing is slow
+#[test]
+fn photos_over_the_budget() {
+    let whole = Look::new(-20.0, -20.0, SCALE, SIZE).on_pixels();
+    let mut stage = stage(false, whole);
+    for held in [&NO_SLICE, &SEEMS_SLOW] {
+        held.store(true, Ordering::Relaxed);
+    }
+    let asked = stage.images.asked.load(Ordering::SeqCst);
+    stage.look(whole.zoomed(SCALE * 1.31));
+    let still = stage.ask(Till::Still).recv_timeout(Duration::from_secs(40));
+    for held in [&NO_SLICE, &SEEMS_SLOW] {
+        held.store(false, Ordering::Relaxed);
+    }
+    let asked = stage.images.asked.load(Ordering::SeqCst) - asked;
+    println!("{asked} asked for");
+    assert!(still.is_ok(), "still drawing after 40s, {asked} photos asked for");
+    assert!(asked < 60, "{asked} photos of 300 asked for again");
 }
