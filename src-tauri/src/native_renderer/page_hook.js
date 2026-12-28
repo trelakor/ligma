@@ -792,14 +792,15 @@ onmessage = async (event) => {
     return [left, top, Math.max(0, Math.min(x + width, innerWidth) - left), Math.max(0, Math.min(y + height, innerHeight) - top)];
   };
   const encoder = new TextEncoder();
-  // Where each frame's length and JSON are written, used again for the next
-  let headers = new Uint8Array(4096);
+  // Where each frame's length and JSON are written, used again for the next,
+  // but for those of one with far more, as a big page left lists all its nodes
+  const headers = new Uint8Array(1 << 16);
   const headed = (json) => {
     const most = 4 + json.length * 3;
-    if (headers.length < most) headers = new Uint8Array(most);
-    const { written } = encoder.encodeInto(json, headers.subarray(4));
-    new DataView(headers.buffer).setUint32(0, written, true);
-    return headers.subarray(0, 4 + written);
+    const into = most > headers.length ? new Uint8Array(most) : headers;
+    const { written } = encoder.encodeInto(json, into.subarray(4));
+    new DataView(into.buffer).setUint32(0, written, true);
+    return into.subarray(0, 4 + written);
   };
   // What the page went through since the frame before, for Ligma's trace:
   // the pointer moves it got, by when the browser had them and when the page

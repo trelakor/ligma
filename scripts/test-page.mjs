@@ -1140,6 +1140,27 @@ await check("a frame Ligma takes leaves the page none of what it's posted with, 
     is([await post(large({ updateMode: 0 })), toWorker.length - before, hook.error], [[[40, 2 << 20, 1800], 0], 1, null], "left to Figma's worker as it is");
   });
 });
+await check("a page left with 100,000 nodes keeps nothing of the list of them", async () => {
+  await anotherTab(async ({ port, hook }) => {
+    const buffer = new ArrayBuffer(64 + (8 << 20));
+    tell("sharedbufferreceived", { additionalData: { ligmaFrames: true }, getBuffer: () => buffer });
+    const send = (more) => port.postMessage({ jsonrpc: "2.0", id: 0, method: "sendCanvasFrameToRenderWorker", params: { frame: frame(more) } });
+    const held = async () => {
+      // What the checks before left goes with it
+      for (let i = 0; i < 3; i++) await wait(20), gc();
+      return process.memoryUsage().arrayBuffers / 1e6;
+    };
+    send();
+    const before = await held();
+    const releasedNodeIds = Array.from({ length: 100000 }, (_, i) => 1000000 + i);
+    send({ releasedNodeIds });
+    const body = new Uint8Array(buffer, 64, new Float64Array(buffer, 0, 1)[0]);
+    ok(Buffer.from(body.buffer, body.byteOffset, body.length).includes("1099999]"), "all of them to Ligma");
+    const kept = (await held()) - before;
+    ok(kept < 1, `${kept.toFixed(1)} MB kept`);
+    is(hook.error, null, "gone wrong");
+  });
+});
 await check("memory the browser takes back has frames come as requests", async () => {
   await anotherTab(async ({ send, frames, hook, rendered }) => {
     const buffer = new ArrayBuffer(65536 + 64);
