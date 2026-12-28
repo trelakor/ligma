@@ -130,7 +130,7 @@ fn show(app: &AppHandle, tab: u32, left: f64, current: String) -> tauri::Result<
     // Not a child window on macOS until shown, see tab_menu.rs
     #[cfg(not(windows))]
     let _ = main;
-    let window = builder.build()?;
+    let window = crate::tabs::make_webview(app, || builder.build())?;
     #[cfg(windows)]
     crate::frame::refresh(&window);
     #[cfg(target_os = "macos")]

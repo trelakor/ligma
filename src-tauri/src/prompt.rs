@@ -128,7 +128,7 @@ fn build(app: &AppHandle, label: &str) -> tauri::Result<()> {
         #[cfg(not(any(windows, target_os = "macos")))]
         let _ = main;
     }
-    let window = builder.build()?;
+    let window = crate::tabs::make_webview(app, || builder.build())?;
     #[cfg(windows)]
     {
         crate::frame::refresh(&window);

@@ -1017,7 +1017,7 @@ fn remake_bar(app: &AppHandle, label: &str) {
             close_webview(&app, &label);
             let made = tab_bounds(&app, &window).and_then(|bounds| {
                 let bar = WebviewBuilder::new(&label, WebviewUrl::App("index.html".into())).bounds(bounds);
-                let bar = window.add_child(bar)?;
+                let bar = crate::webview2::add_child(&window, bar)?;
                 // Under the tabs, as the one made with the window is
                 crate::webview2::lower(&bar);
                 set_up_bar(&app, &label, &bar)
@@ -1194,7 +1194,8 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     if !crate::native_renderer::hooks_tabs(app) {
         builder = builder.background_color(background);
     }
-    let webview = window.add_child(builder.bounds(tab_bounds(app, &window)?))?;
+    let builder = builder.bounds(tab_bounds(app, &window)?);
+    let webview = add_child(&window, builder)?;
     #[cfg(target_os = "macos")]
     crate::wkwebview::set_background(&webview, background);
     webview.set_zoom(scale(app))?;
@@ -3422,6 +3423,21 @@ fn window_background(app: &AppHandle) -> tauri::window::Color {
     }
 }
 
+#[cfg(windows)]
+pub use crate::webview2::{add_child, make_webview};
+
+/// Runs `make`, which makes a webview. Only on Windows is there a limit on how
+/// long it's waited for (see webview2.rs)
+#[cfg(not(windows))]
+pub fn make_webview<T>(_: &AppHandle, make: impl FnOnce() -> tauri::Result<T>) -> tauri::Result<T> {
+    make()
+}
+
+#[cfg(not(windows))]
+fn add_child(window: &Window, builder: WebviewBuilder<tauri::DynRuntime>) -> tauri::Result<Webview> {
+    window.add_child(builder)
+}
+
 /// Makes a window for tabs, `size` within. Its own webview is the tab bar;
 /// tabs are added as child webviews below it
 pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visible: bool) -> tauri::Result<Window> {
@@ -3456,7 +3472,7 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
             builder = builder.shadow(true);
         }
     }
-    let window = builder.build()?;
+    let window = make_webview(app, || builder.build())?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
     #[cfg(any(windows, target_os = "linux"))]
     crate::app_icon::apply_to(&window);
@@ -4108,6 +4124,99 @@ mod tests {
         });
         app.run_return(|_, _| {});
         assert_eq!(said.join().unwrap(), ([true, true], true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn gives_up_on_a_webview_that_never_comes_after_webview2_ends() {
+        let _alone = ENDS_WEBVIEW2.lock().unwrap_or_else(|held| held.into_inner());
+        let app = crate::test_app::build(|_| {});
+        build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
+        let handle = app.handle().clone();
+        let said = std::thread::spawn(move || {
+            let browser = browser_of(&handle, MAIN).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                end(browser);
+            });
+            let (_answer, answered) = std::sync::mpsc::channel::<()>();
+            let began = Instant::now();
+            // As wry waits for WebView2
+            let gave_up = make_webview(&handle, || webview2_com::wait_with_pump(answered).map_err(|_| tauri::Error::WebviewNotFound)).is_err();
+            let took = began.elapsed();
+            // And Ligma goes on
+            let opened = open(&handle, "about:blank".parse().unwrap()).is_ok();
+            handle.exit(0);
+            (gave_up, took < Duration::from_secs(10), opened)
+        });
+        app.run_return(|_, _| {});
+        assert_eq!(said.join().unwrap(), (true, true, true));
+    }
+
+    /// Windows webviews are in, in window `MAIN`
+    #[cfg(windows)]
+    fn holders(app: &AppHandle) -> usize {
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+        let parent = app.get_window(MAIN).unwrap().hwnd().unwrap();
+        let mut found = 0;
+        let mut last = None;
+        while let Ok(holder) = unsafe { FindWindowExW(Some(parent), last, windows_core::w!("WRY_WEBVIEW"), None) } {
+            last = Some(holder);
+            found += 1;
+        }
+        found
+    }
+
+    /// WebView2 ends at one moment after another of a tab being made, one of
+    /// which it never answers after
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn app_goes_on_after_webview2_ends_as_a_tab_is_made() {
+        let _alone = ENDS_WEBVIEW2.lock().unwrap_or_else(|held| held.into_inner());
+        let app = crate::test_app::build(|_| {});
+        build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
+        let handle = app.handle().clone();
+        std::thread::spawn(move || {
+            // The main thread may be stuck, so nothing else would end the test
+            let fail = |why: String| -> ! {
+                eprintln!("{why}");
+                std::process::exit(1)
+            };
+            for after in (80..160).step_by(8) {
+                let until = Instant::now() + Duration::from_secs(20);
+                let browser = loop {
+                    if let Some(browser) = browser_of(&handle, MAIN) {
+                        break browser;
+                    }
+                    if Instant::now() > until {
+                        fail("no tab bar".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                };
+                let (send, receive) = std::sync::mpsc::channel();
+                let opening = handle.clone();
+                let began = Instant::now();
+                std::thread::spawn(move || send.send(open(&opening, "about:blank".parse().unwrap()).is_ok()));
+                std::thread::sleep(Duration::from_millis(after));
+                end(browser);
+                let Ok(opened) = receive.recv_timeout(Duration::from_secs(15)) else {
+                    fail(format!("Ligma stopped as WebView2 ended {after} ms into making a tab"));
+                };
+                println!("{after} ms: opened {opened} after {} ms", began.elapsed().as_millis());
+                // No window's left without its webview, once each is made again
+                let until = Instant::now() + Duration::from_secs(20);
+                while browser_of(&handle, MAIN).is_none_or(|now| now == browser) || holders(&handle) != handle.webviews().len() {
+                    if Instant::now() > until {
+                        fail(format!("{} windows for {} webviews", holders(&handle), handle.webviews().len()));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            handle.exit(0);
+        });
+        app.run_return(|_, _| {});
     }
 
     #[cfg(windows)]

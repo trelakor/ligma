@@ -2,10 +2,13 @@
 //! preview images, a fix for Figma's plugin downloads, and the downloads
 //! Figma tabs hand Ligma their images with (Windows only)
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
-use tauri::{Manager, Webview};
+use tauri::webview::WebviewBuilder;
+use tauri::{AppHandle, Manager, Webview, Window};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Environment, ICoreWebView2Environment12, ICoreWebView2SharedBuffer, ICoreWebView2_17, ICoreWebView2_19, ICoreWebView2_22,
     ICoreWebView2_3, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE,
@@ -21,13 +24,17 @@ use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, CapturePreviewCompletedHandler, PermissionRequestedEventHandler,
     ProcessFailedEventHandler, TrySuspendCompletedHandler, WebResourceRequestedEventHandler,
 };
-use windows::Win32::Foundation::HGLOBAL;
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, WAIT_OBJECT_0};
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{IStream, STREAM_SEEK_CUR, STREAM_SEEK_SET};
+use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT,
 };
-use windows_core::{w, Interface};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyWindow, FindWindowExW, KillTimer, PeekMessageW, PostQuitMessage, SetTimer, MSG, PM_REMOVE, WM_QUIT,
+};
+use windows_core::{w, Interface, Owned};
 
 use crate::native_renderer::Canvas;
 use crate::preview::{data_url, Cut};
@@ -86,6 +93,89 @@ pub fn add_tab_shortcuts(webview: &Webview) {
 /// The process WebView2 runs the tabs' pages under, or 0. It's not always one
 /// Ligma started: one started just after another ended takes on that one's
 pub static BROWSER: AtomicU32 = AtomicU32::new(0);
+
+/// Longest a webview's waited for as it's made. WebView2 may take over ten
+/// seconds to start on a busy computer
+const MAKING: Duration = Duration::from_secs(30);
+
+/// And longest once the WebView2 there was has ended, from which an answer
+/// may never come
+const MAKING_AFTER_END: Duration = Duration::from_secs(5);
+
+/// The webview being made on the main thread
+struct Making {
+    since: Instant,
+    browser: Option<Owned<HANDLE>>,
+    ended: Option<Instant>,
+    given_up: bool,
+}
+
+thread_local! {
+    static BEING_MADE: RefCell<Option<Making>> = const { RefCell::new(None) };
+}
+
+/// Ends the wait for the webview being made once that's taken too long. wry
+/// handles messages till WebView2 answers, and stops with an error at the
+/// one to quit
+unsafe extern "system" fn check_making(_: HWND, _: u32, _: usize, _: u32) {
+    BEING_MADE.with_borrow_mut(|making| {
+        let Some(making) = making else { return };
+        if making.ended.is_none() && making.browser.as_ref().is_some_and(|browser| unsafe { WaitForSingleObject(**browser, 0) } == WAIT_OBJECT_0) {
+            making.ended = Some(Instant::now());
+        }
+        if making.since.elapsed() >= MAKING || making.ended.is_some_and(|at| at.elapsed() >= MAKING_AFTER_END) {
+            making.given_up = true;
+            unsafe { PostQuitMessage(0) };
+        }
+    });
+}
+
+/// Runs `make`, which makes a webview, on the main thread, and gives up on it
+/// where WebView2 doesn't answer. WebView2 ending at the wrong moment never
+/// does, and all of Ligma would stop with the main thread
+pub fn make_webview<T: Send>(app: &AppHandle, make: impl FnOnce() -> tauri::Result<T> + Send) -> tauri::Result<T> {
+    let (send, receive) = std::sync::mpsc::channel();
+    let run: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+        let browser = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, BROWSER.load(Ordering::Relaxed)) };
+        let browser = browser.ok().map(|browser| unsafe { Owned::new(browser) });
+        BEING_MADE.set(Some(Making { since: Instant::now(), browser, ended: None, given_up: false }));
+        let timer = unsafe { SetTimer(None, 0, 500, Some(check_making)) };
+        let made = make();
+        let _ = unsafe { KillTimer(None, timer) };
+        if BEING_MADE.take().is_some_and(|making| making.given_up) {
+            log::warn!("WebView2 didn't answer as a webview was made");
+            // Not for the app's own loop, which it would end
+            let _ = unsafe { PeekMessageW(&mut MSG::default(), None, WM_QUIT, WM_QUIT, PM_REMOVE) };
+        }
+        let _ = send.send(made);
+    });
+    // SAFETY: what it borrows lasts till this returns, which is once it has
+    // run or been dropped, as either lets go of `send`
+    let run = unsafe { std::mem::transmute::<Box<dyn FnOnce() + Send + '_>, Box<dyn FnOnce() + Send + 'static>>(run) };
+    app.run_on_main_thread(run)?;
+    receive.recv().unwrap_or_else(|_| Err(tauri::Error::WebviewNotFound))
+}
+
+/// `window.add_child` with `make_webview`'s limit. A webview that couldn't be
+/// made leaves the empty window it was to be in, over the tab that's shown,
+/// so that goes too
+pub fn add_child(window: &Window, builder: WebviewBuilder<tauri::DynRuntime>) -> tauri::Result<Webview> {
+    make_webview(window.app_handle(), || {
+        let parent = window.hwnd()?;
+        let holders = || {
+            let next = |after: Option<HWND>| unsafe { FindWindowExW(Some(parent), after, w!("WRY_WEBVIEW"), None) }.ok();
+            std::iter::successors(next(None), |&holder| next(Some(holder))).collect::<Vec<_>>()
+        };
+        let before = holders();
+        let made = window.add_child(builder);
+        if made.is_err() {
+            for holder in holders().into_iter().filter(|holder| !before.contains(holder)) {
+                let _ = unsafe { DestroyWindow(holder) };
+            }
+        }
+        made
+    })
+}
 
 /// Has `on_gone` hear when WebView2 itself ends under `webview`, which
 /// leaves it blank for good, and loads the page again where only its own

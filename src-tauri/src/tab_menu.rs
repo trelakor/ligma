@@ -125,7 +125,7 @@ pub fn show(app: &AppHandle, tab: u32, items: Vec<Item>, extras: Extras, pick: P
     // child on screen as soon as it's attached, before it's been placed
     #[cfg(not(windows))]
     let _ = main;
-    let window = builder.build()?;
+    let window = crate::tabs::make_webview(app, || builder.build())?;
     #[cfg(windows)]
     crate::frame::refresh(&window);
     #[cfg(target_os = "macos")]

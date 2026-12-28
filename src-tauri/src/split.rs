@@ -778,7 +778,7 @@ pub fn show_hint(app: &AppHandle, owner: &Window, rect: Rect) {
                 let brand = crate::tabs::theme(app).and_then(|theme| crate::settings::theme_color(&theme, "brand"));
                 builder = builder.background_color(brand.unwrap_or(tauri::window::Color(13, 153, 255, 255)));
             }
-            let Ok(window) = builder.build() else {
+            let Ok(window) = crate::tabs::make_webview(app, || builder.build()) else {
                 return;
             };
             let _ = window.set_ignore_cursor_events(true);

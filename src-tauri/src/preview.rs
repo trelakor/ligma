@@ -95,7 +95,7 @@ fn show(app: &AppHandle, tab: u32, left: f64) -> tauri::Result<()> {
     }
     #[cfg(not(windows))]
     let _ = main;
-    let window = builder.build()?;
+    let window = crate::tabs::make_webview(app, || builder.build())?;
     // Clicks and hovers go to whatever is under the card
     window.set_ignore_cursor_events(true)?;
     #[cfg(windows)]

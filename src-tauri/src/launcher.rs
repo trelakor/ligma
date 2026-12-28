@@ -125,7 +125,7 @@ fn build(app: &AppHandle, owner: &tauri::Window) -> tauri::Result<WebviewWindow>
     }
     #[cfg(not(windows))]
     let _ = owner;
-    let window = builder.build()?;
+    let window = crate::tabs::make_webview(app, || builder.build())?;
     #[cfg(windows)]
     {
         crate::frame::refresh(&window);

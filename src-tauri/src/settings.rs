@@ -422,7 +422,7 @@ pub fn open_window_at(app: &AppHandle, section: Option<&str>) -> tauri::Result<(
         // GTK draws the frame: the desktop's shadow and rounded corners
         builder = builder.shadow(true);
     }
-    let window = builder.build()?;
+    let window = crate::tabs::make_webview(app, || builder.build())?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
     #[cfg(any(windows, target_os = "linux"))]
     crate::app_icon::apply_to(&window);
