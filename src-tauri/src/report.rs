@@ -139,6 +139,9 @@ mod crashes {
                 };
                 problem += &format!(", {doing} {:#x}", record.information[1]);
             }
+            // Before looking further, which may be what ends it: a thread out
+            // of stack has little left for this
+            super::remember(&problem);
             problem += &format!("\n{}", std::backtrace::Backtrace::force_capture());
             super::remember(&problem);
             log::error!("{problem}");
@@ -300,5 +303,64 @@ fn system() -> String {
         });
         let session = std::env::var("XDG_SESSION_TYPE").map(|session| format!(", {session}")).unwrap_or_default();
         format!("{}{session} {arch}", name.unwrap_or_else(|| "Linux".to_owned()))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetErrorMode(mode: u32) -> u32;
+    }
+    const SEM_FAILCRITICALERRORS: u32 = 0x1;
+    const SEM_NOGPFAULTERRORBOX: u32 = 0x2;
+
+    /// What a process that crashes as `how` leaves to report
+    fn left_by(how: &str) -> String {
+        let path = std::env::temp_dir().join(format!("ligma-crash-test-{how}-{}", std::process::id()));
+        let _ = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "report::tests::crash", "--ignored"])
+            .envs([("LIGMA_TEST_CRASH", how.as_ref()), ("LIGMA_TEST_CRASH_FILE", path.as_os_str())])
+            .output()
+            .unwrap();
+        let left = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
+        left
+    }
+
+    #[test]
+    #[ignore = "crashes, for the tests below to run"]
+    fn crash() {
+        let (Some(how), Some(path)) = (std::env::var_os("LIGMA_TEST_CRASH"), std::env::var_os("LIGMA_TEST_CRASH_FILE")) else {
+            return;
+        };
+        #[allow(unconditional_recursion)]
+        fn deep(from: &[u8; 512]) -> u8 {
+            let here = std::hint::black_box([from[0].wrapping_add(1); 512]);
+            deep(&here).wrapping_add(here[1])
+        }
+        unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+        let _ = CRASH_PATH.set(path.into());
+        crashes::catch();
+        let work = move || match how == "overflow" {
+            true => _ = std::hint::black_box(deep(&[0; 512])),
+            false => unsafe { std::hint::black_box(8 as *mut u32).write_volatile(1) },
+        };
+        let _ = std::thread::Builder::new().name("crashing".into()).spawn(work).unwrap().join();
+    }
+
+    #[test]
+    fn a_crash_is_remembered() {
+        let left = left_by("write");
+        assert!(left.starts_with("Ligma crashed with 0xc0000005") && left.contains("on thread crashing, writing 0x8"), "{left}");
+        assert!(left.contains("0: "), "where it was: {left}");
+    }
+
+    #[test]
+    fn running_out_of_stack_is_remembered() {
+        let left = left_by("overflow");
+        assert!(left.starts_with("Ligma crashed with 0xc00000fd") && left.contains("on thread crashing"), "{left}");
     }
 }
