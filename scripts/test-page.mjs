@@ -27,7 +27,7 @@ const hookCode = read(process.argv[2] ?? path.join(from, "page_hook.js"));
 const rowsCode = hookCode.includes("ligma-native-rows") ? "" : read(path.join(from, "rows.js"));
 const pageCode = read(process.argv[3] ?? path.join(from, "page.js"));
 const statsCode = read(process.argv[4] ?? path.join(from, "stats_panel.js"));
-const modulesCode = read(process.argv[5] ?? path.join(from, "../modules.rs")).match(/pub const PAGE_JS: &str = r##"([\s\S]*?)"##;/)[1];
+const modulesCode = read(process.argv[5] ?? path.join(from, "../modules.rs")).match(/const PAGE_JS: &str = r##"([\s\S]*?)"##;/)[1];
 
 const page = globalThis;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -696,11 +696,12 @@ await check("Show stats times what Figma's renderer draws, and doesn't wake the 
 });
 // A page of Figma's with modules.rs's script and a bundler as Figma's, which
 // has each module run as it's first asked for. `chunk` has made-up modules
-// come, `looked` is how many times any's source has been read
-const bundled = () => {
+// come, `looked` is how many times any's source has been read. `all` counts
+// what each patch matches after it's done too, as in dev
+const bundled = ({ all = false } = {}) => {
   const page = vm.createContext({ location: { hostname: "www.figma.com" }, document: { addEventListener() {} }, sessionStorage: { getItem: () => "1", removeItem() {} }, performance, setTimeout: () => 0 });
   vm.runInContext("window = top = this", page);
-  vm.runInContext(modulesCode, page);
+  vm.runInContext(modulesCode.replace("__LIGMA_COUNT_ALL__", all), page);
   return vm.runInContext(`(() => {
     const { toString } = Function.prototype;
     let looked = 0;
@@ -814,6 +815,37 @@ await check("a module that's run as its chunk comes is known to have, and nothin
   is([require(1).text, require(2).text], ["the page's own", "a pin"], "run");
   is([1, 2, 3].map((id) => modules.arrived([["the page's own"], ["a pin"], ["never run"]][id - 1])), [true, true, false], "too late for a patch");
   is([1, 2, 3].map((id) => "__ligmaFactory" in own[id]), [false, false, true], "still wrapped in their chunk");
+});
+await check("which module each patch took is known, and in dev whether another would have been", () => {
+  for (const all of [false, true]) {
+    const { modules, require, looked, start, chunk } = bundled({ all });
+    modules.patch([
+      { match: [/needle \d/, "a needle"], source: (source) => source.replace("a needle", "a pin") },
+      { match: ["a thimble"], many: true, loaded() {} },
+      { match: ["a button"], source: (source) => source.replace("changed since", "") },
+      { match: ["never comes"], loaded() {} },
+    ]);
+    modules.take(["a needle"]);
+    start();
+    chunk(`{1(e,t,n){t.text="a needle 1"},2(e,t,n){t.text="a needle 2, a thimble"},3(e,t,n){t.text="a thimble"},4(e,t,n){t.text="a button"},5(e,t,n){t.text="a needle 5"}}`);
+    is(modules.landed().map(({ matched }) => matched), [0, 0, 0, 0, 0], "before any's run");
+    const texts = [1, 2, 3, 4].map((id) => require(id).text);
+    is(texts, ["a pin 1", "a needle 2, a thimble", "a thimble", "a button"], "patched once");
+    is(looked() <= 6, true, `${looked()} looks`);
+    const twice = all ? 2 : 1;
+    is(
+      modules.landed(),
+      [
+        { patch: "a needle", matched: twice, took: ["1"] },
+        { patch: "a thimble", matched: 2, took: ["2", "3"] },
+        // Matched, but its code left as it was
+        { patch: "a button", matched: 1, took: [] },
+        { patch: "never comes", matched: 0, took: [] },
+        { patch: "a needle", matched: twice, took: ["1"] },
+      ],
+      `landed, ${all ? "all" : "what's taken"} counted`,
+    );
+  }
 });
 await check("each of page_hook.js's patches has a text to look for its module by", () => {
   const without = patches.filter(({ match }) => !match.some((part) => typeof part === "string" && part.length > 5));

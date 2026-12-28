@@ -24,6 +24,11 @@
 ///   if it throws or the code doesn't parse, the module runs as it was.
 ///   Patches that take the same module all apply, rewrites first. One
 ///   with `many` takes every module it matches, not only the first
+/// - `landed()` says of each patch, by its first text, how many modules
+///   matched it and which it `took`, to see one that's never landed or, with
+///   `matched` but none taken, that left its module as it was. One that's
+///   done isn't looked for again, which takes 0.2 s of a load, but in dev
+///   (`LIGMA_NATIVE_DEV`), to see one that matches twice
 /// - `arrived(match)` says whether a module with all of `match` in it has
 ///   already run without a patch, so it's too late for one
 /// - `sourceOf(factory)` is a module's source, by what's in `require.m`,
@@ -39,9 +44,11 @@
 ///   them at once, 52 MB of source, froze it for 10 ms a text looked for,
 ///   just as a file opened. `now()` does go through them at once, for what
 ///   can't wait, as a click
-pub const PAGE_JS: &str = r##"(() => {
+/// `__LIGMA_COUNT_ALL__` is whether it's in dev
+const PAGE_JS: &str = r##"(() => {
   if (location.hostname !== "www.figma.com" || window.top !== window || window.__ligmaModules) return;
   const GLOBAL = "rspackChunk_figma_web_bundler";
+  const COUNT_ALL = __LIGMA_COUNT_ALL__;
   const patches = [];
   let hooked = false;
   let React = null;
@@ -115,6 +122,8 @@ pub const PAGE_JS: &str = r##"(() => {
   const sourceOf = (factory) => Function.prototype.toString.call(factory.__ligmaFactory ?? factory);
   const has = (source, match) => match.every((part) => (typeof part === "string" ? source.includes(part) : part.test(source)));
 
+  const due = (patch) => COUNT_ALL || !patch.done;
+
   // Whether a source has a text of any patch still to come: one look at a
   // module instead of one for each patch, as most are for none. Eight
   // characters of each are looked for, from an upper-case letter on, as few
@@ -124,7 +133,7 @@ pub const PAGE_JS: &str = r##"(() => {
   let any = null;
   const anyOf = () => {
     const looks = patches
-      .filter((patch) => !patch.done)
+      .filter(due)
       .map(({ match }) => {
         const texts = match.filter((part) => typeof part === "string").sort((a, b) => b.length - a.length);
         const starts = texts.map((text) => [text, text.search(/[A-Z][^]{7}/)]).filter(([, at]) => at >= 0);
@@ -140,21 +149,25 @@ pub const PAGE_JS: &str = r##"(() => {
     };
   };
 
-  const patched = (factory) => {
-    if (patches.every((patch) => patch.done)) return factory;
+  const patched = (factory, id) => {
+    if (!patches.some(due)) return factory;
     const source = Function.prototype.toString.call(factory);
     if (!(any ??= anyOf())(source)) return factory;
     // Rewrites first, as they need the factory's own source
-    const matched = patches.filter((patch) => !patch.done && has(source, patch.match)).sort((a, b) => !!b.source - !!a.source);
+    const matched = patches.filter((patch) => due(patch) && has(source, patch.match)).sort((a, b) => !!b.source - !!a.source);
     let next = factory;
     let nextSource = source;
     for (const patch of matched) {
+      patch.matched = (patch.matched ?? 0) + 1;
+      if (patch.done) continue;
+      const before = next;
       patch.done = !patch.many;
       if (patch.done) any = null;
       if (patch.source) {
         next = rewrite(next, patch, nextSource);
         nextSource = Function.prototype.toString.call(next);
       } else next = wrapFactory(next, patch, nextSource);
+      if (next !== before) (patch.took ??= []).push(id);
     }
     return next;
   };
@@ -166,7 +179,7 @@ pub const PAGE_JS: &str = r##"(() => {
     const run = function (module, exports, require) {
       if (!run.__ligmaRan) {
         run.__ligmaRan = true;
-        run.__ligmaFactory = patched(factory);
+        run.__ligmaFactory = patched(factory, id);
         for (const kept of [require?.m, modules]) if (kept?.[id] === run) kept[id] = run.__ligmaFactory;
       }
       return run.__ligmaFactory.call(this, module, exports, require);
@@ -337,6 +350,7 @@ pub const PAGE_JS: &str = r##"(() => {
     patch,
     sourceOf,
     taken,
+    landed: () => patches.map(({ match, matched = 0, took = [] }) => ({ patch: match.find((part) => typeof part === "string"), matched, took: [...took] })),
     take: (markers) => patch(markers.map((marker) => ({ match: [marker], loaded: (exports) => taken.set(marker, exports) }))),
     arrived: (match) =>
       (window[GLOBAL] ?? []).some((chunk) => {
@@ -347,3 +361,7 @@ pub const PAGE_JS: &str = r##"(() => {
       }),
   };
 })()"##;
+
+pub fn page_js() -> String {
+    PAGE_JS.replace("__LIGMA_COUNT_ALL__", if crate::native_renderer::dev() { "true" } else { "false" })
+}

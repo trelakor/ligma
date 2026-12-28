@@ -43,6 +43,7 @@ const statesOf = (all) => ({
   keyboard: { figma: {}, ligma: {}, boot: 1, rev: 1 },
   lasso: toggled(),
   layers: toggled(all),
+  modules: false,
   plugins: "token",
   three_d: { ...toggled(), session: 1 },
   toolbar: { hidden: [], rev: 1 },
@@ -79,7 +80,7 @@ const scriptsOf = (all, states = statesOf(all)) => [
   ["view_state"],
 ].map(([module, name]) => {
   let source = constant(module, name).replace("__LIGMA_THEMES__", () => read("dist/themes.js")).replace("__LIGMA_LUTS__", "[]");
-  if (states[module] && (!name || name === "PAGE_JS")) source = source.replace(/__LIGMA_(?!THEMES|LUTS)[A-Z0-9_]+__/, () => (module === "plugins" ? states[module] : JSON.stringify(states[module])));
+  if (module in states && (!name || name === "PAGE_JS")) source = source.replace(/__LIGMA_(?!THEMES|LUTS)[A-Z0-9_]+__/, () => (module === "plugins" ? states[module] : JSON.stringify(states[module])));
   if (module === "three_d") {
     // Without the wait before a layer's looked at again
     const hasty = source.replace("const LOOK_AGAIN = 4000;", "const LOOK_AGAIN = 1500;");

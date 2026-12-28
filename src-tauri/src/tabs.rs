@@ -1040,7 +1040,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .page_script(crate::plugins::page_js())
         .page_script(crate::appearance::page_js(app))
         .page_script(crate::loading_logo::PAGE_JS)
-        .page_script(crate::modules::PAGE_JS)
+        .page_script(crate::modules::page_js())
         .page_script(crate::layers::page_js())
         .page_script(crate::frame_colors::page_js())
         .page_script(crate::home::page_js())

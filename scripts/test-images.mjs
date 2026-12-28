@@ -22,7 +22,7 @@ const counting = read(path.join(root, "src-tauri/src/native_renderer/gpu_count.j
 const hasty = hook.replace("const PARK_AFTER = 10000;", "const PARK_AFTER = 400;");
 if (hasty === hook) console.warn("PARK_AFTER isn't where it was in page_hook.js");
 const page = read(path.join(root, "src-tauri/src/native_renderer/page.js"));
-const modules = read(path.join(root, "src-tauri/src/modules.rs")).match(/pub const PAGE_JS: &str = r##"([\s\S]*?)"##;/)?.[1];
+const modules = read(path.join(root, "src-tauri/src/modules.rs")).match(/const PAGE_JS: &str = r##"([\s\S]*?)"##;/)?.[1].replace("__LIGMA_COUNT_ALL__", "false");
 if (!modules) throw new Error("PAGE_JS isn't where it was in modules.rs");
 
 const browser = [
