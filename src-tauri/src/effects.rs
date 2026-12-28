@@ -667,9 +667,9 @@ const PAGE_JS: &str = r##"(() => {
     const figma = api();
     const anchor = from ?? button();
     if (!figma || !anchor) return;
-    // An instance of an effect's component, or a layer in one, can have
-    // effects added to it as any layer can, and the effect in its main
-    // component is offered to change there
+    // An instance of an effect's component can have effects added to it as
+    // any layer can, and the effect in its main component, as for a layer
+    // in one, is offered to change there
     const main = figma.currentPage.selection.length === 1 && !effectOf(figma.currentPage.selection[0]) ? mainOf(figma.currentPage.selection[0]) : null;
     // A layer inside an effect's group, its original, copies or result,
     // stands for the group, so the effect it's in can be changed
@@ -1780,6 +1780,13 @@ const PAGE_JS: &str = r##"(() => {
   // another page may be shown by then, with its own selection
   let making = null;
   const pickedFor = (figma, run) => (run && making) || figma.currentPage.selection;
+  // Figma doesn't let layers be put beside one inside an instance, nor it be
+  // grouped, so what's made from it would be left loose on the page
+  const inInstance = (figma, node) => {
+    if (!node.id.startsWith("I")) return false;
+    figma.notify("Layers inside an instance can't take effects, select the instance itself", { timeout: 2500 });
+    return true;
+  };
   // An effect with others made from it
   const underOthers = (group) => stackOf(group).indexOf(group) > 0;
   // While a stack's made again, each effect in it doesn't commit on its
@@ -1885,6 +1892,7 @@ const PAGE_JS: &str = r##"(() => {
       } catch {}
     } else {
       source = selected[0];
+      if (inInstance(figma, source)) return;
       if (source.type === "SECTION" || !("clone" in source)) {
         figma.notify("Sections can't be repeated", { timeout: 2000 });
         return;
@@ -3389,7 +3397,7 @@ const PAGE_JS: &str = r##"(() => {
       return null;
     }
     const [node] = picked;
-    if (node === current.source || node.type === "SECTION" || !("clone" in node)) return null;
+    if (node === current.source || node.type === "SECTION" || !("clone" in node) || inInstance(current.figma, node)) return null;
     // Not one inside the group, as what's made
     for (let at = node.parent; at && at.type !== "PAGE"; at = at.parent) if (at === current.source.parent) return null;
     return node;
@@ -3520,6 +3528,7 @@ const PAGE_JS: &str = r##"(() => {
     } else {
       source = selected[0];
     }
+    if (inInstance(figma, source)) return;
     if (source.type === "SECTION" || !("exportAsync" in source)) {
       figma.notify("Sections can't be disintegrated", { timeout: 2000 });
       return;
@@ -4403,6 +4412,7 @@ const PAGE_JS: &str = r##"(() => {
     } else {
       source = selected[0];
     }
+    if (inInstance(figma, source)) return;
     if (source.type === "SECTION" || !("exportAsync" in source)) {
       figma.notify("Sections can't be bitcrushed", { timeout: 2000 });
       return;
@@ -5647,6 +5657,7 @@ const PAGE_JS: &str = r##"(() => {
     } else {
       source = selected[0];
     }
+    if (inInstance(figma, source)) return;
     if (source.type === "SECTION" || !("exportAsync" in source)) {
       figma.notify("Sections can't take effects", { timeout: 2000 });
       return;
@@ -10187,6 +10198,7 @@ const PAGE_JS: &str = r##"(() => {
       seedNodes = selected.filter((node) => node !== container);
     }
     if (run) Object.assign(settings, structuredClone(run), { editable: true });
+    if (inInstance(figma, container)) return;
     if (container.type === "SECTION" || !("exportAsync" in container)) {
       figma.notify("Sections can't be filled", { timeout: 2000 });
       return;
@@ -11354,6 +11366,7 @@ const PAGE_JS: &str = r##"(() => {
       source = selected[0];
     }
     if (run) Object.assign(settings, structuredClone(run), { editable: true });
+    if (inInstance(figma, source)) return;
     if (source.type === "SECTION" || !("clone" in source)) {
       figma.notify(`Sections can't take ${spec.name}`, { timeout: 2000 });
       return;

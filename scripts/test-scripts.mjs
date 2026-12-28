@@ -1863,6 +1863,45 @@ const FILE_CHECKS = async (half) => {
       page.children[0].remove();
     }
   });
+  await check("a layer in an instance takes no effect, and nothing's left on the page", async () => {
+    const [page] = file.pages;
+    const component = file.holder("COMPONENT", "component");
+    file.layer("source", component, { width: 60 });
+    const instance = component.createInstance();
+    const seed = file.layer("seed", page, { width: 4, height: 4 });
+    const before = tree(page);
+    const [said, { notify }] = [[], figma];
+    figma.notify = (text) => said.push(text);
+    try {
+      for (const name of ["Repeater", "Long Shadow", "Extrude", "Outline Stack", "Bitcrush", "Disintegrate", "Dither", "Shape Fill", "Scatter Brush"]) {
+        page.selection = ["Shape Fill", "Scatter Brush"].includes(name) ? [instance.children[0], seed] : [instance.children[0]];
+        await press("Add a Ligma effect");
+        await say(name);
+        await until(() => said.length, `${name}: nothing said`);
+        await wait(50);
+        is([said.splice(0), !!document.querySelector("[data-ligma-effects-ui]"), tree(page)], [["Layers inside an instance can't take effects, select the instance itself"], false, before], name);
+      }
+      // Nor as the path of a brush, or the shape that's filled
+      for (const name of ["Shape Fill", "Scatter Brush"]) {
+        const source = file.layer("source", page, { width: 60 });
+        page.selection = [source, seed];
+        await press("Add a Ligma effect");
+        await say(name);
+        await until(() => source.parent !== page && document.querySelector("[data-ligma-effects-ui]"), `${name}: not open`);
+        await wait(300);
+        const open = tree(source.parent);
+        page.selection = [instance.children[0]];
+        await say("Use selected");
+        await wait(100);
+        is([said.splice(0).length, tree(source.parent)], [1, open], `${name}, with one used`);
+        await say("Cancel");
+        source.remove();
+        is(tree(page), before, `${name}, cancelled`);
+      }
+    } finally {
+      figma.notify = notify;
+    }
+  });
   await check("what another tab has open is left alone, and what one that's gone read from is taken out", async () => {
     const [page] = file.pages;
     const source = file.layer("source");
