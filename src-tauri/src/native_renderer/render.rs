@@ -1827,6 +1827,17 @@ fn tile_slice() -> Duration {
     TILE_SLICE
 }
 
+/// Where in the tile at `key` what changed in `areas` shows. None where it
+/// doesn't
+fn dirt_of<'a>(key: TileKey, areas: impl Iterator<Item = &'a Rect>) -> Option<Vec<Rect>> {
+    let area = key.area();
+    let dirt: Vec<Rect> = areas
+        .filter(|other| Rect::intersects2(&area, other))
+        .map(|other| Rect::from_ltrb(other.left.max(area.left), other.top.max(area.top), other.right.min(area.right), other.bottom.min(area.bottom)))
+        .collect();
+    (!dirt.is_empty()).then_some(dirt)
+}
+
 /// A tile partly drawn (see `Painter::step_tile`)
 struct Pending {
     key: TileKey,
@@ -1839,7 +1850,6 @@ struct Pending {
     next: usize,
     group: usize,
     scratch: Surface,
-    margin: i32,
     ss: i32,
     /// Drawn with 4 samples a pixel by the GPU rather than supersampled
     msaa: bool,
@@ -1856,8 +1866,6 @@ struct Pending {
     longest: Duration,
 }
 
-/// Widest margin a tile is drawn with, in pixels
-const MAX_MARGIN: i32 = 256;
 /// Zoomed in past this many pixels a unit, exact tiles take 4 samples a
 /// pixel from the GPU rather than 16 drawn bigger: 16 would look no
 /// different there, but cost 16 times as much, which with big blurs is
@@ -2431,9 +2439,9 @@ pub struct Painter {
     /// Tiles drawn again for not matching the whole view, and how often,
     /// see `verify_tiles`
     mismatched: IdMap<TileKey, u32>,
-    /// Where tiles are drawn before they're kept, by the margin around the
-    /// tile and how many samples a pixel takes along each side
-    scratch: Vec<(i32, i32, Surface)>,
+    /// Where tiles are drawn before they're kept, by how many samples a
+    /// pixel takes along each side
+    scratch: Vec<(i32, Surface)>,
     /// A tile partly drawn, to draw the rest of when there's nothing sooner
     pending: Option<Pending>,
     /// The fence value the last slice Skia drew is done at, when it was sent
@@ -2632,13 +2640,10 @@ pub struct Painter {
     fresh: bool,
     /// When images were last fitted to what's drawn
     fitted: Instant,
-    /// Where the view is drawn live with a margin, and the view and
-    /// pictures it shows
-    live: Option<(Surface, Option<(i32, i32, u32, i32, Vec<u32>)>)>,
+    /// Where the view is drawn live, and the view and pictures it shows
+    live: Option<(Surface, Option<(i32, i32, u32, Vec<u32>)>)>,
     /// Averages each 4 by 4 block of samples into a pixel
     average: Option<skia_safe::RuntimeEffect>,
-    /// Background blurs, by their absolute bounds and how far they reach
-    backdrops: Vec<(Rect, f32)>,
     config: Config,
     cleaned: Instant,
     /// The GPU memory the process may take, once it's been at rest
@@ -3046,7 +3051,6 @@ impl Painter {
             average: skia_safe::RuntimeEffect::make_for_shader(AVERAGE, None)
                 .map_err(|error| log::warn!("native renderer: average: {error}"))
                 .ok(),
-            backdrops: Vec::new(),
             config: config(),
             cleaned: Instant::now(),
             budget: None,
@@ -4143,7 +4147,7 @@ impl Painter {
         }
         // Supersampled scratch is big, and only drawn on once the view is
         // still, so it goes once that's done
-        self.scratch.retain(|(_, ss, _)| *ss == 1);
+        self.scratch.retain(|(ss, _)| *ss == 1);
         // All there: the whole view drawn for the meantime can go
         if missing == 0 && !behind {
             if let Some(whole) = self.whole.take() {
@@ -4176,10 +4180,6 @@ impl Painter {
         (!rough.is_empty()).then_some(refine)
     }
 
-    /// Draws the whole view, (`ox`, `oy`) its corner and `width` by `height`
-    /// its size in pixels at `px` a unit, with a margin for background blurs
-    /// near its edges to see what they blur, for frames where tiles of the
-    /// zoom aren't drawn or up to date
     /// Vello, once it's started and while it works
     fn vello_ready(&mut self) -> bool {
         if let Some(starting) = &self.vello_starting {
@@ -4249,17 +4249,14 @@ impl Painter {
             (left, top, width, height)
         };
         let view_area = Rect::from_xywh(ox as f32 / px, oy as f32 / px, width as f32 / px, height as f32 / px);
-        // Blurs draw what's behind them in scenes of their own, so none is
-        // drawn around the view for them, as Skia's need
-        let (margin, reach) = (0, view_area);
         let (w, h) = (width, height);
         let budget = if SETTLE.saturating_sub(self.zoom.1.elapsed()).is_zero() { ENCODE_SETTLED } else { ENCODE_ZOOMING };
         // Drawn while the GPU draws the last, which is checked after
-        match self.vello_view_once(ox - margin, oy - margin, w, h, px, reach, Some(budget)) {
+        match self.vello_view_once(ox, oy, w, h, px, view_area, Some(budget)) {
             Ok((tex, counts, stats, rough)) => {
                 let fence = self.gpu.signal();
                 let renders = self.vello.as_ref().map_or(0, |vello| vello.renders);
-                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox - margin, y: oy - margin, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, at, renders, started, stats, rough, patch: Vec::new(), blurry: false, seq: self.seq });
+                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, at, renders, started, stats, rough, patch: Vec::new(), blurry: false, seq: self.seq });
                 if let Some(last) = last {
                     self.settle(last);
                 }
@@ -4992,7 +4989,7 @@ impl Painter {
         let patched = had.iter().any(Option::is_some);
         if patched {
             let near = |part: &skia_safe::IRect| Rect::from_ltrb((left + part.left - PATCH_EDGE) as f32 / px, (top + part.top - PATCH_EDGE) as f32 / px, (left + part.right + PATCH_EDGE) as f32 / px, (top + part.bottom + PATCH_EDGE) as f32 / px);
-            self.part = Some((parts.clone(), self.drawn_from(parts.iter().map(near).collect())));
+            self.part = Some((parts.clone(), parts.iter().map(near).collect()));
             self.part_of = had.iter().flatten().filter(|(_, coarse)| !coarse.finer(now)).fold((0, 0), |most, (_, coarse)| (most.0.max(coarse.took.0), most.1.max(coarse.took.1)));
         }
         self.pipelined = true;
@@ -5225,22 +5222,6 @@ impl Painter {
             }
         }
         drew
-    }
-
-    /// Where what's drawn over `areas` is drawn from: there, and all that's
-    /// under background blurs over it, as far as they reach
-    fn drawn_from(&self, mut areas: Vec<Rect>) -> Vec<Rect> {
-        let mut next = 0;
-        while let Some(&area) = areas.get(next) {
-            for &(bounds, reach) in &self.backdrops {
-                let under = bounds.with_outset((reach, reach));
-                if Rect::intersects2(&bounds, &area) && !areas.contains(&under) {
-                    areas.push(under);
-                }
-            }
-            next += 1;
-        }
-        areas
     }
 
     /// Dev tools, with LIGMA_NATIVE_VERIFY set: tiles drawn in part against
@@ -6288,7 +6269,7 @@ impl Painter {
             for key in images().map(name) {
                 if !key.starts_with(EFFECT) {
                     let at = placed.get(key).map_or(vec![bounds], Vec::clone);
-                    self.lacking.extend(self.behind_blurs(at).into_iter().map(|at| (key.to_string(), at)));
+                    self.lacking.extend(at.into_iter().map(|at| (key.to_string(), at)));
                 }
             }
             self.wait_for(missing().map(name), bounds);
@@ -6401,8 +6382,6 @@ impl Painter {
             (left, top, step((area.right * px).ceil() as i32 - left), step((area.bottom * px).ceil() as i32 - top))
         };
         let view_area = Rect::from_xywh(ox as f32 / px, oy as f32 / px, width as f32 / px, height as f32 / px);
-        let margin = self.reach(view_area, px);
-        let reach = view_area.with_outset((margin as f32 / px, margin as f32 / px));
         let mut pictures = Vec::new();
         let mut counts = Counts::default();
         let (mut thumbs_took, mut drawn_took, mut slowest) = (Duration::ZERO, Duration::ZERO, (Duration::ZERO, 0));
@@ -6411,7 +6390,7 @@ impl Painter {
         }
         for unit in 0..self.units.len() {
             let bounds = self.units[unit].bounds;
-            if !Rect::intersects2(&bounds, &reach) {
+            if !Rect::intersects2(&bounds, &view_area) {
                 continue;
             }
             if bounds.width().max(bounds.height()) * px < 0.5 {
@@ -6448,7 +6427,7 @@ impl Painter {
         let pictures = self.unpage(pictures);
         let start = Instant::now();
         let before = if tracing() { gpu_counters() } else { [0.0; 6] };
-        let Some(tex) = self.tex(width + margin * 2, height + margin * 2) else {
+        let Some(tex) = self.tex(width, height) else {
             return;
         };
         let backend = tex.backend();
@@ -6458,7 +6437,7 @@ impl Painter {
         let recorded = start - started;
         let canvas = surface.canvas();
         canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
-        play(canvas, &pictures, ((margin - ox) as f32, (margin - oy) as f32), px);
+        play(canvas, &pictures, (-ox as f32, -oy as f32), px);
         let played = start.elapsed();
         // The GPU draws it while what's next is made ready, and it's shown
         // once the GPU's done, what's shown now till then
@@ -6471,7 +6450,7 @@ impl Painter {
         let vram = if tracing() { self.gpu.used() >> 20 } else { 0 };
         trace(|| {
             format!(
-                "  whole px={px:.3} pictures={} thumbs={} made={} derived={} cleared={} thumbs_took={:.1}ms drawn_took={:.1}ms slowest={:.1}ms:{} margin={margin} recorded={:.1}ms played={:.1}ms {:.1}ms vram={vram} gpu={}",
+                "  whole px={px:.3} pictures={} thumbs={} made={} derived={} cleared={} thumbs_took={:.1}ms drawn_took={:.1}ms slowest={:.1}ms:{} recorded={:.1}ms played={:.1}ms {:.1}ms vram={vram} gpu={}",
                 pictures.len(),
                 pictures.iter().filter(|item| matches!(item, Drawn::Thumb(..))).count(),
                 std::mem::take(&mut self.thumbs_made),
@@ -6499,7 +6478,7 @@ impl Painter {
                 }
             )
         });
-        self.hand_whole(Layer { tex, x: ox - margin, y: oy - margin, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, at, false, false, self.seq);
+        self.hand_whole(Layer { tex, x: ox, y: oy, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, at, false, false, self.seq);
         self.whole_took = started.elapsed();
         stats().lock().unwrap().whole_ms = self.whole_took.as_secs_f64() * 1000.0;
         self.drew = true;
@@ -8940,7 +8919,7 @@ impl Painter {
         }
         self.drop_passed();
         self.spare.retain(|tex| (tex.width, tex.height) == (TILE, TILE));
-        self.scratch.retain(|(_, ss, _)| *ss == 1);
+        self.scratch.retain(|(ss, _)| *ss == 1);
         // Tiles show the view while Vello's memory is made again
         self.settle_tiles();
         if let Some(vello) = self.vello.as_mut() {
@@ -10323,13 +10302,6 @@ impl Painter {
         let photos = areas.iter().all(|(_, from)| *from == PHOTO_CAME);
         let drawn_otherwise = |px: f32, (from, to): (f32, f32)| px >= from.min(zoom) * 0.999 && (px <= to * 1.001 || px >= zoom * 0.999);
         let reaches = |at: &Rect, px: f32| areas.iter().any(|(area, from)| drawn_otherwise(px, *from) && Rect::intersects2(at, area));
-        // Background blurs over an image see it as far as they reach
-        let mut seen = areas.to_vec();
-        for &(bounds, reach) in &self.backdrops {
-            let near = bounds.with_outset((reach, reach));
-            let from = seen.iter().filter(|(area, _)| Rect::intersects2(&near, area)).map(|(_, from)| *from).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
-            seen.extend(from.map(|from| (bounds, from)));
-        }
         // The levels further out were drawn with all but those they lacked,
         // let go of since, as together they need more than there's room for
         let had_it = |key: TileKey| {
@@ -10342,7 +10314,7 @@ impl Painter {
         };
         let hits = |key: TileKey| {
             let otherwise = otherwise(key);
-            Some((key, self.dirt_of(key, seen.iter().filter(|(_, from)| otherwise(*from)).map(|(area, _)| area))?))
+            Some((key, dirt_of(key, areas.iter().filter(|(_, from)| otherwise(*from)).map(|(area, _)| area))?))
         };
         let tiles: Vec<(TileKey, Vec<Rect>)> = self.tiles.keys().filter_map(|key| hits(*key)).collect();
         let mut hit: IdMap<TileKey, Vec<Rect>> = self.drawn_tiles.iter().flat_map(|drawn| drawn.tiles.iter().map(|tile| tile.key)).filter_map(hits).collect();
@@ -10350,7 +10322,7 @@ impl Painter {
         // Those further out that show the same but for how it's averaged
         let same = |key: TileKey| {
             let otherwise = otherwise(key);
-            Some((key, self.dirt_of(key, seen.iter().filter(|(_, from)| !otherwise(*from)).map(|(area, _)| area))?))
+            Some((key, dirt_of(key, areas.iter().filter(|(_, from)| !otherwise(*from)).map(|(area, _)| area))?))
         };
         let resized = self.tile_keys().filter_map(same).collect();
         self.soil_resized(resized);
@@ -10385,7 +10357,7 @@ impl Painter {
             chunked.blurry |= chunked.next > 0 && areas.iter().any(|(_, from)| drawn_otherwise(f32::from_bits(chunked.at.2), *from));
         }
         // Photos that came show in the whole view at once, not at rest
-        let photos: Vec<Rect> = seen.iter().filter(|(_, from)| *from == PHOTO_CAME).map(|(area, _)| *area).collect();
+        let photos: Vec<Rect> = areas.iter().filter(|(_, from)| *from == PHOTO_CAME).map(|(area, _)| *area).collect();
         if !photos.is_empty() {
             self.vello_cant.retain(|key, _| !photos.iter().any(|area| Rect::intersects2(&key.area(), area)));
             self.soil_whole(&photos);
@@ -10398,8 +10370,8 @@ impl Painter {
     fn note_resized(&mut self, key: &str) {
         let Some(units) = self.image_units.get(key) else { return };
         let bounds = |mark: &Mark| Rect::from_ltrb(f32::from_bits(mark.1[0]), f32::from_bits(mark.1[1]), f32::from_bits(mark.1[2]), f32::from_bits(mark.1[3]));
-        let areas = self.behind_blurs(units.keys().filter_map(|unit| self.checked.get(*self.checked_at.get(unit)?)).map(bounds).collect());
-        let hits = |key: TileKey| Some((key, self.dirt_of(key, areas.iter())?));
+        let areas: Vec<Rect> = units.keys().filter_map(|unit| self.checked.get(*self.checked_at.get(unit)?)).map(bounds).collect();
+        let hits = |key: TileKey| Some((key, dirt_of(key, areas.iter())?));
         let hit = self.tile_keys().filter_map(hits).collect();
         self.soil_resized(hit);
     }
@@ -10418,44 +10390,15 @@ impl Painter {
         }
     }
 
-    /// `areas`, and those of background blurs over them, which see them as
-    /// far as they reach
-    fn behind_blurs(&self, mut areas: Vec<Rect>) -> Vec<Rect> {
-        for &(bounds, reach) in &self.backdrops {
-            let near = bounds.with_outset((reach, reach));
-            if areas.iter().any(|area| Rect::intersects2(&near, area)) {
-                areas.push(bounds);
-            }
-        }
-        areas
-    }
-
-    /// Where in the tile at `key` what changed in `areas` shows, as far as
-    /// background blurs over it reach. None where it doesn't
-    fn dirt_of<'a>(&self, key: TileKey, areas: impl Iterator<Item = &'a Rect>) -> Option<Vec<Rect>> {
-        let reach = self.margin(key) as f32 / key.px();
-        let area = key.area();
-        let near = area.with_outset((reach, reach));
-        let dirt: Vec<Rect> = areas
-            .filter(|other| Rect::intersects2(&near, other))
-            .map(|other| {
-                let other = other.with_outset((reach, reach));
-                Rect::from_ltrb(other.left.max(area.left), other.top.max(area.top), other.right.min(area.right), other.bottom.min(area.bottom))
-            })
-            .collect();
-        (!dirt.is_empty()).then_some(dirt)
-    }
-
     fn drop_tiles(&mut self, areas: &[Rect]) {
         let _span = super::span::span("drop tiles");
         if areas.is_empty() {
             return;
         }
-        let areas = &self.behind_blurs(areas.to_vec())[..];
         self.edits += 1;
         // What Vello couldn't draw there may have changed, so it tries again
         self.vello_cant.retain(|key, _| !areas.iter().any(|area| Rect::intersects2(&key.area(), area)));
-        let hits = |key: TileKey| Some((key, self.dirt_of(key, areas.iter())?));
+        let hits = |key: TileKey| Some((key, dirt_of(key, areas.iter())?));
         let stale: Vec<(TileKey, Vec<Rect>)> = self.tiles.keys().filter_map(|key| hits(*key)).collect();
         let mut hit: IdMap<TileKey, Vec<Rect>> = self.drawn_tiles.iter().flat_map(|drawn| drawn.tiles.iter().map(|tile| tile.key)).filter_map(hits).collect();
         let view = self.view_area().map(|(view, _)| view);
@@ -10474,8 +10417,7 @@ impl Painter {
             }
         }
         if let Some(pending) = &self.pending {
-            let reach = pending.margin as f32 / pending.key.px();
-            let area = pending.key.area().with_outset((reach, reach));
+            let area = pending.key.area();
             if areas.iter().any(|other| Rect::intersects2(&area, other)) {
                 self.pending = None;
             }
@@ -10563,9 +10505,6 @@ impl Painter {
         self.regroups.clear();
         self.unchanged.clear();
         if let Some(tree) = &self.tree {
-            // Background blurs draw from copies of what's behind them, so
-            // nothing reads what tiles have drawn
-            self.backdrops.clear();
             // Figma sends a node's place a float's last bit off now and then,
             // as it works it out again, and what's in a group again in another
             // space as an edit moves the group's bounds, which would make it
@@ -10812,24 +10751,6 @@ impl Painter {
         self.units.clear();
         self.runs.update(0, |_| Rect::default(), 0, 0);
         self.content = self.runs.content();
-        self.backdrops.clear();
-    }
-
-    /// Pixels to draw around tile `key` so background blurs in it see what
-    /// they blur: each blur over it reaches that far, and blurs over blurs
-    /// add up
-    fn margin(&self, key: TileKey) -> i32 {
-        self.reach(key.area(), key.px())
-    }
-
-    /// Pixels at `px` a unit that background blurs over `area` reach out
-    fn reach(&self, area: Rect, px: f32) -> i32 {
-        let reach: f32 = self.backdrops.iter().filter(|(bounds, reach)| Rect::intersects2(bounds, &area.with_outset((*reach, *reach)))).map(|(_, reach)| reach).sum();
-        if reach <= 0.0 {
-            return 0;
-        }
-        // In steps of 32, so tiles share scratch surfaces
-        (((reach * px).ceil() as i32 + 31) / 32 * 32).min(MAX_MARGIN)
     }
 
     /// Samples a side exact tiles of `px` pixels a unit take
@@ -11514,9 +11435,7 @@ impl Painter {
         let kind = if msaa { 0 } else { ss };
         let area = key.area();
         let px = key.px();
-        let margin = self.margin(key);
-        let reach = area.with_outset((margin as f32 / px, margin as f32 / px));
-        let units: Vec<usize> = (0..self.units.len()).filter(|&i| Rect::intersects2(&self.units[i].bounds, &reach)).collect();
+        let units: Vec<usize> = (0..self.units.len()).filter(|&i| Rect::intersects2(&self.units[i].bounds, &area)).collect();
         let mut counts = Counts::default();
         let mut pictures: Vec<Drawn> = Vec::new();
         // Timing waits for the GPU, so only some tiles are timed
@@ -11552,12 +11471,12 @@ impl Painter {
         let pictures = self.unpage(pictures);
         let recorded = start.elapsed();
         let before = if tracing() { gpu_counters() } else { [0.0; 6] };
-        let scratch = match self.scratch.iter().position(|(kept, of, _)| (*kept, *of) == (margin, kind)) {
-            Some(found) => self.scratch.swap_remove(found).2,
+        let scratch = match self.scratch.iter().position(|(of, _)| *of == kind) {
+            Some(found) => self.scratch.swap_remove(found).1,
             // Outside Skia's cache, so its memory goes as soon as it does
-            None => self.gpu.own_surface((TILE + margin * 2) * ss, (TILE + margin * 2) * ss, samples)?,
+            None => self.gpu.own_surface(TILE * ss, TILE * ss, samples)?,
         };
-        let offset = (((margin - key.x * TILE) * ss) as f32, ((margin - key.y * TILE) * ss) as f32);
+        let offset = ((-key.x * TILE * ss) as f32, (-key.y * TILE * ss) as f32);
         let mut pending = Pending {
             key,
             exact,
@@ -11567,7 +11486,6 @@ impl Painter {
             next: 0,
             group: 2,
             scratch,
-            margin,
             ss,
             msaa,
             offset,
@@ -11640,14 +11558,14 @@ impl Painter {
                 pending.group = (pending.group * 2).min(64);
             }
         }
-        let Pending { key, exact, draft, blurry, pictures, mut scratch, margin, ss, msaa, counts, timing, started, recorded, played, flushed, before, steps, longest, .. } = pending;
+        let Pending { key, exact, draft, blurry, pictures, mut scratch, ss, msaa, counts, timing, started, recorded, played, flushed, before, steps, longest, .. } = pending;
         let px = key.px();
         let tail = Instant::now();
         if timing {
             self.gpu.context.submit(Some(SyncCpu::Yes));
         }
         let tex = self.tex(TILE, TILE)?;
-        let source = skia_safe::IRect::from_xywh(margin * ss, margin * ss, TILE * ss, TILE * ss);
+        let source = skia_safe::IRect::from_wh(TILE * ss, TILE * ss);
         let drawn = scratch.image_snapshot();
         let backend = tex.backend();
         let mut target = self.target(&tex)?;
@@ -11680,7 +11598,7 @@ impl Painter {
                 let [made, made_ms, programs, programs_ms, pipelines, pipelines_ms] = std::array::from_fn(|i| after[i] - before[i]);
                 let kinds = super::committed::take_kinds();
                 format!(
-                    "  tile {},{} px={px:.4} draft={draft} exact={exact} margin={margin} units={} record={:.1} play={:.1} flush={:.1} gpu={:.1} steps={steps} longest={:.1} wall={:.1} vram={vram} made={made}/{made_ms:.1} programs={programs}/{programs_ms:.1} pipelines={pipelines}/{pipelines_ms:.1} kinds: {kinds}",
+                    "  tile {},{} px={px:.4} draft={draft} exact={exact} units={} record={:.1} play={:.1} flush={:.1} gpu={:.1} steps={steps} longest={:.1} wall={:.1} vram={vram} made={made}/{made_ms:.1} programs={programs}/{programs_ms:.1} pipelines={pipelines}/{pipelines_ms:.1} kinds: {kinds}",
                     key.x,
                     key.y,
                     pictures.len(),
@@ -11693,10 +11611,7 @@ impl Painter {
                 )
             });
         }
-        // Margins are rare, so their bigger surfaces aren't kept
-        if margin == 0 {
-            self.scratch.push((margin, if msaa { 0 } else { ss }, scratch));
-        }
+        self.scratch.push((if msaa { 0 } else { ss }, scratch));
         Some(Tile { image, tex, used: self.frame, counts, stale: false, dirt: Vec::new(), seen: false, exact, draft: draft || blurry, photos: false, soft: Vec::new(), lacks: Default::default(), lacked: false, resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: false, drawn: 0 })
     }
 
@@ -11835,15 +11750,13 @@ impl Painter {
             }
             let view_area = Rect::from_xywh(view.x as f32, view.y as f32, width as f32 / px, height as f32 / px);
             // Background blurs read what's drawn around them, so the whole
-            // view is drawn, with a margin near one, and then the holes taken
-            // from it. Drawn in the holes alone, a blur would see nothing
-            // past their edges and show a seam there
-            let margin = self.reach(view_area, px);
-            let reach = view_area.with_outset((margin as f32 / px, margin as f32 / px));
+            // view is drawn, and then the holes taken from it. Drawn in the
+            // holes alone, a blur would see nothing past their edges and show
+            // a seam there
             let mut pictures = Vec::new();
             for unit in 0..self.units.len() {
                 let bounds = self.units[unit].bounds;
-                if !Rect::intersects2(&bounds, &reach) || bounds.width().max(bounds.height()) * px < 0.5 {
+                if !Rect::intersects2(&bounds, &view_area) || bounds.width().max(bounds.height()) * px < 0.5 {
                     continue;
                 }
                 let level = self.level(&self.units[unit], px, false);
@@ -11858,10 +11771,10 @@ impl Painter {
                     canvas.draw_picture(picture, None, None);
                 }
             };
-            // Drawn whole, with a margin, onto a surface kept while the view
+            // Drawn whole onto a surface kept while the view
             // and what's in it stay the same, as they do while tiles fill in
-            let size = (width + margin * 2, height + margin * 2);
-            let drawn = (ox, oy, pxb, margin, pictures.iter().map(|picture| picture.unique_id()).collect::<Vec<u32>>());
+            let size = (width, height);
+            let drawn = (ox, oy, pxb, pictures.iter().map(|picture| picture.unique_id()).collect::<Vec<u32>>());
             if self.live.as_ref().is_none_or(|(surface, _)| (surface.width(), surface.height()) != size) {
                 self.live = self.gpu.surface(size.0, size.1, self.config.samples).map(|surface| (surface, None));
             }
@@ -11870,17 +11783,17 @@ impl Painter {
                     let live_canvas = surface.canvas();
                     live_canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
                     live_canvas.save();
-                    play(live_canvas, margin - ox, margin - oy);
+                    play(live_canvas, -ox, -oy);
                     live_canvas.restore();
                     *shows = Some(drawn);
                 }
                 let image = surface.image_snapshot();
                 canvas.save();
                 canvas.clip_region(&holes, skia_safe::ClipOp::Intersect);
-                canvas.draw_image(&image, (-margin as f32, -margin as f32), None);
+                canvas.draw_image(&image, (0.0, 0.0), None);
                 canvas.restore();
             }
-            trace(|| format!("  live holes={} pictures={} margin={margin} {:.1}ms", missing.len(), pictures.len(), live_start.elapsed().as_secs_f64() * 1000.0));
+            trace(|| format!("  live holes={} pictures={} {:.1}ms", missing.len(), pictures.len(), live_start.elapsed().as_secs_f64() * 1000.0));
         }
         let frame = self.frame;
         for key in &needed {
