@@ -1117,6 +1117,29 @@ await check("frames that come twice, out of order or of 60 MB get to Ligma as th
     is([frames().at(-1).mode, posts.at(-1)[1].length > 60 << 20, hook.error], [0, true, null], "as it came");
   });
 });
+await check("a frame Ligma takes leaves the page none of what it's posted with, as one posted does", async () => {
+  await anotherTab(async ({ port, frames, posts, hook, toWorker }) => {
+    const post = async (each, as = (list) => list) => {
+      let closed = 0;
+      const list = [...each.renderTreeForest.map(({ buffer }) => buffer), each.uiCommands.buffer, { close: () => closed++ }];
+      port.postMessage({ jsonrpc: "2.0", id: 0, method: "sendCanvasFrameToRenderWorker", params: { frame: each } }, as(list));
+      await wait(20);
+      return [list.slice(0, -1).map(({ byteLength }) => byteLength), closed];
+    };
+    const large = (more) => frame({ renderTreeForest: [new Uint8Array(40).fill(1), new Uint8Array(2 << 20).fill(2)], ...more });
+    is(await post(large()), [[0, 0, 0], 1], "as a request");
+    const [, body] = posts.at(-1);
+    is([body.at(-1801), body.at(-1), frames().length, body.length > 2 << 20], [2, 3, 2, true], "all of it to Ligma");
+    is(await post(large(), (transfer) => ({ transfer })), [[0, 0, 0], 1], "by another way to say what");
+    const buffer = new ArrayBuffer(64 + (4 << 20));
+    tell("sharedbufferreceived", { additionalData: { ligmaFrames: true }, getBuffer: () => buffer });
+    is([await post(large()), hook.ringed], [[[0, 0, 0], 1], 1], "through the memory shared with Ligma");
+    is(new Uint8Array(buffer).filter((byte) => byte === 2).length >= 2 << 20, true, "all of it there too");
+    hook.replace(false);
+    const before = toWorker.length;
+    is([await post(large({ updateMode: 0 })), toWorker.length - before, hook.error], [[[40, 2 << 20, 1800], 0], 1, null], "left to Figma's worker as it is");
+  });
+});
 await check("memory the browser takes back has frames come as requests", async () => {
   await anotherTab(async ({ send, frames, hook, rendered }) => {
     const buffer = new ArrayBuffer(65536 + 64);

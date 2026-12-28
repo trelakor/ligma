@@ -386,6 +386,7 @@
         sendSchema();
       } else if (method === "sendCanvasFrameToRenderWorker") {
         if (frame(message.params)) {
+          handOver(arguments[1]);
           answer(this, message);
           return;
         }
@@ -580,6 +581,27 @@
     for (const update of params.imageUpdates ?? []) close(update.image);
     for (const update of params.videoUpdates ?? []) close(update.frame);
     for (const update of params.emojiUpdates ?? []) close(update.image);
+  }
+
+  // What Figma posts a frame with, to be its worker's and no longer the
+  // page's. Not posted, the page would keep it till its memory's next gone
+  // over, which in a big file is seldom: 60 MB and more for a whole scene.
+  // A large part takes half a millisecond to let go of, so each has a task
+  // of its own
+  const LARGE = 1 << 20;
+  function handOver(posted) {
+    const letGo = (what) => {
+      try {
+        if (what instanceof ArrayBuffer) what.transfer(0);
+        else what?.close?.();
+      } catch {
+        // Handed over already
+      }
+    };
+    for (const what of Array.isArray(posted) ? posted : (posted?.transfer ?? [])) {
+      if (what?.byteLength > LARGE) setTimeout(letGo, 0, what);
+      else letGo(what);
+    }
   }
 
   // Whether a frame changes the scene, rather than only the view or what's
