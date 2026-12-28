@@ -391,11 +391,15 @@ const FILE = () => {
   Object.defineProperty(figma.viewport, "center", { value: { x: 0, y: 0 } });
   // Figma's store, among its modules, with who's in the file once that's said
   const store = { getState: () => ({ multiplayer: { sessionID: 7, allUsers: file.people?.map((sessionID) => ({ sessionID, name: "Someone", currentPageId: "0:1" })) } }), subscribe() {} };
-  const load = Object.assign(() => ({ store }), { m: { 1: () => "This API is intended only for debugging" } });
+  // And who's told of what's undone and done again, however it's asked for
+  const stepped = new Set();
+  const told = { E5: (each) => (stepped.add(each), () => { stepped.delete(each); }), EA: () => stepped.clear() };
+  const load = Object.assign((id) => (id == 1 ? { store } : told), { m: { 1: () => "This API is intended only for debugging", 2: () => "undoRedoListener threw" } });
   window.rspackChunk_figma_web_bundler = Object.assign([], { push: ([, , run]) => run?.(load) });
   const file = (window.__file = {
     people: null,
     users: null,
+    stepped,
     nodes,
     pages,
     steps,
@@ -1547,11 +1551,18 @@ const FILE_CHECKS = async (part, parts) => {
       all.length = ++at;
       all.push(now);
     };
-    const go = (by) => (by < 0 && commit(), all[at + by] && put(all[(at += by)]));
+    const go = (by) => {
+      if (by < 0) commit();
+      if (!all[at + by]) return;
+      put(all[(at += by)]);
+      for (const each of file.stepped) each(by < 0 ? "undo" : "redo");
+    };
     figma.commitUndo = commit;
     figma.triggerUndo = () => go(-1);
     const key = (shiftKey) => dispatchEvent(new KeyboardEvent("keydown", { key: shiftKey ? "Z" : "z", code: "KeyZ", ctrlKey: true, shiftKey }));
-    return { commit, undo: () => (key(false), go(-1)), redo: () => (key(true), go(1)) };
+    // From Figma's menu, a click, or by a shortcut of the user's own
+    const menu = () => ["pointerdown", "pointerup"].forEach((type) => dispatchEvent(new PointerEvent(type)));
+    return { commit, undo: () => (key(false), go(-1)), redo: () => (key(true), go(1)), menuUndo: () => (menu(), go(-1)), menuRedo: () => (menu(), go(1)) };
   };
   for (const how of ["undone", "done again"])
     await check(`what's done after a shadow's followed is ${how} by itself, and the rest stays to be`, async () => {
@@ -1596,6 +1607,55 @@ const FILE_CHECKS = async (part, parts) => {
         is(now().slice(0, 2), [90, layers[0].id], "done again once");
         await settled();
         is([source.width, layers[0].removed], [90, true], "with something else done after");
+      } finally {
+        Object.assign(figma, { commitUndo, triggerUndo });
+      }
+    });
+  for (const from of ["by keys", "from the menu"])
+    await check(`what's undone ${from}, a step of several changes at a time, can all be done again`, async () => {
+      const [page] = file.pages;
+      const { commitUndo, triggerUndo } = figma;
+      try {
+        const { group, source, layers } = effect("longShadow", "Shadow", { length: 40 }, ["made", "source"]);
+        const now = () => [source.width, group.children[0].id];
+        const steps = history();
+        const [undo, redo] = from === "by keys" ? [steps.undo, steps.redo] : [steps.menuUndo, steps.menuRedo];
+        page.selection = [source];
+        await settled();
+        // Too soon after one another for the shadow to be made for each
+        for (const width of [70, 80, 90]) {
+          source.width = width;
+          steps.commit();
+          await wait(50);
+        }
+        await settled();
+        const [, made] = now();
+        is(made === layers[0].id, false, "the first shadow's still there");
+        for (const width of [80, 70, 40]) {
+          undo();
+          await wait(1500);
+          is(now(), [width, layers[0].id], "undone");
+        }
+        for (const width of [70, 80, 90]) {
+          redo();
+          await wait(1500);
+          is(now(), [width, layers[0].id], "done again");
+        }
+        redo();
+        await wait(1500);
+        is(now(), [90, made], "all done again");
+        // Left in between, it's made once something else is done
+        undo();
+        await wait(1500);
+        await settled();
+        is([source.width, now()[1] === layers[0].id, now()[1] === made], [80, false, false], "with something else done after");
+        // Or once it's changed long after, with nothing done in the page
+        steps.undo();
+        await wait(5500);
+        const [, last] = now();
+        source.width = 75;
+        await wait(5500);
+        is(now()[1] === last, false, "with something else changing it, it's not made");
       } finally {
         Object.assign(figma, { commitUndo, triggerUndo });
       }

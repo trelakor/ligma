@@ -14499,6 +14499,7 @@ const PAGE_JS: &str = r##"(() => {
     if (!settings.follow || isOff(group)) return false;
     const source = sourceOf(group);
     if (!source) return false;
+    hearSteps();
     const sig = yield* shapeSteps(source, group);
     const made = yield* madeSteps(group, source);
     let known = followed.get(group.id);
@@ -14564,7 +14565,7 @@ const PAGE_JS: &str = r##"(() => {
     if (!known.changed) return false;
     // What was made for it may be the next to be done again, and making it
     // now would leave nothing to be
-    if (redoing) return false;
+    if (known.changed - stepped < STEP_SEEN) return false;
     if (known.wait > 450 && known.lastAt >= known.changed) {
       known.changed = 0;
       known.made.set(sig, made);
@@ -14632,17 +14633,35 @@ const PAGE_JS: &str = r##"(() => {
   for (const type of ["pointerdown", "pointerup", "keydown", "keyup", "input", "paste", "drop"]) addEventListener(type, () => (touched = performance.now()), { capture: true, passive: true });
   let pressed = false;
   for (const type of ["pointerdown", "pointerup", "pointercancel"]) addEventListener(type, () => (pressed = type === "pointerdown"), { capture: true, passive: true });
-  // Whether the last thing done was a redo
-  let redoing = false;
-  addEventListener("pointerdown", () => (redoing = false), { capture: true, passive: true });
+  // When the last thing done was, if it was an undo or a redo, and how long
+  // a change it made can take to be seen
+  let stepped = -Infinity;
+  const STEP_SEEN = 5000;
+  addEventListener("pointerdown", () => (stepped = -Infinity), { capture: true, passive: true });
   addEventListener(
     "keydown",
-    ({ key, code, ctrlKey, metaKey, shiftKey }) => {
+    ({ key, code, ctrlKey, metaKey }) => {
       if (["Control", "Meta", "Shift", "Alt"].includes(key)) return;
-      redoing = (ctrlKey || metaKey) && (code === "KeyY" || (shiftKey && code === "KeyZ"));
+      stepped = (ctrlKey || metaKey) && (code === "KeyY" || code === "KeyZ") ? performance.now() : -Infinity;
     },
     { capture: true, passive: true },
   );
+  // Figma tells of those from its menu too, or by shortcuts of the user's
+  // own: `listen(each)`, in a module found by text, calls `each` with "undo"
+  // or "redo", as seen on 2026-12-28
+  let hearing = null;
+  let heard = false;
+  const hearSteps = () => {
+    if (heard) return;
+    hearing ??= window.__ligmaModules?.look((source, id, require) => {
+      if (heard || !source.includes("undoRedoListener threw")) return;
+      const listen = Object.values(require(id)).find((value) => typeof value === "function" && /\.add\(([\w$]+)\)[^]*\.delete\(\1\)/.test(Function.prototype.toString.call(value)));
+      if (!listen) return false;
+      heard = true;
+      listen(() => (stepped = performance.now()));
+    });
+    hearing?.soon();
+  };
   // The effects' groups the selection is or is in
   const selectedGroups = (figma) => {
     const groups = new Map();
