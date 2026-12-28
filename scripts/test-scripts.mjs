@@ -57,7 +57,7 @@ const placeOf = ([module, name = "(?:page_js|PAGE_JS)"]) => {
 // As `tabs.rs` adds them
 const scriptsOf = (all, states = statesOf(all)) => [
   ["tabs", "BEFOREUNLOAD_JS"],
-  ...(ref && !read("src-tauri/src/main.rs").includes("mod dom;") ? [] : [["dom"]]),
+  ...["dom", "unfinished"].filter((module) => !ref || read("src-tauri/src/main.rs").includes(`mod ${module};`)).map((module) => [module]),
   ["file_load"],
   ["figma_flags"],
   ["tabs", "NEW_WINDOW_JS"],
@@ -365,6 +365,7 @@ const FILE = () => {
   Object.defineProperty(figma, "currentPage", { get: () => page, set: (now) => (page = now) });
   Object.defineProperty(figma.viewport, "center", { value: { x: 0, y: 0 } });
   const file = (window.__file = {
+    nodes,
     pages,
     steps,
     layer: (name, parent, more) => add(shape("RECTANGLE", { name, ...more }), parent),
@@ -1687,6 +1688,75 @@ const FILE_CHECKS = async () => {
       cancel.click();
       is([layers[0].visible, group.children.length], [true, 2], `${name} cancelled`);
     }
+  });
+  // The tab closed as the file is now, and the file opened again: what's
+  // open is cancelled, and the file put back as it was before that, with
+  // what Ligma kept as another page's that's gone
+  const reopened = async () => {
+    const PREFIX = "ligma-unfinished:";
+    const ours = () => Object.keys(localStorage).filter((key) => key.startsWith(PREFIX));
+    const stored = ours().map((key) => localStorage.getItem(key));
+    const nodes = [...file.nodes.values()].map((node) => [node, { ...node, data: { ...node.data } }]);
+    await say("Cancel");
+    is(ours(), [], "kept once it's cancelled");
+    for (const page of file.pages) page.selection = [];
+    for (const [node, was] of nodes) Object.assign(node, was);
+    stored.forEach((what, i) => localStorage.setItem(`${PREFIX}test:gone:${i}`, what));
+    document.dispatchEvent(new Event("visibilitychange"));
+    await until(() => !ours().length, "it's never put back");
+    await wait(50);
+  };
+  const tree = (node) => `${node.name}${node.visible ? "" : " hidden"}${node.children ? `(${node.children.map(tree).join(", ")})` : ""}`;
+  await check("a tab closed with an effect open has the file as it was once it's opened again", async () => {
+    const [page] = file.pages;
+    for (const name of ["Repeater", "Long Shadow", "Extrude", "Bitcrush", "Shape Fill"]) {
+      for (const flow of [false, true]) {
+        const parent = flow ? file.holder("FRAME", "frame") : page;
+        if (flow) parent.layoutMode = "VERTICAL";
+        const source = file.layer("source", parent, { width: 60 });
+        const seed = file.layer("seed", parent, { width: 4, height: 4 });
+        page.selection = name === "Shape Fill" ? [source, seed] : [source];
+        await press("Add a Ligma effect");
+        await say(name);
+        await until(() => parent.findAll(() => true).length > 2 + !flow, `${name}: no preview`);
+        if (name === "Bitcrush") await until(() => !source.visible, "Bitcrush: no picture");
+        // Someone's put in the group meanwhile
+        if (!flow) file.layer("theirs", source.parent);
+        await reopened();
+        is(tree(parent), flow ? "frame(source, seed)" : "0:1(source, theirs, seed)".replace("0:1", page.name), `${name}${flow ? " in auto layout" : ""}`);
+        for (const node of [...page.children]) node.remove();
+      }
+    }
+    // One changed, with what it had made
+    for (const [id, name, settings, role] of [["repeater", "Repeater", { copies: 2 }, "copy"], ["longShadow", "Long Shadow", { length: 40 }, "made"]]) {
+      const { group } = effect(id, name, settings, [role, "source"]);
+      page.selection = [group];
+      await press(`Edit ${name}`);
+      await until(() => group.children.length > 2, "no preview");
+      await reopened();
+      is(tree(group), `${name}(${role} 0, source 1)`, `${name} changed`);
+      group.remove();
+    }
+  });
+  await check("what another tab has open is left alone, and what one that's gone read from is taken out", async () => {
+    const [page] = file.pages;
+    const source = file.layer("source");
+    page.selection = [source];
+    await press("Add a Ligma effect");
+    await say("Repeater");
+    await until(() => source.parent !== page, "no group");
+    const open = tree(page);
+    // As a tab that's there has its own
+    navigator.locks.request("ligma-unfinished:there", () => new Promise(() => {}));
+    const [there, gone] = [file.layer("copy"), file.layer("copy")];
+    localStorage.setItem("ligma-unfinished:test:there:0", JSON.stringify({ temp: [there.id] }));
+    localStorage.setItem("ligma-unfinished:test:gone:0", JSON.stringify({ temp: [gone.id] }));
+    localStorage.setItem("ligma-unfinished:other:gone:0", JSON.stringify({ temp: [there.id] }));
+    document.dispatchEvent(new Event("visibilitychange"));
+    await until(() => gone.removed, "it's not taken out");
+    await wait(50);
+    is([there.removed, tree(page)], [false, open.replace(/\)$/, ", copy)")], "the rest");
+    for (const key of ["test:there", "other:gone"]) localStorage.removeItem(`ligma-unfinished:${key}:0`);
   });
   // Figma's bar for an image, for Ligma's tools in it, and what Ligma sends
   // back for each image handed to it

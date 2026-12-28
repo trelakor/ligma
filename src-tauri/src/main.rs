@@ -60,6 +60,7 @@ mod three_d;
 #[cfg(target_os = "macos")]
 mod titlebar;
 mod toolbar;
+mod unfinished;
 mod updater;
 mod upscale;
 mod vectorize;

@@ -1031,6 +1031,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         })
         .page_script(BEFOREUNLOAD_JS)
         .page_script(crate::dom::PAGE_JS)
+        .page_script(crate::unfinished::PAGE_JS)
         // Before those that keep a press for themselves, as the lasso does, as
         // one focuses its half of a split whoever takes it
         .page_script(crate::split::PAGE_JS)

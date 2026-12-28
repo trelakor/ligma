@@ -1755,6 +1755,20 @@ const PAGE_JS: &str = r##"(() => {
     if (wrap.children.length) figma.ungroup(wrap);
     else wrap.remove();
   };
+  const layerNow = (node) => ({ id: node.id, visible: node.visible });
+  // While an effect's open, what it's changed in the file is put back by
+  // `unfinished.rs` if the tab's closed. `current.was` are its original and
+  // what it had made, as they were, and `temp` layers for the preview alone
+  const keepUnfinished = (current, temp = []) => {
+    const holder = current.wrap ?? current.group ?? current.source.parent;
+    if (!holder) return;
+    current.unfinished ??= { holder: holder.id, wrapped: Boolean(current.wrap), made: madeIn(holder, current.source).map(({ id }) => id), temp };
+    window.__ligmaUnfinished?.keep(current, { ...current.unfinished, layers: current.was });
+  };
+  const doneUnfinished = (current) => {
+    current.unfinished = null;
+    window.__ligmaUnfinished?.done(current);
+  };
   // Selects layers on the page they're on, as another may be shown since,
   // which can't select them
   const selectOwn = (nodes) => {
@@ -1890,6 +1904,7 @@ const PAGE_JS: &str = r##"(() => {
       queued: false,
     };
     repeating = current;
+    current.was = [source, ...current.kept].map(layerNow);
     // An existing Repeater's copies are hidden while new ones preview,
     // made again from the original as it is now
     for (const node of current.kept) node.visible = false;
@@ -1912,6 +1927,7 @@ const PAGE_JS: &str = r##"(() => {
       apply(current, true);
       return;
     }
+    keepUnfinished(current);
     buildPanel(current);
     rebuild(current, true);
   };
@@ -2141,6 +2157,7 @@ const PAGE_JS: &str = r##"(() => {
     closeColorPicker();
     if (repeating !== current) return;
     repeating = null;
+    doneUnfinished(current);
     if (!applied) {
       for (const clone of current.clones) if (!clone.removed) clone.remove();
       for (const node of current.kept) if (!node.removed) node.visible = true;
@@ -3162,6 +3179,7 @@ const PAGE_JS: &str = r##"(() => {
     let from = node;
     if (!shown) {
       from = node.clone();
+      window.__ligmaUnfinished?.keep(from, { temp: [from.id] });
       figma.currentPage.insertChild(0, from);
       const [[a, c, e], [b, d, f]] = node.absoluteTransform;
       from.relativeTransform = [
@@ -3176,6 +3194,7 @@ const PAGE_JS: &str = r##"(() => {
       read: async (scale) => createImageBitmap(new Blob([await from.exportAsync({ format: "PNG", constraint: { type: "SCALE", value: scale } })], { type: "image/png" })),
       done: () => {
         if (from !== node && !from.removed) from.remove();
+        window.__ligmaUnfinished?.done(from);
       },
     };
   };
@@ -3201,6 +3220,7 @@ const PAGE_JS: &str = r##"(() => {
     if (!current.loader || current.loader.removed) {
       current.loader = figma.createRectangle();
       current.loader.name = "Ligma loading";
+      window.__ligmaUnfinished?.keep(current.loader, { temp: [current.loader.id] });
       figma.currentPage.insertChild(0, current.loader);
       current.loader.resizeWithoutConstraints(8, 8);
       current.loader.x = bounds.x + AWAY;
@@ -3220,6 +3240,12 @@ const PAGE_JS: &str = r##"(() => {
       }
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
+  };
+
+  const dropLoader = ({ loader }) => {
+    if (!loader) return;
+    if (!loader.removed) loader.remove();
+    window.__ligmaUnfinished?.done(loader);
   };
 
   // `draw` on the next frame, once however many times it's asked for
@@ -3336,6 +3362,8 @@ const PAGE_JS: &str = r##"(() => {
     if (role) node.setSharedPluginData(PLUGIN, ROLE, role);
     current.home = from;
     current.source = node;
+    current.was = [{ id: node.id, visible }, ...current.was.slice(1)];
+    if (current.unfinished) keepUnfinished(current);
     if (holder.name === `${name} · ${plainName(old.name)}`) holder.name = `${name} · ${plainName(node.name)}`;
     // Following the result starts again from the new one
     current.placedAt = null;
@@ -3501,6 +3529,7 @@ const PAGE_JS: &str = r##"(() => {
       wasVisible: source.visible,
       run: Boolean(run),
     };
+    current.was = [layerNow(source), ...(result ? [{ ...layerNow(result), ...current.kept }] : [])];
     disintegrating = current;
     commitUndo(figma);
     try {
@@ -3536,6 +3565,7 @@ const PAGE_JS: &str = r##"(() => {
         current.wrap = null;
       }
     }
+    if (!run) keepUnfinished(current);
     if (!current.result) {
       current.result = figma.createRectangle();
       current.result.name = `${source.name} disintegrated`;
@@ -3748,7 +3778,7 @@ const PAGE_JS: &str = r##"(() => {
     }
     // The layer pictures load on goes before the commit, so its removal
     // isn't left for the next undo step
-    if (current.loader && !current.loader.removed) current.loader.remove();
+    dropLoader(current);
     // Under others, it's committed with those made again above it
     if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
     closeDisintegrate(current, true);
@@ -3758,9 +3788,10 @@ const PAGE_JS: &str = r##"(() => {
   const closeDisintegrate = (current, applied) => {
     if (disintegrating !== current) return;
     disintegrating = null;
+    doneUnfinished(current);
     clearTimeout(current.timer);
     current.closed = true;
-    if (current.loader && !current.loader.removed) current.loader.remove();
+    dropLoader(current);
     if (!applied) {
       const { figma, source, result, home, wrap } = current;
       if (current.group) {
@@ -4381,6 +4412,7 @@ const PAGE_JS: &str = r##"(() => {
       wasVisible: source.visible,
       run: Boolean(run),
     };
+    current.was = [layerNow(source), ...(result ? [{ ...layerNow(result), ...current.kept }] : [])];
     crushing = current;
     commitUndo(figma);
     try {
@@ -4415,6 +4447,7 @@ const PAGE_JS: &str = r##"(() => {
         current.wrap = null;
       }
     }
+    if (!run) keepUnfinished(current);
     if (!current.result) {
       current.result = figma.createRectangle();
       current.result.name = `${source.name} bitcrushed`;
@@ -4520,7 +4553,7 @@ const PAGE_JS: &str = r##"(() => {
     }
     // The layer pictures load on goes before the commit, so its removal
     // isn't left for the next undo step
-    if (current.loader && !current.loader.removed) current.loader.remove();
+    dropLoader(current);
     // Under others, it's committed with those made again above it
     if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
     closeBitcrush(current, true);
@@ -4530,13 +4563,14 @@ const PAGE_JS: &str = r##"(() => {
   const closeBitcrush = (current, applied) => {
     if (crushing !== current) return;
     crushing = null;
+    doneUnfinished(current);
     clearTimeout(current.timer);
     current.closed = true;
     // The workers go with the panel, as their memory's only needed while
     // it's open
     stopCrushers();
     crushers = null;
-    if (current.loader && !current.loader.removed) current.loader.remove();
+    dropLoader(current);
     if (!applied) {
       const { figma, source, result, home, wrap } = current;
       if (current.group) {
@@ -5612,6 +5646,7 @@ const PAGE_JS: &str = r##"(() => {
       wasVisible: source.visible,
       run: Boolean(run),
     };
+    current.was = [layerNow(source), ...(result ? [{ ...layerNow(result), ...current.kept }] : [])];
     filtering = current;
     commitUndo(figma);
     try {
@@ -5643,6 +5678,7 @@ const PAGE_JS: &str = r##"(() => {
         current.wrap = null;
       }
     }
+    if (!run) keepUnfinished(current);
     if (!current.result) {
       current.result = figma.createRectangle();
       current.result.name = `${source.name} (${spec.name})`;
@@ -5750,7 +5786,7 @@ const PAGE_JS: &str = r##"(() => {
     }
     // The layer pictures load on goes before the commit, so its removal
     // isn't left for the next undo step
-    if (current.loader && !current.loader.removed) current.loader.remove();
+    dropLoader(current);
     // Under others, it's committed with those made again above it
     if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
     closeFilter(current, true);
@@ -5763,10 +5799,11 @@ const PAGE_JS: &str = r##"(() => {
     if (filtering !== current) return;
     stopPainting(current, false);
     filtering = null;
+    doneUnfinished(current);
     clearTimeout(current.timer);
     current.closed = true;
     stopFilterWorker(current);
-    if (current.loader && !current.loader.removed) current.loader.remove();
+    dropLoader(current);
     if (!applied) {
       const { figma, source, result, home, wrap } = current;
       if (current.group) {
@@ -10139,6 +10176,7 @@ const PAGE_JS: &str = r##"(() => {
     settings.seeds = [...known].map(([id, weight]) => ({ id, weight }));
     const current = { figma, group, container, source: container, settings, seeds: [], placed: [], kept: group ? madeIn(group, container) : [], wasVisible: container.visible };
     filling = current;
+    current.was = [container, ...current.kept].map(layerNow);
     commitUndo(figma);
     try {
       // Read with the shape shown, as hidden layers export nothing
@@ -10183,6 +10221,7 @@ const PAGE_JS: &str = r##"(() => {
     current.result.visible = false;
     current.placed = packFill(current.shape, current.seeds, settings);
     if (run) return applyFill(current, true);
+    keepUnfinished(current, [current.result.id]);
     buildFillPanel(current);
     showFill(current);
   };
@@ -10232,7 +10271,7 @@ const PAGE_JS: &str = r##"(() => {
     }
     // The layer pictures load on goes before the commit, so its removal
     // isn't left for the next undo step
-    if (current.loader && !current.loader.removed) current.loader.remove();
+    dropLoader(current);
     // Under others, it's committed with those made again above it
     if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
     const count = nodes.length;
@@ -10243,10 +10282,11 @@ const PAGE_JS: &str = r##"(() => {
   const closeFill = (current, applied) => {
     if (filling !== current) return;
     filling = null;
+    doneUnfinished(current);
     current.closed = true;
     clearTimeout(current.timer);
     clearTimeout(current.settle);
-    if (current.loader && !current.loader.removed) current.loader.remove();
+    dropLoader(current);
     if (!applied) {
       // The shape it was opened on back in place of another used since
       if (current.first && current.first.node !== current.source && !current.first.node.removed)
@@ -11309,6 +11349,7 @@ const PAGE_JS: &str = r##"(() => {
     }
     const current = { spec, figma, group, source, settings, kept: group ? madeIn(group, source) : [], made: [], meta: new WeakMap(), wasVisible: group ? true : source.visible, sourceWas: source.visible, seeds: [] };
     vectoring = current;
+    current.was = [source, ...current.kept].map(layerNow);
     commitUndo(figma);
     try {
       current.base = source.absoluteTransform;
@@ -11352,6 +11393,7 @@ const PAGE_JS: &str = r##"(() => {
       }
     }
     current.base = source.absoluteTransform;
+    if (!run) keepUnfinished(current);
     showVectorSource(current);
     if (run) {
       buildVector(current);
@@ -11459,6 +11501,7 @@ const PAGE_JS: &str = r##"(() => {
   const closeVector = (current, applied) => {
     if (vectoring !== current) return;
     vectoring = null;
+    doneUnfinished(current);
     closeColorPicker();
     current.spec.close?.(current);
     if (!applied) {
