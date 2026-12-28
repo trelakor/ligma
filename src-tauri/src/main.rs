@@ -475,13 +475,7 @@ fn main() {
                 // would keep the app running
                 if let WindowEvent::Destroyed = event {
                     tabs::close_other_windows(&handle);
-                    tab_menu::close(&handle);
-                    preview::close(&handle);
-                    launcher::close(&handle);
-                    emoji_picker::close(&handle);
-                    split::close(&handle);
-                    prompt::close_all(&handle);
-                    settings::close(&handle);
+                    tabs::close_popups(&handle);
                 }
             });
 

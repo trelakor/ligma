@@ -279,6 +279,21 @@ pub fn clip(webview: &Webview, region: Option<crate::split::Region>) {
     });
 }
 
+/// Puts `webview` under the others in its window
+pub fn lower(webview: &Webview) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
+    let _ = webview.with_webview(|platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
+        let mut hwnd = HWND::default();
+        if platform.controller().ParentWindow(&mut hwnd).is_ok() {
+            let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+        }
+    });
+}
+
 /// True while the left mouse button is held down, anywhere
 pub fn left_button_down() -> bool {
     unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 }

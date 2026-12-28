@@ -973,6 +973,66 @@ fn close_webview(app: &AppHandle, label: &str) {
     }
 }
 
+/// Sets up window `label`'s tab bar, `bar`
+fn set_up_bar(app: &AppHandle, label: &str, bar: &Webview) -> tauri::Result<()> {
+    bar.set_auto_resize(false)?;
+    bar.set_zoom(scale(app))?;
+    #[cfg(windows)]
+    {
+        crate::webview2::add_tab_shortcuts(bar);
+        let (app, label) = (app.clone(), label.to_owned());
+        crate::webview2::on_process_failed(bar, move || remake_bar(&app, &label));
+    }
+    #[cfg(not(windows))]
+    let _ = label;
+    Ok(())
+}
+
+/// Makes window `label`'s tab bar again, once WebView2 has ended under it.
+/// Without it there's no moving, closing or using the window
+#[cfg(windows)]
+fn remake_bar(app: &AppHandle, label: &str) {
+    let (app, label) = (app.clone(), label.to_owned());
+    // Off the main thread, as in `remake`
+    std::thread::spawn(move || {
+        log::warn!("window {label} lost WebView2, so its tab bar is made again");
+        if label == MAIN {
+            close_popups(&app);
+        }
+        // Again for as long as it takes, as when it ends each time it starts
+        let mut wait = Duration::from_millis(500);
+        while let Some(window) = app.get_window(&label) {
+            close_webview(&app, &label);
+            let made = tab_bounds(&app, &window).and_then(|bounds| {
+                let bar = WebviewBuilder::new(&label, WebviewUrl::App("index.html".into())).bounds(bounds);
+                let bar = window.add_child(bar)?;
+                // Under the tabs, as the one made with the window is
+                crate::webview2::lower(&bar);
+                set_up_bar(&app, &label, &bar)
+            });
+            match made {
+                Ok(()) => return fit_tab_bar(&app, &label),
+                Err(error) => log::warn!("the tab bar couldn't be made again: {error}"),
+            }
+            std::thread::sleep(wait);
+            wait = (wait * 2).min(Duration::from_secs(30));
+        }
+    });
+}
+
+/// Closes Ligma's windows other than those with tabs, each made again once
+/// it's next wanted: for when the main window goes, or WebView2 has ended
+/// under them
+pub fn close_popups(app: &AppHandle) {
+    crate::tab_menu::close(app);
+    crate::preview::close(app);
+    crate::launcher::close(app);
+    crate::emoji_picker::close(app);
+    crate::split::close(app);
+    crate::prompt::close_all(app);
+    crate::settings::close(app);
+}
+
 /// A page's script as it's given to the page, which holds on to the text of
 /// it for as long as it's open. In ASCII, as one other character in it has
 /// the browser keep all of it at two bytes a character, 1.4 MB more a tab with
@@ -3409,10 +3469,7 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
     }
     // `layout` sizes the tab bar's webview from here on
     if let Some(bar) = app.get_webview(label) {
-        bar.set_auto_resize(false)?;
-        bar.set_zoom(scale(app))?;
-        #[cfg(windows)]
-        crate::webview2::add_tab_shortcuts(&bar);
+        set_up_bar(app, label, &bar)?;
     }
     let handle = app.clone();
     let label = label.to_owned();
@@ -3971,5 +4028,51 @@ mod tests {
         let state = app.state::<Tabs>();
         let state = state.inner().0.lock().unwrap();
         assert!(state.tabs[0].asleep, "it would stay blank when selected");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn tab_bar_back_after_webview2_ends() {
+        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        use windows::Win32::Foundation::CloseHandle;
+        static READY: AtomicU64 = AtomicU64::new(0);
+        let app = crate::test_app::build(|command| {
+            if command == "tab_bar_ready" {
+                READY.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
+        let handle = app.handle().clone();
+        let said = std::thread::spawn(move || {
+            let ready = |times: u64| {
+                let until = Instant::now() + Duration::from_secs(20);
+                while READY.load(Ordering::SeqCst) < times && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                READY.load(Ordering::SeqCst) >= times
+            };
+            let mut said = vec![ready(1)];
+            for times in 2..4 {
+                let (send, receive) = std::sync::mpsc::channel();
+                handle.get_webview(MAIN).unwrap().with_webview(move |platform| unsafe {
+                    let mut browser = 0;
+                    let platform = platform.downcast_ref::<tauri_runtime_wry::Webview>().unwrap();
+                    platform.controller().CoreWebView2().unwrap().BrowserProcessId(&mut browser).unwrap();
+                    let _ = send.send(browser);
+                }).unwrap();
+                let browser = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+                unsafe {
+                    let process = OpenProcess(PROCESS_TERMINATE, false, browser).unwrap();
+                    TerminateProcess(process, 1).unwrap();
+                    let _ = CloseHandle(process);
+                }
+                said.push(ready(times));
+            }
+            handle.exit(0);
+            said
+        });
+        app.run_return(|_, _| {});
+        assert_eq!(said.join().unwrap(), [true, true, true]);
     }
 }
