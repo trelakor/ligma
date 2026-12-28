@@ -99,8 +99,6 @@ mod run;
 #[cfg(windows)]
 mod runs;
 #[cfg(windows)]
-mod scene;
-#[cfg(windows)]
 mod tree;
 #[cfg(windows)]
 mod texels;

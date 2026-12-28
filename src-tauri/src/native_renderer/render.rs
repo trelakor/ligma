@@ -38,12 +38,11 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
 };
 
-use super::draw::{blends_through, blurs_behind, Counts, Encoder, Img, Kit, EFFECT, RENDER, RENDER_LIMIT};
+use super::draw::{Counts, Img, Kit, EFFECT, RENDER_LIMIT};
 use super::effects::{Job, Kept, Run};
 use super::images::Images;
 use super::present::{checker_paint, cover, grid_paint, view_at, Device, Fence, Hub, Layer, LayerKind, Patterns, Snapshot, Tex, CHECKER, GRID_COLOR, GRID_LINES};
 use super::rt::{IdMap, IdSet};
-use super::scene::{Kind, Scene};
 use super::tree::{Ahead, Drawer, Fitted, Frame, Place, Tree, WholeScene};
 use super::stats;
 
@@ -154,7 +153,7 @@ pub enum Msg {
     Unpark(Arc<str>),
     /// Tab `0` is closed for good, so nothing of it's kept
     Closed(Arc<str>),
-    /// Figma's noise octaves, see `scene::Begin`
+    /// Figma's noise octaves, see `OCTAVES` in run.rs
     Octaves(Vec<f32>),
     /// Those of other seeds, as the page worked them out, see `Tree::seeded`
     Seeded(HashMap<i32, Vec<f32>>),
@@ -174,7 +173,7 @@ pub enum Msg {
     /// Draw node `id` alone, offscreen, over `bounds` at `width` by
     /// `height`, and send back its pixels, RGBA with straight alpha. With
     /// `backdrop`, over everything drawn before it
-    Offscreen { id: String, bounds: Rect, width: u32, height: u32, backdrop: bool, reply: Sender<Option<Offscreen>> },
+    Offscreen { bounds: Rect, width: u32, height: u32, reply: Sender<Option<Offscreen>> },
     /// Draw the scene over `bounds`, `size` pixels a side, over the page's
     /// color, and hand back its pixels, RGBA with straight alpha
     Sample { bounds: Rect, size: u32, reply: Box<dyn FnOnce(Option<Vec<u8>>) + Send> },
@@ -198,7 +197,7 @@ pub enum Msg {
     /// What Figma sent for the layers in an area of the canvas, as text
     Describe { area: Rect, reply: Sender<String> },
     /// See `Renderer::profile`
-    Profile { id: String, x: f32, y: f32, px: f32, ss: i32, reply: Sender<String> },
+    Profile { what: String, x: f32, y: f32, px: f32, reply: Sender<String> },
     /// For each absolute point, the ids of the nodes under it, from the
     /// top-level one down to the deepest
     HitTest { points: Vec<(f32, f32)>, reply: Sender<Vec<Vec<String>>> },
@@ -239,16 +238,13 @@ pub enum Msg {
     Quit,
 }
 
+/// A node's box as the view shows it, with what's under and around the node
+/// drawn too, so it's only like Figma's render where that's opaque
 pub struct Offscreen {
     /// RGBA, straight alpha
     pub pixels: Vec<u8>,
-    /// Why something in it is only drawn close to Figma's look
-    pub approximate_reason: Option<String>,
     /// Images not here yet, asked for
     pub waiting: usize,
-    /// What's under and around the node drawn too, as Vello draws the view
-    /// whole, so it's only like Figma's render where that's opaque
-    pub under: bool,
 }
 
 /// What the render thread asks the page for: an image fill, about as wide
@@ -391,9 +387,7 @@ impl Requests {
         let key = |request: &Request| ((rank(request.at, view) * 10.0).floor() as i64, std::cmp::Reverse(request.width.max(0.0) as i64));
         let first = free(&queue).into_iter().min_by_key(|&i| (key(&queue[i]), i))?;
         let request = queue.remove(first);
-        if !request.key.starts_with(RENDER) {
-            self.fetching.lock().unwrap().insert(request.key.clone());
-        }
+        self.fetching.lock().unwrap().insert(request.key.clone());
         Some(request)
     }
 
@@ -640,12 +634,6 @@ pub(super) fn stands_in(key: &str) -> bool {
     key.strip_prefix(EFFECT).is_some_and(|name| name.starts_with(['g', 'n']))
 }
 
-/// Whether image `key` is kept by Figma's id of a node, which nodes of
-/// other files have too
-fn by_node_id(key: &str) -> bool {
-    key.starts_with(RENDER) || (key.starts_with(EFFECT) && tree_effect_of(key).is_none())
-}
-
 /// Side of the pages thumbs of units are drawn on, in pixels
 const THUMB_PAGE: i32 = 2048;
 /// Pages of thumbs kept at most, 16 MB each
@@ -733,40 +721,6 @@ const RASTER_MIN: i32 = 192;
 /// Images of units made at most for a tile or view, so one far out doesn't
 /// make hundreds at once
 const RASTERS_A_DRAW: u32 = 16;
-
-/// How far around unit `unit` what's drawn before it shows through it, if
-/// it does: a blend mode that reaches past it, or a background blur
-fn reads_behind(scene: &Scene, unit: &Unit) -> Option<f32> {
-    let node = scene.node(unit.slot)?;
-    let slots: Vec<usize> = if unit.section && node.kind == Kind::Section {
-        // The section's own fill and strokes: its children are units of
-        // their own
-        let blends = |mode: &Option<String>| mode.as_deref().is_some_and(|mode| mode != "NORMAL" && mode != "PASS_THROUGH");
-        let own = blends(&node.blend) || node.visible_fills().chain(node.strokes.iter().filter(|paint| paint.visible)).any(|paint| blends(&paint.blend_mode));
-        let blur = node
-            .effects
-            .iter()
-            .filter(|effect| effect.kind == "BACKGROUND_BLUR" || effect.kind == "GLASS")
-            .map(|effect| effect.radius as f32 * 1.5)
-            .reduce(f32::max);
-        return match (own, blur) {
-            (false, None) => None,
-            (_, blur) => Some(blur.unwrap_or(0.0)),
-        };
-    } else if unit.section {
-        // A mask and the rest of the section's children
-        let parent = node.parent.and_then(|parent| scene.node(parent))?;
-        parent.children.iter().copied().skip_while(|&child| child != unit.slot).collect()
-    } else {
-        vec![unit.slot]
-    };
-    let blends = slots.iter().any(|&slot| blends_through(scene, slot));
-    let blur = slots.iter().filter_map(|&slot| blurs_behind(scene, slot)).reduce(f32::max);
-    match (blends, blur) {
-        (false, None) => None,
-        (_, blur) => Some(blur.unwrap_or(0.0)),
-    }
-}
 
 /// A unit as Vello draws it at a level: a fragment, nothing where it has
 /// something only Skia draws, so it's encoded for each view, or why Vello
@@ -1093,12 +1047,9 @@ fn usable(encoded: &Encoded, stamp: u64, own: bool, images: &HashMap<String, Img
 struct Recorded {
     picture: Picture,
     counts: Counts,
-    reason: Option<String>,
     missing: Vec<String>,
     /// Images it has nothing to draw for yet
     waiting: usize,
-    /// Nodes its pattern fills drew from, and whether each was there yet
-    sources: Vec<(String, bool)>,
     /// Images it drew, and how wide each needs keeping for it
     uses: Vec<(String, f64)>,
 }
@@ -1918,35 +1869,9 @@ const PASSING: u64 = 30;
 /// of a pixel a unit
 const EXACT_LEVEL: i32 = 1 << 24;
 /// Levels from this up, below `EXACT_LEVEL`, are drafts of the level as
-/// much lower: see `Encoder::draft`
+/// much lower: see `Drawer::draft`
 const DRAFT_LEVEL: i32 = 1 << 20;
 const EXACT_STEPS: f32 = 4096.0;
-
-/// How far a render's scale may be from the one wanted, as a share, before
-/// Figma is asked for another. Each takes Figma's whole renderer a while, so
-/// asking at every zoom passed through would slow Figma right down
-const EXACT_TOLERANCE: f32 = 0.25;
-
-/// Whether unit `unit` draws a node as Figma renders it
-fn custom_unit(scene: &Scene, unit: &Unit) -> bool {
-    fn any(scene: &Scene, slot: usize) -> bool {
-        scene.node(slot).is_some_and(|node| !node.hidden && (node.custom() || node.children.iter().any(|&child| any(scene, child))))
-    }
-    let Some(node) = scene.node(unit.slot) else {
-        return false;
-    };
-    if !unit.section {
-        return any(scene, unit.slot);
-    }
-    if node.kind == Kind::Section {
-        return node.custom();
-    }
-    // A mask and the section's children after it
-    let Some(parent) = node.parent.and_then(|parent| scene.node(parent)) else {
-        return any(scene, unit.slot);
-    };
-    parent.children.iter().skip_while(|&&child| child != unit.slot).any(|&child| any(scene, child))
-}
 
 /// Pixels per unit of picture level `level`
 fn level_px(level: i32) -> f32 {
@@ -2453,7 +2378,6 @@ impl Gpu {
 pub struct Painter {
     gpu: Gpu,
     kit: Kit,
-    scene: Scene,
     /// Figma's render tree, once frames of it come
     tree: Option<Tree>,
     /// Figma's noise octaves, which can come before the tree does
@@ -2830,7 +2754,6 @@ pub struct Painter {
     /// how many, the latest's number and when the first was sent
     units_due: Option<(u32, u64, f64)>,
     frame: u64,
-    tint: bool,
     dirty: bool,
     requests: Arc<Requests>,
     /// Of the frames taken in this pass
@@ -3068,7 +2991,6 @@ impl Painter {
             swept: Instant::now(),
             gpu,
             kit: Kit::new(),
-            scene: Scene::default(),
             tree: None,
             octaves: Vec::new(),
             seeded: HashMap::new(),
@@ -3190,7 +3112,6 @@ impl Painter {
             sent: None,
             units_due: None,
             frame: 0,
-            tint: false,
             dirty: true,
             requests,
             holds: Vec::new(),
@@ -3700,12 +3621,12 @@ impl Painter {
     /// for the trace
     fn image_holds(&self) -> String {
         let mb = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
-        let mut kinds = [(0usize, 0usize); 3];
+        let mut kinds = [(0usize, 0usize); 2];
         let mut sizes = [(0usize, 0usize); 5];
         let mut biggest: Vec<(usize, String)> = Vec::new();
         for (key, img) in &self.images {
             let bytes = img.bytes();
-            let kind = if key.starts_with(super::draw::RENDER) { 1 } else if key.starts_with(super::draw::EFFECT) { 2 } else { 0 };
+            let kind = if key.starts_with(EFFECT) { 1 } else { 0 };
             kinds[kind].0 += 1;
             kinds[kind].1 += bytes;
             let side = img.image.width().max(img.image.height());
@@ -3726,13 +3647,11 @@ impl Painter {
         biggest.sort_by(|a, b| b.0.cmp(&a.0));
         let biggest: Vec<String> = biggest.iter().take(5).map(|(bytes, what)| format!("{:.0}MB {what}", mb(*bytes))).collect();
         format!(
-            " | images fills={} {:.0}MB renders={} {:.0}MB effects={} {:.0}MB, by side <=256 {}/{:.0}MB <=512 {}/{:.0}MB <=1k {}/{:.0}MB <=2k {}/{:.0}MB >2k {}/{:.0}MB, biggest {}",
+            " | images fills={} {:.0}MB effects={} {:.0}MB, by side <=256 {}/{:.0}MB <=512 {}/{:.0}MB <=1k {}/{:.0}MB <=2k {}/{:.0}MB >2k {}/{:.0}MB, biggest {}",
             kinds[0].0,
             mb(kinds[0].1),
             kinds[1].0,
             mb(kinds[1].1),
-            kinds[2].0,
-            mb(kinds[2].1),
             sizes[0].0,
             mb(sizes[0].1),
             sizes[1].0,
@@ -6367,7 +6286,7 @@ impl Painter {
                 self.ask(std::slice::from_ref(image), Some(at));
             }
             for key in images().map(name) {
-                if !key.starts_with(RENDER) && !key.starts_with(EFFECT) {
+                if !key.starts_with(EFFECT) {
                     let at = placed.get(key).map_or(vec![bounds], Vec::clone);
                     self.lacking.extend(self.behind_blurs(at).into_iter().map(|at| (key.to_string(), at)));
                 }
@@ -6496,7 +6415,6 @@ impl Painter {
                 continue;
             }
             if bounds.width().max(bounds.height()) * px < 0.5 {
-                counts.skipped += 1;
                 continue;
             }
             if quick {
@@ -7608,8 +7526,8 @@ impl Painter {
         self.vello_uses.clear();
         self.vello_cant.clear();
         self.chunked_cant = None;
-        // Kept by Figma's ids of nodes, which another file's have too
-        self.images.retain(|key, _| !by_node_id(key));
+        // Kept by ids of nodes, which another file's have too
+        self.images.retain(|key, _| !stands_in(key));
         self.effects_running.clear();
         self.effects_again.clear();
         self.effects_new.clear();
@@ -7843,7 +7761,7 @@ impl Painter {
         let background = self.background();
         let (transparent, dark) = match self.tree.as_ref().and_then(Tree::background) {
             Some((_, transparent, dark)) => (transparent, dark),
-            None => (self.scene.transparent, self.scene.dark),
+            None => (false, false),
         };
         let whole_at = self.whole.as_ref().filter(|whole| !whole.stale && whole.patch.is_empty()).map(|whole| whole.at);
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -8023,7 +7941,7 @@ impl Painter {
                 }
                 // An image not there to ask for as its tab was left, still
                 // needed: nothing else asks for it till more is drawn
-                if !key.starts_with(EFFECT) && !key.starts_with(RENDER) {
+                if !key.starts_with(EFFECT) {
                     if let Some(&width) = self.asked.get(&key) {
                         self.request(&key, width, None);
                     }
@@ -8050,7 +7968,7 @@ impl Painter {
                 // is on its way. It's still shown till then, unless what's
                 // here is as sharp
                 self.kept.lock().unwrap().stale.remove(&key);
-                let fill = !key.starts_with(RENDER) && !key.starts_with(EFFECT);
+                let fill = !key.starts_with(EFFECT);
                 let same = |asked: f64, width: f64| asked == width || fill && super::run::fitted(img.original, asked) == super::run::fitted(img.original, width);
                 let superseded = width.is_some_and(|width| self.asked.get(&key).is_some_and(|&asked| !same(asked, width)));
                 let sharper = self.images.get(&key).is_none_or(|kept| kept.stale || kept.image.width() < img.image.width());
@@ -8091,8 +8009,8 @@ impl Painter {
                     self.dirty = true;
                 }
             }
-            Msg::Offscreen { id, bounds, width, height, backdrop, reply } => {
-                let _ = reply.send(self.offscreen(&id, bounds, width, height, backdrop));
+            Msg::Offscreen { bounds, width, height, reply } => {
+                let _ = reply.send(self.offscreen(bounds, width, height));
                 self.release();
             }
             Msg::Probe { spec, reply } => {
@@ -8116,8 +8034,8 @@ impl Painter {
             Msg::Describe { area, reply } => {
                 let _ = reply.send(self.tree.as_ref().map(|tree| tree.described(area)).unwrap_or_default());
             }
-            Msg::Profile { id, x, y, px, ss, reply } => {
-                let _ = reply.send(self.profile(&id, x, y, px, ss));
+            Msg::Profile { what, x, y, px, reply } => {
+                let _ = reply.send(self.profile(&what, x, y, px));
                 self.release();
                 self.dirty = true;
             }
@@ -8157,7 +8075,7 @@ impl Painter {
             Msg::Soil(areas) => self.drop_tiles(&areas),
             #[cfg(test)]
             Msg::Lessen => {
-                let fills = self.images.iter().map(|(key, _)| key).filter(|key| !key.starts_with(RENDER) && !key.starts_with(EFFECT));
+                let fills = self.images.iter().map(|(key, _)| key).filter(|key| !key.starts_with(EFFECT));
                 let smaller = fills.map(|key| Smaller { asked: self.asked.get(key).copied(), key: key.clone(), width: Some(1.0), forced: true, shown: Some(f32::MAX) }).collect();
                 self.make_smaller(smaller, MAKE_SMALLER_A_PASS);
             }
@@ -8259,7 +8177,7 @@ impl Painter {
         }
         // Sizes asked for one after another come in any order: only the
         // last asked for is kept, or one asked for before could follow it
-        if !key.starts_with(RENDER) && !key.starts_with(EFFECT) {
+        if !key.starts_with(EFFECT) {
             if let Some(&width) = self.asked.get(&key) {
                 let side = img.image.width().max(img.image.height()) as u32;
                 if side != super::run::fitted(img.original, width) && self.images.contains_key(&key) {
@@ -8305,7 +8223,7 @@ impl Painter {
         let same = self.images.get(&key).is_some_and(|kept| {
             !kept.stale && kept.area == img.area && (kept.image.width(), kept.image.height()) == (img.image.width(), img.image.height())
         });
-        if same && !key.starts_with(RENDER) && !key.starts_with(EFFECT) {
+        if same && !key.starts_with(EFFECT) {
             self.wake_effects(&key);
             return;
         }
@@ -8327,10 +8245,10 @@ impl Painter {
         // All that drew without it, or with it at another size, is drawn
         // again. The same image only sharper leaves thumbs of what drew it
         // as they are
-        let sharper = !key.starts_with(RENDER) && !key.starts_with(EFFECT) && self.images.get(&key).is_some_and(|kept| !kept.stale && kept.area == img.area);
+        let sharper = !key.starts_with(EFFECT) && self.images.get(&key).is_some_and(|kept| !kept.stale && kept.area == img.area);
         // Made smaller, from what's here or had again, all that's drawn stays
         // as it is, drawn with it as big or bigger
-        let photo = !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !self.images.contains_key(&key);
+        let photo = !key.starts_with(EFFECT) && !self.images.contains_key(&key);
         let smaller = self.for_next.remove(&key) || sharper && (!upload || self.images.get(&key).is_some_and(|kept| kept.image.width() > img.image.width()));
         if smaller {
             self.note_resized(&key);
@@ -8376,7 +8294,6 @@ impl Painter {
             }
             !goes
         });
-        self.kit.forget_patterns(Some(&key));
         if let Some(tree) = &self.tree {
             tree.forget_patterns(Some(&key));
         }
@@ -8709,12 +8626,8 @@ impl Painter {
         }
         let first = restored || self.tree.is_none();
         let tree = self.tree.get_or_insert_with(|| Tree::new(super::rt::Schema::bundled()));
-        if tree.octaves.is_empty() {
-            if self.octaves.len() >= 36 {
-                tree.octaves = self.octaves.clone();
-            } else if self.scene.noise_octaves.len() >= 36 {
-                tree.octaves = self.scene.noise_octaves.clone();
-            }
+        if tree.octaves.is_empty() && self.octaves.len() >= 36 {
+            tree.octaves = self.octaves.clone();
         }
         if tree.seeded.len() < self.seeded.len() {
             tree.seeded.extend(self.seeded.iter().map(|(seed, octaves)| (*seed, octaves.clone())));
@@ -8875,7 +8788,6 @@ impl Painter {
             self.thumbs.clear();
             self.clear_rasters();
             self.clear_tiles();
-            self.kit.forget_patterns(None);
         } else {
             trace(|| format!("frame {} mode={} new={} applied={applied_ms:.1}ms", frame.header.seq, frame.header.mode, applied.new_nodes.len()));
             if let Some(tree) = &self.tree {
@@ -9214,7 +9126,7 @@ impl Painter {
     /// About the bytes photo `key` takes once it's come, if it's been asked
     /// for bigger than it's here
     fn coming(&self, key: &str) -> Option<usize> {
-        let width = *self.asked.get(key).filter(|_| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !self.failed.contains_key(key))?;
+        let width = *self.asked.get(key).filter(|_| !key.starts_with(EFFECT) && !self.failed.contains_key(key))?;
         let img = self.images.get(key);
         let (side, narrow) = match img {
             Some(img) => (super::run::fitted(img.original, width) as f64, img.image.width().min(img.image.height()) as f64 / img.image.width().max(img.image.height()) as f64),
@@ -9456,7 +9368,7 @@ impl Painter {
         if total > budget {
             // Those not in view, needed longest ago (or never) first, and of
             // those the biggest
-            let can_go = |key: &String, img: &Img| !key.starts_with(RENDER) && !yet_to_run_on.contains(key) && !in_view.contains(key.as_str()) && !coarse_need.get(key).is_some_and(|(_, unfinished)| *unfinished) && !((soon || budget == 0 || key.starts_with(EFFECT)) && need.contains_key(key.as_str())) && (budget == 0 || needed(key) == 0.0) && img.image.width().max(img.image.height()) > PLACEHOLDER;
+            let can_go = |key: &String, img: &Img| !yet_to_run_on.contains(key) && !in_view.contains(key.as_str()) && !coarse_need.get(key).is_some_and(|(_, unfinished)| *unfinished) && !((soon || budget == 0 || key.starts_with(EFFECT)) && need.contains_key(key.as_str())) && (budget == 0 || needed(key) == 0.0) && img.image.width().max(img.image.height()) > PLACEHOLDER;
             // What custom effects drew is kept under more than one key: a
             // texture kept under keys still in use stays as it is, and one
             // let go is let go under each, or making it smaller under one
@@ -9490,7 +9402,7 @@ impl Painter {
         // 90 MB, for what's a few pixels wide. Closer they're kept, as there
         // effects are edited, and run again each time
         if budget > 0 {
-            for (key, width) in ran_on.into_iter().filter(|(key, _)| !waited.contains(key) && !key.starts_with(RENDER) && !key.starts_with(EFFECT)) {
+            for (key, width) in ran_on.into_iter().filter(|(key, _)| !waited.contains(key) && !key.starts_with(EFFECT)) {
                 let Some(img) = self.images.get(&key) else { continue };
                 let kept = img.image.width().max(img.image.height()) as f64;
                 let fits = if width > 0.0 { fitted(img.original, width) as f64 } else { PLACEHOLDER as f64 };
@@ -9518,7 +9430,7 @@ impl Painter {
             let mut aside: Vec<(Option<Instant>, usize, &String)> = self
                 .images
                 .iter()
-                .filter(|(key, img)| !key.starts_with(RENDER) && !near(key) && !going.contains(*key) && img.image.width().max(img.image.height()) > PLACEHOLDER)
+                .filter(|(key, img)| !near(key) && !going.contains(*key) && img.image.width().max(img.image.height()) > PLACEHOLDER)
                 .filter(|(key, img)| !key.starts_with(EFFECT) || !in_use.contains(&img.image.unique_id()) && once.insert(img.image.unique_id()))
                 .map(|(key, img)| (seen_at.get(key).copied(), img.bytes(), key))
                 .collect();
@@ -9549,7 +9461,7 @@ impl Painter {
         }
         for (key, width) in shown {
             let Some(img) = self.images.get(&key) else { continue };
-            if key.starts_with(RENDER) || key.starts_with(EFFECT) || img.stale || going.contains(&key) {
+            if key.starts_with(EFFECT) || img.stale || going.contains(&key) {
                 continue;
             }
             // Nor smaller than units near the view need at this zoom: views
@@ -9570,7 +9482,7 @@ impl Painter {
             let mut smaller: Vec<(usize, &String, f64)> = self
                 .images
                 .iter()
-                .filter(|(key, _)| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !in_view.contains(key.as_str()) && !fine_use.contains(key.as_str()) && !self.floors.contains_key(*key) && !going.contains(*key))
+                .filter(|(key, _)| !key.starts_with(EFFECT) && !in_view.contains(key.as_str()) && !fine_use.contains(key.as_str()) && !self.floors.contains_key(*key) && !going.contains(*key))
                 .filter_map(|(key, img)| {
                     let width = coarse_need.get(key.as_str()).map(|(width, _)| *width).filter(|width| *width > 0.0)?.max(needed(key));
                     let kept = img.image.width().max(img.image.height()) as f64;
@@ -9594,7 +9506,7 @@ impl Painter {
             let mut smaller: Vec<(usize, &String, f64)> = self
                 .images
                 .iter()
-                .filter(|(key, _)| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !self.floors.contains_key(*key) && !going.contains(*key))
+                .filter(|(key, _)| !key.starts_with(EFFECT) && !self.floors.contains_key(*key) && !going.contains(*key))
                 .filter_map(|(key, img)| {
                     let width = need.get(key.as_str()).filter(|width| **width > 0.0)?.max(needed(key));
                     let kept = img.image.width().max(img.image.height()) as f64;
@@ -9625,7 +9537,7 @@ impl Painter {
             let mut smaller: Vec<(bool, usize, &String, f64)> = self
                 .images
                 .iter()
-                .filter(|(key, img)| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !img.stale && !self.floors.contains_key(*key) && !going.contains(*key))
+                .filter(|(key, img)| !key.starts_with(EFFECT) && !img.stale && !self.floors.contains_key(*key) && !going.contains(*key))
                 .filter_map(|(key, img)| {
                     let shown = in_view_now.contains(key.as_str());
                     let width = if shown || fine_use.contains(key.as_str()) { need_now.get(key.as_str()).copied() } else { coarse_need.get(key.as_str()).map(|(width, _)| *width) };
@@ -9694,11 +9606,11 @@ impl Painter {
         // furthest level's draw all of them: let go before that, each had
         // again draws those tiles again, which has others let go meanwhile
         // had again, over and over for as long as the file's open
-        let coming = || self.asked.keys().any(|key| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !self.images.contains_key(key) && !self.failed.contains_key(key));
+        let coming = || self.asked.keys().any(|key| !key.starts_with(EFFECT) && !self.images.contains_key(key) && !self.failed.contains_key(key));
         let mut small: Vec<(Option<Instant>, String, usize)> = self
             .images
             .iter()
-            .filter(|(key, img)| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !need.contains_key(key.as_str()) && img.image.width().max(img.image.height()) <= PLACEHOLDER)
+            .filter(|(key, img)| !key.starts_with(EFFECT) && !need.contains_key(key.as_str()) && img.image.width().max(img.image.height()) <= PLACEHOLDER)
             .map(|(key, img)| (self.wanted.get(key).copied(), key.clone(), img.bytes()))
             .collect();
         let mut kept: usize = small.iter().map(|(.., bytes)| bytes).sum();
@@ -10030,7 +9942,7 @@ impl Painter {
             shared.entry(img.image.unique_id()).or_default().push(key.clone());
         }
         for (key, &width) in &needed {
-            let Some(img) = self.images.get(key).filter(|img| width > 0.0 && !img.stale && !key.starts_with(RENDER)) else { continue };
+            let Some(img) = self.images.get(key).filter(|img| width > 0.0 && !img.stale) else { continue };
             let others = shared.get(&img.image.unique_id()).map_or(&[][..], Vec::as_slice);
             // The one that needs it the biggest makes it smaller for all
             if others.iter().any(|other| needed.get(other).is_some_and(|&wider| wider > width || wider == width && other > key)) {
@@ -10070,7 +9982,6 @@ impl Painter {
         }
         self.pictures.retain(|_, recorded| !recorded.uses.iter().any(|(used, _)| keys.contains(used)));
         for key in keys {
-            self.kit.forget_patterns(Some(key));
             if let Some(tree) = &self.tree {
                 tree.forget_patterns(Some(key));
             }
@@ -10083,7 +9994,7 @@ impl Painter {
         let trees = self.parked.iter().map(|parked| &parked.tree).chain(&self.tree);
         let mut drawn: std::collections::HashSet<String> = trees.flat_map(Tree::images).collect();
         drawn.extend(self.effect_images.values().flat_map(|on| on.images.iter().map(|(key, _)| key.clone())));
-        let gone = |key: &String| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !drawn.contains(key);
+        let gone = |key: &String| !key.starts_with(EFFECT) && !drawn.contains(key);
         let images: Vec<String> = self.images.keys().filter(|key| gone(key)).cloned().collect();
         for key in &images {
             self.images.remove(key);
@@ -10898,78 +10809,10 @@ impl Painter {
         self.unmatched = None;
         self.units_of = 0;
         self.replaced = Replaced { start: 0, end: 0, units: self.units.iter().map(|unit| (unit.slot, unit.bounds)).collect() };
-        let mut units = Vec::new();
-        fn add(scene: &Scene, slot: usize, units: &mut Vec<Unit>) {
-            let Some(node) = scene.node(slot) else {
-                return;
-            };
-            if node.hidden {
-                return;
-            }
-            let Some(bounds) = node.bounds else {
-                return;
-            };
-            if node.kind == Kind::Section {
-                units.push(Unit { slot, section: true, bounds, custom: false, alone: false, place: None, blends: true, on_page: false, content: 0 });
-                for (i, &child) in node.children.iter().enumerate() {
-                    let mask = scene.node(child).filter(|child| !child.hidden && child.mask.is_some());
-                    if mask.is_some() {
-                        // A mask covers every layer after it, so they're
-                        // drawn together
-                        let rest = node.children[i..]
-                            .iter()
-                            .filter_map(|&later| scene.node(later).filter(|later| !later.hidden).and_then(|later| later.bounds))
-                            .reduce(|a, b| Rect::join2(a, b));
-                        if let Some(rest) = rest {
-                            units.push(Unit { slot: child, section: true, bounds: rest, custom: false, alone: false, place: None, blends: true, on_page: false, content: 0 });
-                        }
-                        break;
-                    }
-                    add(scene, child, units);
-                }
-            } else {
-                units.push(Unit { slot, section: false, bounds, custom: false, alone: false, place: None, blends: true, on_page: false, content: 0 });
-            }
-        }
-        for &root in &self.scene.roots {
-            add(&self.scene, root, &mut units);
-        }
-        for unit in &mut units {
-            unit.custom = custom_unit(&self.scene, unit);
-        }
-        // Over nothing drawn before it, a unit that reads what's behind it
-        // reads nothing either way
-        for i in 0..units.len() {
-            units[i].alone = match reads_behind(&self.scene, &units[i]) {
-                None => true,
-                Some(reach) => {
-                    let area = units[i].bounds.with_outset((reach, reach));
-                    !units[..i].iter().any(|lower| Rect::intersects2(&lower.bounds, &area))
-                }
-            };
-        }
-        self.runs.update(units.len(), |at| units[at].bounds, 0, 0);
+        self.units.clear();
+        self.runs.update(0, |_| Rect::default(), 0, 0);
         self.content = self.runs.content();
-        self.units = units;
-        let mut backdrops = Vec::new();
-        fn blurs(scene: &Scene, slot: usize, out: &mut Vec<(Rect, f32)>) {
-            let Some(node) = scene.node(slot).filter(|node| !node.hidden) else {
-                return;
-            };
-            if let Some(bounds) = node.bounds {
-                for effect in node.effects.iter().filter(|effect| effect.kind == "BACKGROUND_BLUR" && effect.radius > 0.0) {
-                    // Three sigmas, sigma being half the radius
-                    out.push((bounds, effect.radius as f32 * 1.5));
-                }
-            }
-            for &child in &node.children {
-                blurs(scene, child, out);
-            }
-        }
-        for &root in &self.scene.roots {
-            blurs(&self.scene, root, &mut backdrops);
-        }
-        self.backdrops = backdrops;
+        self.backdrops.clear();
     }
 
     /// Pixels to draw around tile `key` so background blurs in it see what
@@ -11032,10 +10875,9 @@ impl Painter {
                 let mut drawer = Drawer::new(tree, &self.images, &self.kit, canvas, level_px(level));
                 drawer.page = self.page_color().filter(|_| !self.off_page);
                 drawer.draft = is_draft(level);
-                drawer.tint = self.tint;
                 drawer.aa = aa;
                 drawer.place(place);
-                let (counts, reason) = (drawer.counts, drawer.approximate_reason.take());
+                let counts = drawer.counts;
                 let drew: Vec<String> = drawer.used_images.iter().chain(&drawer.missing_images).chain(&drawer.sharper_images).map(|(key, _)| key.clone()).collect();
                 if drawer.draft {
                     drawer.missing_images.clear();
@@ -11051,47 +10893,11 @@ impl Painter {
                 let missing: Vec<String> = images.into_iter().map(|(key, _)| key).collect();
                 self.wait_for(missing.iter().map(String::as_str), bounds);
                 self.drew_with(drew.iter().map(String::as_str), (slot, section), ANY_ZOOM);
-                self.pictures.insert(key, Recorded { picture, counts, reason, missing, waiting, sources: Vec::new(), uses });
+                self.pictures.insert(key, Recorded { picture, counts, missing, waiting, uses });
                 slow(&self.pictures);
                 return self.pictures.get(&key);
             }
-            let mut recorder = PictureRecorder::new();
-            let canvas = recorder.begin_recording(bounds.with_outset((1.0, 1.0)), true);
-            let mut encoder = Encoder::new(&self.scene, &self.images, &self.kit, canvas, level_px(level));
-            encoder.exact_renders = level >= EXACT_LEVEL;
-            encoder.draft = is_draft(level);
-            encoder.tint = self.tint;
-            encoder.aa = aa;
-            if section && self.scene.node(slot).is_some_and(|node| node.kind == Kind::Section) {
-                encoder.section(slot);
-            } else if section {
-                encoder.masked(slot);
-            } else {
-                encoder.node(slot);
-            }
-            let (counts, reason) = (encoder.counts, encoder.approximate_reason.take());
-            let drew: Vec<String> = encoder.used_images.iter().chain(&encoder.missing_images).chain(&encoder.sharper_images).chain(&encoder.exact_images).map(|(key, _)| key.clone()).collect();
-            // A draft draws what's here, and waits for nothing
-            if encoder.draft {
-                encoder.missing_images.clear();
-                encoder.sharper_images.clear();
-                encoder.exact_images.clear();
-            }
-            let waiting = encoder.missing_images.len() + encoder.exact_images.len();
-            let images: Vec<(String, f64)> = encoder.missing_images.drain(..).chain(encoder.sharper_images.drain(..)).collect();
-            let exact = std::mem::take(&mut encoder.exact_images);
-            let sources = std::mem::take(&mut encoder.sources);
-            let mut uses = std::mem::take(&mut encoder.used_images);
-            uses.extend(encoder.missing_images.iter().cloned());
-            drop(encoder);
-            let picture = recorder.finish_recording_as_picture(None)?;
-            self.ask(&images, Some(bounds));
-            self.ask_exact(&exact, Some(bounds));
-            let missing: Vec<String> = images.into_iter().chain(exact).map(|(key, _)| key).collect();
-            self.wait_for(missing.iter().map(String::as_str), bounds);
-            self.drew_with(drew.iter().map(String::as_str), (slot, section), ANY_ZOOM);
-            self.pictures.insert(key, Recorded { picture, counts, reason, missing, waiting, sources, uses });
-            slow(&self.pictures);
+            return None;
         }
         self.pictures.get(&key)
     }
@@ -11464,21 +11270,6 @@ impl Painter {
         self.raster_bytes = 0;
     }
 
-    /// Asks for renders at exactly the width given, unless that's what was
-    /// asked for last
-    fn ask_exact(&mut self, renders: &[(String, f64)], at: Option<Rect>) {
-        for (key, width) in renders {
-            if self.failed.get(key).is_some_and(|(at, wait)| at.elapsed() < *wait) {
-                continue;
-            }
-            let asked = self.asked.get(key).copied().unwrap_or(0.0);
-            if (width / asked - 1.0).abs() > EXACT_TOLERANCE as f64 {
-                self.asked.insert(key.clone(), *width);
-                self.request(key, *width, at);
-            }
-        }
-    }
-
     fn ask(&mut self, images: &[(String, f64)], at: Option<Rect>) {
         for (key, width) in images {
             self.for_next.remove(key);
@@ -11489,7 +11280,7 @@ impl Painter {
             if *width > asked * 1.05 {
                 self.asked.insert(key.clone(), *width);
                 // Kept in halvings, what's here may be as big as that takes
-                let fill = !key.starts_with(RENDER) && !key.starts_with(EFFECT);
+                let fill = !key.starts_with(EFFECT);
                 let fits = |img: &Img| !img.stale && img.image.width().max(img.image.height()) as u32 == super::run::fitted(img.original, *width);
                 let awaited = || self.lessened.contains(key) || self.effects_waiting.iter().any(|(.., on)| on.contains(key));
                 if fill && asked > 0.0 && self.images.get(key).is_some_and(fits) && !awaited() {
@@ -11527,86 +11318,16 @@ impl Painter {
         }
     }
 
-    /// Runs the custom effects of the node `key` names, as Figma's canvas
-    /// does: at a pixel a unit, on the node as drawn without them over its
-    /// box in its own space, or for a group, on the child after `>` as drawn
-    /// over its box. If that draws images not here yet, it waits for them
+    /// Runs the custom effects or shader fill `key` names, see `tree_effect`
     fn effect(&mut self, key: &str, width: f64) {
         let _span = super::span::span("effect input");
         let _purpose = super::gpu_census::purpose("effect input");
-        let Some(name) = key.strip_prefix(EFFECT) else {
-            return;
-        };
         // Put off before, it'd be made as small as it was asked for then once
         // it's come as big as it is now
         self.effects_later.retain(|(later, _)| later != key);
         if let Some((id, _, fill)) = tree_effect_of(key) {
-            return self.tree_effect(key, id, fill, width);
+            self.tree_effect(key, id, fill, width);
         }
-        let (owner, child) = match name.split_once('>') {
-            Some((owner, child)) => (owner, Some(child)),
-            None => (name, None),
-        };
-        let Some(&owner_slot) = self.scene.by_id.get(owner) else {
-            return;
-        };
-        let Some(slot) = (match child {
-            Some(child) => self.scene.by_id.get(child).copied(),
-            None => Some(owner_slot),
-        }) else {
-            return;
-        };
-        let (Some(owner_node), Some(node)) = (self.scene.node(owner_slot), self.scene.node(slot)) else {
-            return;
-        };
-        // Drawn before, and not changed since: another size of it
-        if self.kept.lock().unwrap().has(key) {
-            let _ = self.effects.send(Job::Resize { key: key.to_string(), width, gone: 0 });
-            return;
-        }
-        let chain = owner_node.shaders();
-        let (w, h) = (node.size.0 as f32, node.size.1 as f32);
-        let transform = node.transform;
-        let unit = transform.scale_x().hypot(transform.skew_y()).max(transform.skew_x().hypot(transform.scale_y()));
-        let Some(inverse) = transform.invert() else {
-            return;
-        };
-        if chain.is_empty() || w <= 0.0 || h <= 0.0 || unit <= 0.0 {
-            return;
-        }
-        // A pixel a unit, unless that's more than a GPU texture takes
-        let scale = (RENDER_LIMIT as f32 / w.max(h)).min(1.0);
-        let (pw, ph) = ((w * scale).ceil().max(1.0) as i32, (h * scale).ceil().max(1.0) as i32);
-        if inputs_full(&self.inputs, (pw * ph * 4) as usize, self.inputs_spent(), &mut self.effects_later, key, width) {
-            return;
-        }
-        // Its own memory, given back as soon as it's read
-        let Some(mut surface) = self.gpu.own_surface(pw, ph, 1) else {
-            return;
-        };
-        let canvas = surface.canvas();
-        canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
-        canvas.scale((scale, scale));
-        canvas.concat(&inverse);
-        let mut encoder = Encoder::new(&self.scene, &self.images, &self.kit, canvas, scale / unit);
-        encoder.bare = Some(owner_slot);
-        encoder.node(slot);
-        let id = owner_node.id.clone() + child.map(|child| format!(">{child}")).unwrap_or_default().as_str();
-        let images: Vec<(String, f64)> = encoder.missing_images.drain(..).filter(|(missing, _)| missing != key).collect();
-        drop(encoder);
-        if !images.is_empty() {
-            // Asked for still: run again once one of those images comes,
-            // not each time what draws it is recorded or another image comes
-            let on: Vec<String> = images.iter().map(|(image, _)| image.clone()).collect();
-            self.effects_waiting.retain(|(waiting, _, _)| waiting != key);
-            self.effects_waiting.push((key.to_string(), width, on));
-            self.ask_for_effect(key, &images);
-            return;
-        }
-        let vram = if tracing() { self.gpu.used() >> 20 } else { 0 };
-        trace(|| format!("effect input {key} {pw}x{ph} vram={vram}"));
-        let number = self.kept.lock().unwrap().ask(key);
-        self.read_for_effects(surface, Run { key: key.to_string(), number, tab: self.tab.clone(), node: id, chain, drawn: None, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, of: None, shown: width, _input: None });
     }
 
     /// Hands what's drawn on `surface` to the effects' thread, which reads it
@@ -11727,7 +11448,7 @@ impl Painter {
                 // never run. It runs again if they do come
                 let (lost, mut images): (Vec<_>, Vec<_>) = images.into_iter().partition(|(image, _)| self.failed.contains_key(image));
                 // What nodes and other effects drew can change under its key
-                same = lost.is_empty() && !used.iter().any(|(image, _)| image.starts_with(EFFECT) || image.starts_with(RENDER));
+                same = lost.is_empty() && !used.iter().any(|(image, _)| image.starts_with(EFFECT));
                 used.extend(lost);
                 // Nor does it run on copies smaller than it takes, as an
                 // image's thumbnail drew, to run again once those come
@@ -11807,10 +11528,9 @@ impl Painter {
         self.thumb_deadline = None;
         let page = self.page_under(units.iter().map(|&unit| &self.units[unit])).unwrap_or(Color4f::new(0.0, 0.0, 0.0, 0.0));
         for unit in units {
-            // Too small to see: left out, as the encoder would
+            // Too small to see: left out, as the drawer would
             let bounds = self.units[unit].bounds;
             if bounds.width().max(bounds.height()) * px < if draft { DRAFT_SMALLEST } else { 0.5 } {
-                counts.skipped += 1;
                 continue;
             }
             // Quick tiles while the view moves draw what thumbs there are
@@ -11998,16 +11718,9 @@ impl Painter {
     }
 
     fn background(&self) -> Color4f {
-        if let Some((background, _, dark)) = self.tree.as_ref().and_then(Tree::background) {
-            return match background {
-                Some(background) => background,
-                None if dark => Color4f::new(31.0 / 255.0, 31.0 / 255.0, 31.0 / 255.0, 1.0),
-                None => Color4f::new(1.0, 1.0, 1.0, 1.0),
-            };
-        }
-        match self.scene.background {
-            Some(bg) if !self.scene.transparent => Color4f::new(bg.r, bg.g, bg.b, 1.0),
-            _ if self.scene.dark => Color4f::new(31.0 / 255.0, 31.0 / 255.0, 31.0 / 255.0, 1.0),
+        match self.tree.as_ref().and_then(Tree::background) {
+            Some((Some(background), ..)) => background,
+            Some((None, _, true)) => Color4f::new(31.0 / 255.0, 31.0 / 255.0, 31.0 / 255.0, 1.0),
             _ => Color4f::new(1.0, 1.0, 1.0, 1.0),
         }
     }
@@ -12020,7 +11733,7 @@ impl Painter {
     fn checker(&self, origin: (f64, f64), px: f32, zoom: f64) -> Option<Paint> {
         let (transparent, dark) = match self.tree.as_ref().and_then(Tree::background) {
             Some((_, transparent, dark)) => (transparent, dark),
-            None => (self.scene.transparent, self.scene.dark),
+            None => (false, false),
         };
         if !transparent {
             return None;
@@ -12260,53 +11973,15 @@ impl Painter {
         });
     }
 
-    fn offscreen(&mut self, id: &str, bounds: Rect, width: u32, height: u32, backdrop: bool) -> Option<Offscreen> {
+    fn offscreen(&mut self, bounds: Rect, width: u32, height: u32) -> Option<Offscreen> {
         let _span = super::span::span("offscreen");
-        if self.tree.is_some() && self.vello_ready() {
-            self.off_page = true;
-            let drawn = self.vello_offscreen(bounds, width, height);
-            self.off_page = false;
-            return drawn;
-        }
-        let slot = *self.scene.by_id.get(id)?;
-        let px = width as f32 / bounds.width().max(1e-6);
-        // As tiles are drawn: supersampled, then scaled down
-        let ss = self.config.supersample;
-        let mut big = self.gpu.surface(width as i32 * ss, height as i32 * ss, self.config.samples)?;
-        let canvas = big.canvas();
-        canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
-        canvas.scale((px * ss as f32, px * ss as f32));
-        canvas.translate((-bounds.left, -bounds.top));
-        let mut encoder = Encoder::new(&self.scene, &self.images, &self.kit, canvas, px);
-        encoder.aa = ss < 4;
-        // As exact tiles draw it, custom effects run at exactly this scale
-        encoder.exact_renders = true;
-        if backdrop {
-            encoder.stop_after = Some(slot);
-            for &root in &self.scene.roots {
-                if self.scene.node(root).and_then(|node| node.bounds).is_none_or(|reach| Rect::intersects2(&reach, &bounds)) {
-                    encoder.node(root);
-                }
-            }
-        } else {
-            encoder.node(slot);
-        }
-        let reason = encoder.approximate_reason.take();
-        let images: Vec<(String, f64)> = encoder.missing_images.drain(..).chain(encoder.sharper_images.drain(..)).collect();
-        let exact = std::mem::take(&mut encoder.exact_images);
-        drop(encoder);
-        let waiting = images.len() + exact.len();
-        self.ask(&images, Some(bounds));
-        self.ask_exact(&exact, Some(bounds));
-        let drawn = big.image_snapshot();
-        let mut surface = self.gpu.surface(width as i32, height as i32, 1)?;
-        shrink(&mut surface, &drawn, skia_safe::IRect::from_wh(width as i32 * ss, height as i32 * ss), self.average.as_ref());
-        let info = ImageInfo::new((width as i32, height as i32), ColorType::RGBA8888, AlphaType::Unpremul, None);
-        let mut pixels = vec![0u8; (width * height * 4) as usize];
-        if !surface.canvas().read_pixels(&info, &mut pixels, (width * 4) as usize, (0, 0)) {
+        if self.tree.is_none() || !self.vello_ready() {
             return None;
         }
-        Some(Offscreen { pixels, approximate_reason: reason, waiting, under: false })
+        self.off_page = true;
+        let drawn = self.vello_offscreen(bounds, width, height);
+        self.off_page = false;
+        drawn
     }
 
     fn sample(&mut self, bounds: Rect, size: u32) -> Option<Vec<u8>> {
@@ -12364,7 +12039,7 @@ impl Painter {
             }
         }
         let waiting = self.waiting_areas.values().flatten().filter(|at| Rect::intersects2(at, &bounds)).count();
-        Some(Offscreen { pixels, approximate_reason: None, waiting, under: true })
+        Some(Offscreen { pixels, waiting })
     }
 
     fn render_view(&mut self, view: &View, width: u32, height: u32) -> Option<(Vec<u8>, usize)> {
@@ -12389,18 +12064,17 @@ impl Painter {
         Some((pixels, waiting))
     }
 
-    /// Dev tools: how long node `id` and each node under it take to draw on
-    /// a tile at (`x`, `y`) at `px` pixels a unit with `ss` samples a side;
-    /// or for `*`, each unit over a view there; `#images`, the images kept;
-    /// `#compact`, GPU memory used as tiles, pictures and images are let go
-    fn profile(&mut self, id: &str, x: f32, y: f32, px: f32, ss: i32) -> String {
-        if id == "#compact" {
+    /// Dev tools: for `*`, how long each unit takes to draw over a view at
+    /// (`x`, `y`) at `px` pixels a unit, and for `*draft`, a draft of each;
+    /// `#images`, the images kept; `#compact`, GPU memory used as tiles,
+    /// pictures and images are let go
+    fn profile(&mut self, what: &str, x: f32, y: f32, px: f32) -> String {
+        if what == "#compact" {
             let before = self.gpu.used();
             self.clear_tiles();
             self.pictures.clear();
             self.thumbs.clear();
             self.clear_rasters();
-            self.kit.forget_patterns(None);
             self.live = None;
             self.scratch.clear();
             let _ = self.gpu.context.flush_submit_and_sync_cpu();
@@ -12412,13 +12086,13 @@ impl Painter {
             self.gpu.context.free_gpu_resources();
             return format!("{} MB, without tiles and pictures {} MB, without images {} MB", before / 1_000_000, without_tiles / 1_000_000, self.gpu.used() / 1_000_000);
         }
-        if id == "#images" {
+        if what == "#images" {
             let mut rows: Vec<_> = self.images.iter().map(|(key, img)| (img.bytes(), format!("{} {}x{} of {:?} {:?}", key, img.image.width(), img.image.height(), img.original, img.area))).collect();
             rows.sort_by(|a, b| b.0.cmp(&a.0));
             return rows.iter().map(|(bytes, row)| format!("{:.1}MB {row}\n", *bytes as f64 / 1e6)).collect();
         }
-        if id == "*" || id == "*draft" {
-            let draft = id == "*draft";
+        if what == "*" || what == "*draft" {
+            let draft = what == "*draft";
             // Every unit over a 1200 by 800 view there, played as live
             let area = Rect::from_xywh(x, y, 1200.0 / px, 800.0 / px);
             let Some(mut surface) = self.gpu.surface(1200, 800, 1) else {
@@ -12456,7 +12130,10 @@ impl Painter {
                     }
                     best = best.min(ms);
                 }
-                let name = self.scene.node(self.units[unit].slot).map(|node| format!("{} {}", node.id, node.type_name)).unwrap_or_default();
+                let name = match (&self.units[unit].place, &self.tree) {
+                    (Some(place), Some(tree)) => tree.census(place.id),
+                    _ => String::new(),
+                };
                 rows.push((best, name, picture.approximate_op_count(), first, made));
             }
             rows.sort_by(|a, b| b.3.total_cmp(&a.3));
@@ -12473,59 +12150,7 @@ impl Painter {
             );
             return head + &rows.iter().map(|(ms, name, ops, first, made)| format!("{first:.2}ms first {ms:.2}ms best {made:.2}ms recorded {name} ops={ops}\n")).collect::<String>();
         }
-        let Some(&root) = self.scene.by_id.get(id) else {
-            return "no such node".into();
-        };
-        let side = TILE * ss;
-        let Some(mut surface) = self.gpu.surface(side, side, self.config.samples) else {
-            return "no surface".into();
-        };
-        let mut out = String::new();
-        let mut stack = vec![(root, 0usize)];
-        while let Some((slot, depth)) = stack.pop() {
-            let mut ms = f64::MAX;
-            for _ in 0..3 {
-                let canvas = surface.canvas();
-                canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
-                let _ = self.gpu.context.flush_submit_and_sync_cpu();
-                let canvas = surface.canvas();
-                canvas.save();
-                canvas.scale((px * ss as f32, px * ss as f32));
-                canvas.translate((-x, -y));
-                let start = Instant::now();
-                {
-                    let mut encoder = Encoder::new(&self.scene, &self.images, &self.kit, canvas, px);
-                    encoder.aa = ss < 4;
-                    encoder.node(slot);
-                }
-                canvas.restore();
-                let _ = self.gpu.context.flush_submit_and_sync_cpu();
-                ms = ms.min(start.elapsed().as_secs_f64() * 1000.0);
-            }
-            let Some(node) = self.scene.node(slot) else { continue };
-            let effects: Vec<String> = node.effects.iter().map(|e| format!("{}:{}", e.kind, e.radius)).collect();
-            out += &format!(
-                "{}{} {} {:.1}ms {:?} mask={:?} blend={:?} {} fills={} outlines={} hidden={} bounds={:?}\n",
-                "  ".repeat(depth),
-                node.id,
-                node.type_name,
-                ms,
-                node.size,
-                node.mask,
-                node.blend,
-                effects.join(","),
-                node.visible_fills().count(),
-                node.fill_geometry.len(),
-                node.hidden,
-                node.bounds
-            );
-            if ms > 0.5 && depth < 12 {
-                for &child in node.children.iter().rev() {
-                    stack.push((child, depth + 1));
-                }
-            }
-        }
-        out
+        "* or *draft, #images or #compact".into()
     }
 
     /// What the window shows now, but for what Figma draws over it: the
@@ -12651,7 +12276,6 @@ impl Painter {
         self.pictures.clear();
         self.thumbs.clear();
         self.clear_rasters();
-        self.kit.forget_patterns(None);
         let mut target = self.gpu.surface(width as i32, height as i32, 1)?;
         self.compose(&mut target, &view);
         let info = ImageInfo::new((width as i32, height as i32), ColorType::RGBA8888, AlphaType::Unpremul, None);
@@ -12664,23 +12288,7 @@ impl Painter {
 
     /// The nodes under `point`, the topmost at each level
     fn hit(&self, point: (f32, f32)) -> Vec<String> {
-        if let Some(tree) = &self.tree {
-            return tree.hit(point);
-        }
-        let mut path = Vec::new();
-        let mut level: Vec<usize> = self.scene.roots.clone();
-        loop {
-            let found = level.iter().rev().copied().find(|&slot| {
-                self.scene.node(slot).is_some_and(|node| !node.hidden && node.bounds.is_some_and(|bounds| { let (x, y) = point; x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom }))
-            });
-            let Some(slot) = found else {
-                break;
-            };
-            let node = self.scene.node(slot).unwrap();
-            path.push(node.id.clone());
-            level = node.children.clone();
-        }
-        path
+        self.tree.as_ref().map_or_else(Vec::new, |tree| tree.hit(point))
     }
 
     /// Draws each view `spec` gives, `;` between them, each
@@ -12898,7 +12506,7 @@ impl Painter {
                     let u = &self.units[*unit];
                     let id = match (&u.place, &self.tree) {
                         (Some(place), Some(tree)) => tree.census(place.id),
-                        _ => self.scene.node(u.slot).map(|node| format!("{} {}", node.id, node.type_name)).unwrap_or_default(),
+                        _ => String::new(),
                     };
                     format!("{{\"ms\":{:.2},\"made\":{made},\"node\":\"{id}\",\"px\":\"{}x{}\",\"alone\":{}}}", ms(*took), (u.bounds.width() * px) as i32, (u.bounds.height() * px) as i32, u.alone)
                 })

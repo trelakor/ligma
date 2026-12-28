@@ -2767,14 +2767,13 @@ struct Pair {
     native: Offscreen,
 }
 
-/// Renders node `id` through Figma and natively, at up to `side` pixels
-/// on its longer side
-/// At `scale`, or so its longest side is `side` pixels
+/// Renders node `id` through Figma and natively, at `scale`, or so its
+/// longest side is `side` pixels
 fn render_pair(ctx: &Ctx, webview: &Webview, id: &str, side: f64, scale: Option<f64>) -> Result<Pair, String> {
     let info = eval_value(
         webview,
         &format!(
-            "(() => {{ const n = figma.getNodeById({}); const b = n?.absoluteRenderBounds ?? n?.absoluteBoundingBox; return b ? [b.x, b.y, b.width, b.height, n.type, !!n.effects?.some((e) => e.type === 'BACKGROUND_BLUR' && e.visible !== false)] : null }})()",
+            "(() => {{ const n = figma.getNodeById({}); const b = n?.absoluteRenderBounds ?? n?.absoluteBoundingBox; return b ? [b.x, b.y, b.width, b.height, n.type] : null }})()",
             serde_json::to_string(id).unwrap()
         ),
     );
@@ -2782,9 +2781,6 @@ fn render_pair(ctx: &Ctx, webview: &Webview, id: &str, side: f64, scale: Option<
     let longest = info[2].as_f64().unwrap_or(1.0).max(info[3].as_f64().unwrap_or(1.0));
     let scale = scale.unwrap_or((side / longest).min(2.0));
     let (figma, bounds) = fetch_render(webview, id, scale)?;
-    // Figma's export of a node that blurs what's behind it has what's
-    // behind it in it
-    let backdrop = info[5].as_bool().unwrap_or(false);
     let (width, height) = figma.dimensions();
     // Figma's export starts at the render bounds and rounds its size up, so
     // it covers a little more than them, at exactly `scale`
@@ -2793,7 +2789,7 @@ fn render_pair(ctx: &Ctx, webview: &Webview, id: &str, side: f64, scale: Option<
     let mut drawn = None;
     for _ in 0..30 {
         let (send, receive) = mpsc::channel();
-        let _ = ctx.messages.send(Msg::Offscreen { id: id.to_string(), bounds, width, height, backdrop, reply: send });
+        let _ = ctx.messages.send(Msg::Offscreen { bounds, width, height, reply: send });
         drawn = receive.recv_timeout(Duration::from_secs(60)).ok().flatten();
         if drawn.as_ref().is_none_or(|drawn| drawn.waiting == 0) {
             break;
@@ -2816,7 +2812,7 @@ fn compare_node(ctx: &Ctx, id: &str) -> Result<PathBuf, String> {
     let pair = render_pair(ctx, &webview, id, 1600.0, scale)?;
     let (width, height) = pair.figma.dimensions();
     let dir = report_dir(ctx, &format!("compare-{}", id.replace([':', ';'], "-")))?;
-    let (matched, mean_error, diff) = compare(pair.figma.as_raw(), &pair.native.pixels, width, height, pair.native.under);
+    let (matched, mean_error, diff) = compare(pair.figma.as_raw(), &pair.native.pixels, width, height);
     let _ = pair.figma.save(dir.join("figma.png"));
     if let Some(native) = image::RgbaImage::from_raw(width, height, pair.native.pixels) {
         let _ = native.save(dir.join("native.png"));
@@ -2831,7 +2827,6 @@ fn compare_node(ctx: &Ctx, id: &str) -> Result<PathBuf, String> {
         "height": height,
         "matched": matched,
         "meanError": mean_error,
-        "approximateReason": pair.native.approximate_reason,
     });
     std::fs::write(dir.join("report.json"), serde_json::to_string_pretty(&report).unwrap()).map_err(|error| error.to_string())?;
     Ok(dir)
@@ -2925,10 +2920,10 @@ pub fn action(action: &str) -> Result<String, String> {
         }
         _ if action.starts_with("profile:") => {
             let parts: Vec<&str> = action["profile:".len()..].split(',').collect();
-            let [id, x, y, px, ss] = parts[..] else { return Err("profile:id,x,y,px,ss".into()) };
+            let [what, x, y, px, ..] = parts[..] else { return Err("profile:what,x,y,px".into()) };
             let num = |v: &str| v.parse::<f32>().map_err(|e| e.to_string());
             let (send, receive) = mpsc::channel();
-            let _ = ctx.messages.send(Msg::Profile { id: id.to_string(), x: num(x)?, y: num(y)?, px: num(px)?, ss: num(ss)? as i32, reply: send });
+            let _ = ctx.messages.send(Msg::Profile { what: what.to_string(), x: num(x)?, y: num(y)?, px: num(px)?, reply: send });
             receive.recv_timeout(Duration::from_secs(120)).map_err(|_| "the renderer didn't answer".to_string())
         }
         _ if action.starts_with("shown:") => {
@@ -3187,8 +3182,8 @@ fn audit(ctx: &Ctx, spec: &str) -> Result<Value, String> {
 const TOLERANCE: i32 = 16;
 
 /// Share of matching pixels, mean error per channel, and a difference image.
-/// With `covered`, only pixels `a` covers count, left white in the image
-fn compare(a: &[u8], b: &[u8], width: u32, height: u32, covered: bool) -> (f64, f64, Vec<u8>) {
+/// Only pixels `a` covers count, left white in the image
+fn compare(a: &[u8], b: &[u8], width: u32, height: u32) -> (f64, f64, Vec<u8>) {
     let pixels = (width * height) as usize;
     let mut counted = 0usize;
     let mut matched = 0usize;
@@ -3200,7 +3195,7 @@ fn compare(a: &[u8], b: &[u8], width: u32, height: u32, covered: bool) -> (f64, 
         [0, 1, 2].map(|c| (p[i + c] as i32 * alpha + 255 * (255 - alpha)) / 255)
     };
     for i in (0..pixels * 4).step_by(4) {
-        if covered && a[i + 3] < 255 {
+        if a[i + 3] < 255 {
             diff.extend_from_slice(&[255, 255, 255, 255]);
             continue;
         }

@@ -23,9 +23,8 @@ use skia_safe::{
 };
 
 use super::adjust::Adjust;
-use super::draw::{self, Counts, Img, Kit, MAX_SIGMA};
+use super::draw::{self, Counts, Img, Kit, Rgba, MAX_SIGMA};
 use super::rt::{self, Forest, IdMap, MaskOpType, Mix, Node, Op, PaintType, Schema};
-use super::scene::Rgba;
 use super::spatial;
 use super::vello_blur::GlassLook;
 
@@ -1054,7 +1053,7 @@ pub struct Tree {
     /// Outlines halfway under borders, by those of the shape and border,
     /// whether that's outside and their scale, see `Drawer::bordered`
     rings: Mutex<HashMap<(u64, u64, bool, i32), Option<rt::Outline>>>,
-    /// Figma's noise octaves, see `scene::Begin`
+    /// Figma's noise octaves, see `OCTAVES` in run.rs
     pub octaves: Vec<f32>,
     /// Those of each other seed noise and grain have, as the page worked
     /// them out, see `octaves_of`
@@ -1199,7 +1198,7 @@ impl Tree {
         let known = if seed == 0 { Some(&self.octaves) } else { self.seeded.get(&seed) };
         match known.filter(|octaves| octaves.len() >= 36) {
             Some(octaves) => std::array::from_fn(|i| octaves[i]),
-            None => super::scene::noise_octaves(seed),
+            None => draw::noise_octaves(seed),
         }
     }
 
@@ -2672,12 +2671,10 @@ pub struct Drawer<'a> {
     pub missing_images: Vec<(String, f64)>,
     pub sharper_images: Vec<(String, f64)>,
     pub used_images: Vec<(String, f64)>,
-    pub approximate_reason: Option<String>,
     pub aa: bool,
     /// Edges aren't smoothed, though all else is as it would be
     hard: bool,
     pub draft: bool,
-    pub tint: bool,
     /// Draws what casts a silhouette: every paint solid wherever it's at
     /// all, an image's texels before they're smoothed, as Figma casts
     /// shadows
@@ -2760,11 +2757,9 @@ impl<'a> Drawer<'a> {
             missing_images: Vec::new(),
             sharper_images: Vec::new(),
             used_images: Vec::new(),
-            approximate_reason: None,
             aa: true,
             hard: false,
             draft: false,
-            tint: false,
             cast: false,
             lit: false,
             whole: false,
@@ -2868,13 +2863,6 @@ impl<'a> Drawer<'a> {
         path
     }
 
-    fn approximate(&mut self, reason: &str) {
-        self.counts.approximate += 1;
-        if self.approximate_reason.is_none() {
-            self.approximate_reason = Some(reason.to_string());
-        }
-    }
-
     pub fn draw(&mut self, id: u32) {
         if self.depth >= DEPTH {
             return;
@@ -2888,14 +2876,12 @@ impl<'a> Drawer<'a> {
         };
         let device = self.device_scale();
         if bounds.width().max(bounds.height()) * device < if self.draft { 2.0 } else { small(0).max(0.5) } {
-            self.counts.skipped += 1;
             return;
         }
         let within = self.within;
         if let Some(inside) = within {
             let m = self.canvas.local_to_device_as_3x3();
             if !Rect::intersects2(&m.map_rect(bounds).0, &inside) {
-                self.counts.skipped += 1;
                 return;
             }
             // What moves or repeats what's in it shows it outside where it
@@ -3123,7 +3109,7 @@ impl<'a> Drawer<'a> {
             Op::CustomEffect | Op::CustomEffectFill | Op::Glass => {
                 // Drawn without the effect until it's run, or where it can't
                 // be, as Figma would if it couldn't run it
-                self.approximate("custom effect");
+                self.counts.approximate += 1;
                 for child in node.child.into_iter().chain(node.children.iter().copied()) {
                     self.draw(child);
                 }
@@ -3777,7 +3763,7 @@ impl<'a> Drawer<'a> {
             MaskOpType::InnerShadow => self.shadow_inside(node, alpha, color, bounds, true),
             _ => {
                 if matches!(op, MaskOpType::Unknown(_)) {
-                    self.approximate("mask");
+                    self.counts.approximate += 1;
                 }
                 // A mask that's an opaque shape is a clip, where that comes
                 // out the same: clipped with smoothed edges, each shape
@@ -3962,7 +3948,7 @@ impl<'a> Drawer<'a> {
             }
             PaintType::Image | PaintType::Video => {
                 if kind == PaintType::Video {
-                    self.approximate("video");
+                    self.counts.approximate += 1;
                 }
                 let Some(shader) = self.image(paint, w, h) else { return };
                 out.set_shader(shader);
@@ -3984,7 +3970,7 @@ impl<'a> Drawer<'a> {
                 out.set_alpha_f(opacity);
             }
             _ => {
-                self.approximate("emoji paint");
+                self.counts.approximate += 1;
                 return;
             }
         }
@@ -4245,7 +4231,7 @@ impl<'a> Drawer<'a> {
     /// What's under glass `node`, blurred, bent and lit along its edge
     fn glass(&mut self, node: &Node, bounds: Rect) {
         if self.bent(node, bounds).is_none() {
-            self.approximate("glass");
+            self.counts.approximate += 1;
             let sigma = draw::tent_sigma(finite(node.ext().blur_radius) as f64);
             match sigma > 0.0 {
                 true => self.blur(node, sigma, bounds.with_outset((3.0 * sigma, 3.0 * sigma))),
@@ -4286,7 +4272,6 @@ impl<'a> Drawer<'a> {
         self.sharper_images.append(&mut inner.sharper_images);
         self.used_images.append(&mut inner.used_images);
         self.bigger_images.append(&mut inner.bigger_images);
-        self.approximate_reason = self.approximate_reason.take().or(inner.approximate_reason.take());
         self.counts += inner.counts;
         self.slow |= inner.slow;
         drop(inner);

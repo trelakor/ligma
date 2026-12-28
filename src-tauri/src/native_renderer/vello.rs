@@ -3844,14 +3844,12 @@ impl<'a> Encoder<'a> {
         // A fragment's shown up to twice as big as it's encoded
         let least = if self.retained { 0.25 } else { 0.5 };
         if bounds.width().max(bounds.height()) * self.scale() < least {
-            self.counts.skipped += 1;
             return;
         }
         if !self.retained && !Rect::intersects2(&self.m.map_rect(bounds).0, &Rect::from(self.view)) {
             return;
         }
         if self.within.is_some_and(|within| !Rect::intersects2(&self.m.map_rect(bounds).0, &within)) {
-            self.counts.skipped += 1;
             return;
         }
         // What blends under a perspective, which Skia draws, blends with
@@ -6713,7 +6711,7 @@ mod tests {
     /// A color halfway between two levels is the lower, see-through too
     #[test]
     fn colors_between_levels_are_the_lower() {
-        let packed = |r, a| super::packed(draw::solid_color(super::super::scene::Rgba { r, g: 0.0, b: 0.0, a }, 1.0)).to_le_bytes();
+        let packed = |r, a| super::packed(draw::solid_color(draw::Rgba { r, g: 0.0, b: 0.0, a }, 1.0)).to_le_bytes();
         let halves = [0.1, 0.3, 0.5, 0.7, 0.9];
         assert_eq!(halves.map(|half| packed(half, 1.0)[0]), [25, 76, 127, 178, 229]);
         assert_eq!(halves.map(|half| packed(0.0, half)[3]), [25, 76, 127, 178, 229]);

@@ -3,7 +3,6 @@
 //! to 1), applied to the decoded image before it's drawn, as Figma's
 //! renderer applies them
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -18,18 +17,6 @@ pub struct Adjust {
 }
 
 impl Adjust {
-    pub fn from_filters(filters: &HashMap<String, f64>) -> Self {
-        let get = |name: &str| filters.get(name).copied().unwrap_or(0.0) as f32;
-        Self {
-            exposure: get("exposure"),
-            contrast: get("contrast"),
-            saturation: get("saturation"),
-            temperature: get("temperature"),
-            tint: get("tint"),
-            highlights: get("highlights"),
-            shadows: get("shadows"),
-        }
-    }
 
     /// As Figma sends its renderer them, by the names it gives them there
     pub fn sent(get: impl Fn(&str) -> f32) -> Self {

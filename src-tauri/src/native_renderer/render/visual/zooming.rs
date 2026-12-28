@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use skia_safe::Rect;
 
 use super::super::super::run::fitted;
-use super::super::{Img, Painter, EFFECT, PLACEHOLDER, RENDER};
+use super::super::{Img, Painter, EFFECT, PLACEHOLDER};
 use super::stage::{Till, FETCHES};
 use super::{open, Look, RAN_OUT};
 
@@ -110,7 +110,7 @@ impl Painter {
             if !once.insert(img.image.unique_id()) {
                 continue;
             }
-            if key.starts_with(EFFECT) || key.starts_with(RENDER) {
+            if key.starts_with(EFFECT) {
                 bytes[6] += img.bytes();
             } else if let Some((width, _)) = shown.get(key.as_str()) {
                 let fits = fitted(img.original, *width) as f64 / side as f64;
