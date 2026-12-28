@@ -229,9 +229,6 @@ impl Gpu {
     }
 
     fn call_inner(&mut self, op: &str, args: Json, bytes: Option<&[u8]>) -> Result<Json, Fail> {
-        if std::env::var_os("LIGMA_EFFECT_OPS").is_some() {
-            eprintln!("{op} {}", args.to_string().chars().take(300).collect::<String>());
-        }
         let arg = |index: usize| args.get(index).cloned().unwrap_or(Json::Null);
         match op {
             "log" => {
