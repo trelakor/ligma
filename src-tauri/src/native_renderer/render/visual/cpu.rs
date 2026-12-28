@@ -549,7 +549,7 @@ fn moves() {
 #[test]
 fn frames_are_noted() {
     let mut stats = super::super::super::Stats::default();
-    let mut note = |times: usize| (0..times).for_each(|at| stats.record_frame(1.0, at as f64, 1, 0, 0, 1.0, false));
+    let mut note = |times: usize| (0..times).for_each(|at| stats.record_frame(at as f64, 1, 0, 0, 1.0, false));
     note(200);
     let before = made();
     note(1000);

@@ -2115,7 +2115,7 @@ impl Screen {
         let _span = super::span::span("stats");
         let mut stats = stats().lock().unwrap();
         stats.holes(false);
-        stats.record_frame(encoded.as_secs_f64() * 1000.0, rendered.as_secs_f64() * 1000.0, counts.native, counts.approximate, counts.skipped, view.zoom, snapshot.pending);
+        stats.record_frame(rendered.as_secs_f64() * 1000.0, counts.native, counts.approximate, counts.skipped, view.zoom, snapshot.pending);
     }
 }
 

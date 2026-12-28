@@ -320,9 +320,7 @@ pub struct Stats {
     pub skipped: u32,
     /// Why the first approximate node in view is
     pub approximate_reason: Option<String>,
-    /// Last frame's encoding, and its encoding and rendering until the GPU
-    /// finished, in ms
-    pub encode_ms: f64,
+    /// Last frame's encoding and rendering until the GPU finished, in ms
     pub frame_ms: f64,
     /// Over the last 120 frames
     pub frame_p95: f64,
@@ -379,8 +377,7 @@ pub struct Stats {
 
 impl Stats {
     #[allow(clippy::too_many_arguments)]
-    pub fn record_frame(&mut self, encode_ms: f64, frame_ms: f64, native: u32, approximate: u32, skipped: u32, zoom: f64, pending: bool) {
-        self.encode_ms = encode_ms;
+    pub fn record_frame(&mut self, frame_ms: f64, native: u32, approximate: u32, skipped: u32, zoom: f64, pending: bool) {
         self.frame_ms = frame_ms;
         self.native = native;
         self.approximate = approximate;
