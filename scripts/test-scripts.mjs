@@ -438,6 +438,45 @@ const CHECKS = async () => {
     window.figma.currentPage.selection = [];
     spot.replaceChildren();
   });
+  await check("a 3D model's numbers follow the arrow keys, from what's typed", async () => {
+    const file = new TextEncoder().encode("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+    const header = new TextEncoder().encode(JSON.stringify({ main: "a.obj", files: [["a.obj", file.length]] }));
+    const size = new Uint8Array(4);
+    new DataView(size.buffer).setUint32(0, header.length, true);
+    const packed = new Uint8Array(await new Response(new Blob([size, header, file]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer());
+    const data = { "3d": JSON.stringify({ model: "m", file: "a.obj", rx: 12, hash: "a", size: [100, 100] }), "3d-model": "1", "3d-model-0": btoa(String.fromCharCode(...packed)) };
+    const node = {
+      ...window.__nodes.get("1:3"), id: "9:9", width: 100, height: 100, removed: false, fills: [{ type: "IMAGE", imageHash: "a" }],
+      absoluteTransform: [[1, 0, 0], [0, 1, 0]], absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 100 },
+      getSharedPluginData: (_, key) => data[key] ?? "", setSharedPluginData: (_, key, value) => (data[key] = value),
+    };
+    // Its shaders hold a browser without a GPU up for many seconds. Not for
+    // the rest of the page's life, as an image is still made once it's closed
+    for (const { prototype } of [HTMLCanvasElement, OffscreenCanvas]) {
+      const { getContext } = prototype;
+      prototype.getContext = function (kind, ...rest) { return kind === "webgl2" ? null : getContext.call(this, kind, ...rest); };
+    }
+    window.figma.currentPage.selection = [node];
+    spot.innerHTML = '<div data-secondary-toolbelt="true"><div><button class="c"><svg><path d="M9 6.5.5V15h6V9"/></svg><span>Crop</span></button></div></div>';
+    await until(() => spot.querySelector("[data-ligma-3d-bar]"), "no Edit 3D");
+    spot.querySelector("[data-ligma-3d-bar]").click();
+    await until(() => document.querySelector('[data-ligma-3d="panel"]'), "its editor isn't open");
+    const field = document.querySelector('[data-ligma-3d="panel"] [aria-label="X Rotation (°)"]');
+    const key = (name, more) => field.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true, ...more }));
+    field.focus();
+    const values = [field.value];
+    key("ArrowUp");
+    values.push(field.value);
+    key("ArrowDown", { shiftKey: true });
+    values.push(field.value);
+    field.value = "40";
+    key("ArrowUp");
+    values.push(field.value, field.parentElement.querySelector("[type=range]").value);
+    is(values, ["12°", "13°", "3°", "41°", "41"], "in the field, and what the slider's at");
+    window.figma.currentPage.selection = [];
+    spot.replaceChildren();
+    await until(() => !document.querySelector('[data-ligma-3d="panel"]'), "its editor's still open");
+  });
   await check("Pencil's panel has the lasso's looks while that's picked, and no longer", async () => {
     const item = (name) => `<div role="menuitemradio" tabindex="0"><span><svg data-fpl-icon-size="24"></svg></span><div>${name}</div></div>`;
     spot.innerHTML = `<div><div role="group"><button data-testid="Pencil-tool" aria-pressed="false"><svg></svg></button><button data-testid="PenTools-chevron" id="creation"></button></div></div>

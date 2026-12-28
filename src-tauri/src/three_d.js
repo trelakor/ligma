@@ -5200,7 +5200,10 @@
       number.addEventListener("keydown", (event) => {
         if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
         event.preventDefault();
-        set(valueOf(control) + (event.key === "ArrowUp" ? 1 : -1) * (event.shiftKey ? 10 : 1) * step);
+        const typed = parseFloat(number.value);
+        set((Number.isFinite(typed) ? typed : valueOf(control)) + (event.key === "ArrowUp" ? 1 : -1) * (event.shiftKey ? 10 : 1) * step);
+        // `syncControls` leaves the one being typed in alone
+        number.value = numberText(control, valueOf(control));
       });
       // The label scrubs the value, as After Effects' and Figma's do
       label.addEventListener("pointerdown", (event) => {
@@ -5832,6 +5835,7 @@
     Object.assign(current.ring.style, { left: `${cx - radius}px`, top: `${cy - radius}px`, width: `${radius * 2}px`, height: `${radius * 2}px` });
   };
 
+  const numberText = (control, value) => `${control.step && control.step < 1 ? (+value).toFixed(2) : value}${control.unit}`;
   const syncControls = () => {
     if (!edit) return;
     placeLamp(edit);
@@ -5863,7 +5867,7 @@
         continue;
       }
       if (+range.value !== value) range.value = value;
-      if (document.activeElement !== number) number.value = `${control.step && control.step < 1 ? (+value).toFixed(2) : value}${control.unit}`;
+      if (document.activeElement !== number) number.value = numberText(control, value);
     }
   };
 
