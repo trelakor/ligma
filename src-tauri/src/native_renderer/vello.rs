@@ -927,6 +927,7 @@ impl Vello {
         }
         if let Some(old) = self.pictures.remove(&at) {
             self.renderer.override_image(&old.data, None);
+            let_go_aside(old.texture);
         }
         let (backend, origin) = skia_safe::gpu::images::get_backend_texture_from_image(&img.image, false)?;
         let info = backend.d3d_texture_resource_info()?;
@@ -1080,8 +1081,8 @@ impl Vello {
         self.parts.retain(|_, parts| {
             parts.retain(|part| {
                 let kept = part.view + PART_VIEWS >= views;
-                if !kept {
-                    renderer.override_image(&part.data, None);
+                if let Some(gone) = (!kept).then(|| renderer.override_image(&part.data, None)).flatten() {
+                    let_go_aside(gone.texture);
                 }
                 kept
             });
@@ -1157,6 +1158,7 @@ impl Vello {
         for key in gone {
             if let Some(picture) = self.pictures.remove(&key) {
                 self.renderer.override_image(&picture.data, None);
+                let_go_aside(picture.texture);
             }
         }
     }
@@ -6431,6 +6433,32 @@ const CROP_GRID: f64 = 64.0;
 
 /// Part of an image past which it's put in Vello's atlas whole
 pub const CROP_WORTH: f64 = 0.75;
+
+/// Lets go of `texture` on a thread of its own, one after another, as this may
+/// be all that's left of a photo by now, and the driver takes up to a
+/// millisecond to free one, dozens at a time as photos past their room go. As
+/// long again passes before the next, for others the driver has wait meanwhile
+fn let_go_aside(texture: wgpu::Texture) {
+    fn let_go(texture: wgpu::Texture) {
+        let began = std::time::Instant::now();
+        drop(texture);
+        std::thread::sleep(began.elapsed().min(std::time::Duration::from_millis(5)));
+        #[cfg(test)]
+        LET_GO_ASIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    static GONE: std::sync::OnceLock<Option<std::sync::mpsc::Sender<wgpu::Texture>>> = std::sync::OnceLock::new();
+    let gone = GONE.get_or_init(|| {
+        let (gone, textures) = std::sync::mpsc::channel::<wgpu::Texture>();
+        std::thread::Builder::new().name("ligma textures".into()).spawn(move || textures.into_iter().for_each(let_go)).ok().map(|_| gone)
+    });
+    if let Some(gone) = gone {
+        let _ = gone.send(texture);
+    }
+}
+
+/// In tests, how many were
+#[cfg(test)]
+pub static LET_GO_ASIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Views a part of an image no view's drawn is kept for, see `Vello::part`
 const PART_VIEWS: u64 = 4;

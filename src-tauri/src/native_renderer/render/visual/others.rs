@@ -431,6 +431,30 @@ fn photos_past_the_room_go_a_few_at_a_time() {
     }
 }
 
+/// What's left of those let go of in Vello isn't freed on the render thread,
+/// as the driver took up to a millisecond for each
+#[test]
+fn photos_past_the_room_are_freed_aside() {
+    let test = "others::photos_past_the_room_are_freed_aside";
+    super::close();
+    let mut cards = Cards::new();
+    let group = cards.group(400, 0, GRAY, 0);
+    cards.show(&[group]);
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    let _budget = super::memory::Budget::of(128 << 20);
+    let aside = &super::super::super::vello::LET_GO_ASIDE;
+    aside.store(0, Ordering::Relaxed);
+    // Zoomed in, so most are drawn a part at a time
+    let look = Look::new(-10.0, -10.0, 8.0, (1600, 1000));
+    stage.tab("others").send(&cards.page.whole(), |header| look.put(header));
+    stage.still();
+    let freed = aside.load(Ordering::Relaxed);
+    println!("{test}: {freed} freed aside");
+    if freed < 450 {
+        fail(test, &[], &format!("{freed} photos were freed aside"));
+    }
+}
+
 /// More photos than fit Vello's atlas are drawn as fine as the view asks for at
 /// rest, a part of it at a time, as where there's room for them all. Those
 /// that never fit are left coarser, with nothing drawn for them again
