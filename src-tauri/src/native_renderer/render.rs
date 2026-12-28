@@ -2671,6 +2671,9 @@ pub struct Painter {
     vello_in_view: HashMap<String, (f32, Instant)>,
     /// Whether there was more to draw as it last looked
     unfinished: bool,
+    /// When all of what came last was first drawn, which on a slow computer
+    /// can be long after it came
+    all_drawn: Instant,
     /// Units encoded for Vello, by unit and level, see `Encoded`
     fragments: IdMap<(usize, i32), Encoded>,
     /// When fragments unused for `FRAGMENTS_KEPT` were last let go
@@ -3083,6 +3086,7 @@ impl Painter {
             vello_shown_before: HashMap::new(),
             vello_in_view: HashMap::new(),
             unfinished: false,
+            all_drawn: Instant::now(),
             fragments: Default::default(),
             swept: Instant::now(),
             gpu,
@@ -3548,6 +3552,9 @@ impl Painter {
                 next = Some(next.map_or(UNCHECKED_LOOK, |next| next.min(UNCHECKED_LOOK)));
             }
             self.unfinished = next.is_some() && !(self.only_unseen && self.drawn_tiles.is_empty());
+            if !self.unfinished && self.all_drawn < self.moved.max(self.came) {
+                self.all_drawn = Instant::now();
+            }
             // With nothing more to draw at once, or more changes to take in
             // first, the whole view Vello drew last is shown once it's drawn
             if (next != Some(Duration::ZERO) || enough) && self.unchecked.is_some() && !self.unchecked_busy() {
@@ -3614,7 +3621,7 @@ impl Painter {
             // time is free the next. How much is free takes 80 ms to add up in
             // a big file, asking for it under one with nothing to give, and
             // what the process takes doesn't tell, as the driver keeps more
-            if !self.unfinished && self.moved.elapsed().min(self.came.elapsed()).min(self.heaps_seen.0.elapsed()) > FREE_AFTER {
+            if !self.unfinished && self.moved.elapsed().min(self.came.elapsed()).min(self.all_drawn.elapsed()).min(self.heaps_seen.0.elapsed()) > FREE_AFTER {
                 let (seen, stirred) = self.heaps_seen;
                 let stirs = stirs();
                 let stopped = STOPPED.swap(false, std::sync::atomic::Ordering::Relaxed);

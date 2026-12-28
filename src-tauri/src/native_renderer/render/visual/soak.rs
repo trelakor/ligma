@@ -118,7 +118,7 @@ impl Painter {
 
     /// As if nothing had come for `by` longer, for what waits for that
     pub(in crate::native_renderer::render) fn later(&mut self, by: Duration) {
-        let mut stamps = vec![&mut self.drawn, &mut self.moved, &mut self.came, &mut self.heaps_seen.0, &mut self.edited, &mut self.fitted, &mut self.cleaned, &mut self.swept, &mut self.image_came_at, &mut self.far_redrawn, &mut self.levels_redrawn, &mut self.zoom.1];
+        let mut stamps = vec![&mut self.drawn, &mut self.moved, &mut self.came, &mut self.all_drawn, &mut self.heaps_seen.0, &mut self.edited, &mut self.fitted, &mut self.cleaned, &mut self.swept, &mut self.image_came_at, &mut self.far_redrawn, &mut self.levels_redrawn, &mut self.zoom.1];
         stamps.extend(self.needed.values_mut().map(|(_, at)| at));
         stamps.extend(self.grown.values_mut().chain(self.shrunk.values_mut()));
         stamps.extend(self.effect_images.values_mut().map(|on| &mut on.at));

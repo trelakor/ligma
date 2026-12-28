@@ -22,7 +22,7 @@ use super::super::super::run;
 use super::super::super::stats;
 use super::super::super::tree::{Frame, Tree};
 use super::super::super::vello::{gpus, luid, queue_of, Encoder, Paths, HELD};
-use super::super::{Gpu, EFFECTS_RUN, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, INPUTS_HELD, LATER_HELD, LEVELS_DRAWN, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
+use super::super::{Gpu, EFFECTS_RUN, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, INPUTS_HELD, LATER_HELD, LEVELS_DRAWN, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE, VELLO_PACE};
 use super::page::{Fields, Page};
 use super::stage::{Till, BUSY, DECODED};
 use super::{check, data, fail, near, open, within, Allow, Fixture, Look, Set, SAMPLED};
@@ -2160,6 +2160,26 @@ fn heap_not_given_back_on_again() {
     println!("{test}: asked for {off} times once off, and {on} once on again");
     assert!(off > 0, "{test}: never asked for once off");
     assert_eq!(on, 0, "{test}: asked for as it draws again");
+}
+
+/// Nor as a slow computer's just drawn it, as long after it came as it's else
+/// left at rest for, with the view as likely as not moved next
+#[test]
+fn heap_not_given_back_just_drawn() {
+    let test = "memory::heap_not_given_back_just_drawn";
+    super::close();
+    open("scenes/dense", true, |open| {
+        let _skipped = Set::to(&super::super::SKIPPED_IN_TEST, usize::MAX);
+        let _slow = Set::to(&VELLO_PACE, 250);
+        let stage = open.start(Look { size: (1600, 1000), ..super::scenes::first("dense") });
+        stage.later(Duration::from_secs(31));
+        stage.still();
+        let before = super::super::ASKED.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        let asked = super::super::ASKED.load(Ordering::SeqCst) - before;
+        println!("{test}: asked for {asked} times once drawn");
+        assert_eq!(asked, 0, "{test}: asked for just as it's drawn");
+    });
 }
 
 /// Asleep, the lines paths are simplified to are in a few blocks rather than
