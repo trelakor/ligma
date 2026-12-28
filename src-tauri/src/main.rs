@@ -446,6 +446,7 @@ fn main() {
             // Before settings::load writes the settings file on first launch
             whats_new::init(app.handle());
             let settings = settings::load(app.handle());
+            native_renderer::open_gpu_ahead(&settings);
             appearance::init(app.handle(), &settings);
             app_icon::init(app.handle(), &settings);
             #[cfg(target_os = "linux")]

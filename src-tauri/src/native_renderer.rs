@@ -249,6 +249,17 @@ pub fn init(app: &AppHandle, settings: &Settings) {
     }
 }
 
+/// Opens the GPU for `init`, if it's to start the renderer, while the window
+/// and its webviews are made, which it takes about as long as
+pub fn open_gpu_ahead(settings: &Settings) {
+    #[cfg(windows)]
+    if enabled(settings) {
+        run::open_gpu_ahead();
+    }
+    #[cfg(not(windows))]
+    let _ = settings;
+}
+
 /// Call as Ligma quits
 #[cfg(windows)]
 pub fn quit() {

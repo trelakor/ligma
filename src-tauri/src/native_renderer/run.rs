@@ -1097,7 +1097,22 @@ fn restart_lost(app: &AppHandle) {
 const RESTARTS: usize = 3;
 const RESTARTS_IN: Duration = Duration::from_secs(300);
 
+/// The GPU as it's opened before there's a window, for the first `open`
+static AHEAD: Mutex<Option<std::thread::JoinHandle<Result<Device, String>>>> = Mutex::new(None);
+
+pub fn open_gpu_ahead() {
+    *AHEAD.lock().unwrap() = std::thread::Builder::new().name("native-gpu-open".into()).spawn(Device::open).ok();
+}
+
+/// The GPU opened ahead, or opened now if it wasn't or that's been taken
+fn gpu(opening: Option<std::thread::JoinHandle<Result<Device, String>>>) -> Result<Device, String> {
+    opening.and_then(|opening| opening.join().ok()).unwrap_or_else(Device::open)
+}
+
 fn open(app: &AppHandle) -> Result<(), String> {
+    // Taken whether or not it's used, as a GPU that's removed is there till
+    // all have let go of it
+    let opening = AHEAD.lock().unwrap().take();
     if CTX.lock().unwrap().is_some() || !super::on() {
         return Ok(());
     }
@@ -1143,7 +1158,7 @@ fn open(app: &AppHandle) -> Result<(), String> {
 
     // Skia's GPU objects stay on the thread that made them: the render
     // thread draws, the present thread shows what it has drawn
-    let device = Device::open();
+    let device = gpu(opening);
     let code: super::effects::Fetch = {
         let ctx = ctx.clone();
         Box::new(move |id, tab| effect_code(&ctx, id, tab))
