@@ -10904,7 +10904,7 @@ impl Painter {
     /// texels for each, and images take the texels at just where Figma does in
     /// each pixel
     fn level(&self, unit: &Unit, px: f32, exact: bool) -> i32 {
-        let placed = || self.tree.as_ref().is_some_and(|tree| tree.draws_patterns(unit.place.id) || tree.draws_images(unit.place.id));
+        let placed = || self.tree.as_ref().is_some_and(|tree| tree.draws_patterns(unit.place.id) || tree.draws_images(unit.place.id) || tree.draws_glass(unit.place.id));
         if exact && (unit.custom || px > SUPERSAMPLE_UNTIL || placed()) {
             exact_level(px)
         } else {

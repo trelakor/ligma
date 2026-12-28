@@ -457,6 +457,8 @@ pub(super) struct Info {
     pub images: bool,
     /// Has a pattern fill
     patterns: bool,
+    /// Has glass
+    glass: bool,
     /// Has a plane drawn with a perspective
     perspective: bool,
     /// A plane under it drawn with a perspective blends with what's drawn
@@ -1554,6 +1556,11 @@ impl Tree {
         self.info(id).patterns
     }
 
+    /// Whether node `id` draws glass
+    pub(super) fn draws_glass(&self, id: u32) -> bool {
+        self.info(id).glass
+    }
+
     /// Whether node `id` draws an image, video or shader fill, or may
     pub(super) fn draws_images(&self, id: u32) -> bool {
         let info = self.info(id);
@@ -1585,7 +1592,7 @@ impl Tree {
         if let Some(info) = self.info.read().unwrap().get(&id).filter(|info| info.cut.is_none_or(|at| depth >= at)) {
             return *info;
         }
-        let none = Info { bounds: None, reach: None, count: 1, points: 0, blends: false, on_page: false, custom: false, spreads: false, images: false, patterns: false, perspective: false, seeps: false, alone: false, cut: None };
+        let none = Info { bounds: None, reach: None, count: 1, points: 0, blends: false, on_page: false, custom: false, spreads: false, images: false, patterns: false, glass: false, perspective: false, seeps: false, alone: false, cut: None };
         let Some(node) = self.forest.get(id).cloned() else {
             return none;
         };
@@ -1619,6 +1626,7 @@ impl Tree {
         let image = |paint: &std::sync::Arc<rt::Paint>| matches!(paint.kind, Some(PaintType::Image | PaintType::Video | PaintType::CustomEffect));
         let painted = |by: &dyn Fn(&std::sync::Arc<rt::Paint>) -> bool| node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).any(|g| g.paints.iter().any(by));
         info.images = below.iter().any(|info| info.images) || painted(&image);
+        info.glass = below.iter().any(|info| info.glass) || node.op == Op::Glass;
         info.patterns = below.iter().any(|info| info.patterns) || painted(&|paint| paint.kind == Some(PaintType::Pattern));
         let children_bounds = || below.iter().map(|info| info.bounds).fold(None, union);
         let children_reach = || below.iter().map(|info| info.reach).fold(None, union);
@@ -4323,7 +4331,7 @@ impl<'a> Drawer<'a> {
 
     /// What's under glass `node`, blurred, bent and lit along its edge
     fn glass(&mut self, node: &Node, bounds: Rect) {
-        if self.bent(node, bounds).is_none() {
+        if self.bent(node, bounds).is_none() && self.bent_as_filter(node, bounds).is_none() {
             self.counts.approximate += 1;
             let sigma = draw::tent_sigma(finite(node.ext().blur_radius) as f64);
             match sigma > 0.0 {
@@ -4384,7 +4392,7 @@ impl<'a> Drawer<'a> {
             true => Some(node.ext().fill_index.or(masked)?),
             false => None,
         };
-        let effect = self.kit.glass(shape.is_none().then(|| look.even() && look.smoothings[0] <= 0.0))?;
+        let effect = self.kit.glass(shape.is_none().then(|| look.even() && look.smoothings[0] <= 0.0), false)?;
         let sigma = draw::tent_sigma(finite(node.ext().blur_radius) as f64);
         let space = Self::effect_space(node);
         let back = space.invert()?;
@@ -4416,42 +4424,11 @@ impl<'a> Drawer<'a> {
             }
         }
 
-        // One turned in three dimensions Figma lights as it is flat
-        let shown = if self.lens.is_some() { space } else { Matrix::concat(&self.ctm(), &space) };
-        let light = node.ext().light_angle.filter(|angle| angle.is_finite()).unwrap_or(0.0).to_radians() - shown.skew_y().atan2(shown.scale_x()) + std::f32::consts::FRAC_PI_2;
-        let values = |m: &Matrix| {
-            let mut values = [0.0f32; 9];
-            m.get_9(&mut values);
-            values
-        };
-        // Column by column, as shaders have them
-        let columns = |m: &Matrix| {
-            let v = values(m);
-            [v[0], v[3], v[6], v[1], v[4], v[7], v[2], v[5], v[8]]
-        };
-        let to_layer = values(&back);
+        let uniforms = self.glass_uniforms(node, &look, &space, &back, &m, &from_screen);
         let mut data = vec![0u8; effect.uniform_size()];
-        let uniforms: [(&str, &[f32]); 16] = [
-            ("to_layer", &[to_layer[0], to_layer[3], to_layer[1], to_layer[4]]),
-            ("to_layer_at", &[to_layer[2] - look.half_size[0], to_layer[5] - look.half_size[1]]),
-            ("half_size", &look.half_size),
-            ("radii", &look.radii),
-            ("smoothings", &look.smoothings),
-            ("light", &[light.cos(), light.sin()]),
-            ("strength", &[look.strength]),
-            ("splay", &[look.splay]),
-            ("far", &[look.distance]),
-            ("intensity", &[look.intensity]),
-            ("bevel", &[look.bevel]),
-            ("dispersion", &[look.dispersion]),
-            ("even", &[look.even() as u8 as f32]),
-            ("alone", &[self.page.is_none() as u8 as f32]),
-            ("to_screen", &columns(&m)),
-            ("from_screen", &columns(&from_screen)),
-        ];
-        for (name, values) in uniforms {
+        for (name, values) in &uniforms {
             // One the shader has no use for isn't there
-            let Some(uniform) = effect.uniforms().iter().find(|uniform| uniform.name() == name) else { continue };
+            let Some(uniform) = effect.uniforms().iter().find(|uniform| uniform.name() == *name) else { continue };
             for (i, value) in values.iter().enumerate() {
                 data.get_mut(uniform.offset() + 4 * i..uniform.offset() + 4 * i + 4)?.copy_from_slice(&value.to_le_bytes());
             }
@@ -4464,6 +4441,118 @@ impl<'a> Drawer<'a> {
         self.canvas.draw_rect(bounds.with_outset((pixel, pixel)), &paint);
         super::emit::fill_rect(self.canvas, &bounds, Color4f::new(0.5, 0.5, 0.5, 1.0));
         Some(())
+    }
+
+    /// `bent` where what's drawn is recorded, which has no images of what's
+    /// under it: as a filter of that, for the pixels it's to be drawn at. One
+    /// of another shape is only blurred, as a filter takes just the one thing,
+    /// and only in perspective, where Skia leaves holes in `blur`'s
+    fn bent_as_filter(&mut self, node: &Node, bounds: Rect) -> Option<()> {
+        let shaped = glass_shaped(node);
+        self.phase.filter(|_| self.patterns == 0 && (!shaped || self.lens.is_some()))?;
+        if shaped {
+            self.approximate("glass");
+        }
+        let look = GlassLook::of(node);
+        let effect = self.kit.glass(Some(look.even() && look.smoothings[0] <= 0.0), true)?.clone();
+        let space = Self::effect_space(node);
+        // From the plane it's in to the samples it's drawn at, the first of a
+        // pixel at 0. Each of the pixels has the one color, and sees what's
+        // under it as sharp as it's shown
+        let phase = self.phase.filter(|_| !self.aa).unwrap_or_default();
+        self.phased |= !self.aa;
+        let a_pixel = if self.aa { 1.0 } else { draw::SAMPLES };
+        let mut placed = Matrix::scale((self.px, self.px));
+        placed.post_translate((-phase.0, -phase.1));
+        let plane = self.canvas.local_to_device_as_3x3();
+        let to_pixels = Matrix::concat(&placed, &plane);
+        placed.post_scale((a_pixel, a_pixel), None);
+        let to_samples = Matrix::concat(&placed, &plane);
+        let stretch = space.scale_x().hypot(space.skew_y()).max(space.skew_x().hypot(space.scale_y())) * self.device_scale();
+        let sigma = draw::tent_sigma(finite(node.ext().blur_radius) as f64) * self.px;
+        // Turned, it's blurred less the way it's narrower
+        let near = self.ctm();
+        let sigmas = (sigma * near.scale_x().hypot(near.skew_x()), sigma * near.scale_y().hypot(near.skew_y()));
+        let reach = look.distance * look.intensity.abs().max(1.0) * (1.0 + look.dispersion) * stretch;
+        let mut builder = skia_safe::runtime_effect::RuntimeShaderBuilder::new(effect.clone());
+        for (name, values) in self.glass_uniforms(node, &look, &space, &space.invert()?, &to_pixels, &to_pixels.invert()?) {
+            if effect.find_uniform(name).is_some() {
+                builder.set_uniform_float(name, &values).ok()?;
+            }
+        }
+        let mut under = None;
+        if !self.aa {
+            // All of a pixel's samples, as two of these are between their
+            // middles both ways
+            let every_other = skia_safe::runtime_effect::RuntimeShaderBuilder::new(self.kit.every_other.clone()?);
+            let some = image_filters::runtime_shader_with_options(&every_other, 1.0, "content", None, false)?;
+            under = Some(image_filters::matrix_transform(&Matrix::scale((1.0 / a_pixel, 1.0 / a_pixel)), SamplingOptions::new(FilterMode::Linear, MipmapMode::None), some)?);
+        }
+        if sigma > 0.0 {
+            let widest = sigmas.0.max(sigmas.1);
+            let blurred = if widest <= draw::MAX_SIGMA { image_filters::blur(sigmas, TileMode::Decal, under, image_filters::CropRect::default()) } else { draw::wide_blur(widest, 1.0, under, None) };
+            under = Some(blurred?);
+        }
+        let mut glass = if shaped { image_filters::offset((0.0, 0.0), under, image_filters::CropRect::default())? } else { image_filters::runtime_shader_with_options(&builder, reach + 1.0, "under", under, false)? };
+        if !self.aa {
+            glass = image_filters::matrix_transform(&Matrix::scale((a_pixel, a_pixel)), SamplingOptions::new(FilterMode::Nearest, MipmapMode::None), glass)?;
+        }
+        let mut paint = Paint::default();
+        paint.set_image_filter(glass);
+        let area = to_samples.map_rect(bounds).0.with_outset((a_pixel, a_pixel));
+        self.canvas.save();
+        // Skia draws what a filter's own shader takes at a pixel a unit
+        self.canvas.set_matrix(&skia_safe::M44::from(&placed.invert()?));
+        // Not the filter cropped, see `tent_layer`
+        self.canvas.clip_rect(area, ClipOp::Intersect, false);
+        self.canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+        super::emit::layer(self.canvas, None);
+        // As in `bent`
+        if let Some(page) = self.page.filter(|_| self.composited(node).is_some()) {
+            self.canvas.clear(page);
+        }
+        self.canvas.concat(&to_samples);
+        self.blurred(node);
+        self.canvas.restore();
+        self.canvas.restore();
+        Some(())
+    }
+
+    /// What glass's shader takes, by name: `look`, in `space`, which `back`
+    /// takes what it's drawn in to, seen by `to_screen`
+    fn glass_uniforms(&self, node: &Node, look: &GlassLook, space: &Matrix, back: &Matrix, to_screen: &Matrix, from_screen: &Matrix) -> Vec<(&'static str, Vec<f32>)> {
+        // One turned in three dimensions Figma lights as it is flat
+        let shown = if self.lens.is_some() { *space } else { Matrix::concat(&self.ctm(), space) };
+        let light = node.ext().light_angle.filter(|angle| angle.is_finite()).unwrap_or(0.0).to_radians() - shown.skew_y().atan2(shown.scale_x()) + std::f32::consts::FRAC_PI_2;
+        let values = |m: &Matrix| {
+            let mut values = [0.0f32; 9];
+            m.get_9(&mut values);
+            values
+        };
+        // Column by column, as shaders have them
+        let columns = |m: &Matrix| {
+            let v = values(m);
+            vec![v[0], v[3], v[6], v[1], v[4], v[7], v[2], v[5], v[8]]
+        };
+        let to_layer = values(back);
+        vec![
+            ("to_layer", vec![to_layer[0], to_layer[3], to_layer[1], to_layer[4]]),
+            ("to_layer_at", vec![to_layer[2] - look.half_size[0], to_layer[5] - look.half_size[1]]),
+            ("half_size", look.half_size.to_vec()),
+            ("radii", look.radii.to_vec()),
+            ("smoothings", look.smoothings.to_vec()),
+            ("light", vec![light.cos(), light.sin()]),
+            ("strength", vec![look.strength]),
+            ("splay", vec![look.splay]),
+            ("far", vec![look.distance]),
+            ("intensity", vec![look.intensity]),
+            ("bevel", vec![look.bevel]),
+            ("dispersion", vec![look.dispersion]),
+            ("even", vec![look.even() as u8 as f32]),
+            ("alone", vec![self.page.is_none() as u8 as f32]),
+            ("to_screen", columns(to_screen)),
+            ("from_screen", columns(from_screen)),
+        ]
     }
 
     /// The node's effect space: where its source node is in the node's own

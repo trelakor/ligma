@@ -139,6 +139,15 @@ half4 main(half4 src, half4 dst) {
 /// smaller, as nothing as fine as a pixel's left in it
 const TENT_MOST: f32 = 16.0;
 
+/// The average of every other one of 4 by 4 around it
+const EVERY_OTHER: &str = r#"
+uniform shader content;
+
+half4 main(float2 p) {
+    return 0.25 * (content.eval(p + float2(-1, -1)) + content.eval(p + float2(1, -1)) + content.eval(p + float2(-1, 1)) + content.eval(p + float2(1, 1)));
+}
+"#;
+
 /// Figma's blur along `way`: a triangle as wide as `radius` each side, in
 /// pixels, of what's `inside` alone. Bars about as wide show through it a
 /// fifth fainter than through the Gaussian of the same spread
@@ -484,8 +493,12 @@ float2x2 linear() {
 }
 
 float3 seen(float2 here);
+// Where `here` of what it's drawn in is in the plane, and back
+float2 to_plane(float2 here);
+float2 from_plane(float2 here);
 
-half4 main(float2 here) {
+half4 main(float2 at) {
+    float2 here = to_plane(at);
     float3 bent = seen(here);
     float2 by = inverse(linear()) * bent.xy;
     float4 c = float4(0.0);
@@ -493,9 +506,9 @@ half4 main(float2 here) {
     for (int i = 0; i < 6; i++) {
         float t = (float(i) + 1.0) / 7.0 - 0.5;
         float w = 1.0 - abs(2.0 * t);
-        float4 red = under.eval(here + by * (1.0 + (t + 0.5) * dispersion));
-        float4 green = under.eval(here + by * (1.0 + t * dispersion));
-        float4 blue = under.eval(here + by * (1.0 + (t - 0.5) * dispersion));
+        float4 red = under.eval(from_plane(here + by * (1.0 + (t + 0.5) * dispersion)));
+        float4 green = under.eval(from_plane(here + by * (1.0 + t * dispersion)));
+        float4 blue = under.eval(from_plane(here + by * (1.0 + (t - 0.5) * dispersion)));
         c += float4(red.r, green.g, blue.b, max(max(red.a, green.a), blue.a)) * w;
         weights += w;
     }
@@ -506,8 +519,9 @@ half4 main(float2 here) {
 
 /// Of a box. A pixel along its edge is taken in 16 places, and what's under
 /// it in one, as a loop of those takes seconds to compile. `to_screen` takes
-/// the plane's space to the screen's pixels, and `PLAIN` is whether its
-/// corners are alike and aren't smoothed
+/// the plane's space to the screen's pixels, `PLAIN` is whether its corners
+/// are alike and aren't smoothed, and `ON_SCREEN` whether it's drawn, and
+/// what's under it is, as it's on the screen rather than in the plane
 const GLASS_BOX: &str = r#"
 uniform float2 half_size;
 uniform float4 radii;
@@ -516,6 +530,22 @@ uniform float bevel;
 uniform float even;
 uniform float3x3 to_screen;
 uniform float3x3 from_screen;
+
+float2 to_plane(float2 here) {
+    if (!ON_SCREEN) {
+        return here;
+    }
+    float3 at = from_screen * float3(here, 1.0);
+    return at.xy / at.z;
+}
+
+float2 from_plane(float2 here) {
+    if (!ON_SCREEN) {
+        return here;
+    }
+    float3 at = to_screen * float3(here, 1.0);
+    return at.xy / at.z;
+}
 
 float to_box(float2 p, float2 h) {
     float2 d = abs(p) - h;
@@ -670,6 +700,14 @@ const GLASS_SHAPE: &str = r#"
 uniform shader high;
 uniform shader edge;
 
+float2 to_plane(float2 here) {
+    return here;
+}
+
+float2 from_plane(float2 here) {
+    return here;
+}
+
 float3 seen(float2 here) {
     float2 p = linear() * here + to_layer_at;
     float most = 0.999 * far;
@@ -746,7 +784,7 @@ half4 main(float2 p) {
 "#;
 
 /// How many times over each way a pixel's drawn where edges aren't smoothed
-const SAMPLES: f32 = 4.0;
+pub(super) const SAMPLES: f32 = 4.0;
 
 /// As `IN_A_PIXEL` where each pixel's drawn 4 times 4 times over: at the one
 /// of its 16 places that's in each. `shown` is from texels to samples
@@ -820,10 +858,11 @@ pub struct Kit {
     /// Divides the source by the destination's alpha
     pub(super) divide: Option<Blender>,
     tent: Option<RuntimeEffect>,
+    pub(super) every_other: Option<RuntimeEffect>,
     pub(super) noise: Option<RuntimeEffect>,
     pub(super) noise_over: Option<Blender>,
     pub(super) texture: Option<RuntimeEffect>,
-    glass: [OnceCell<Option<RuntimeEffect>>; 3],
+    glass: [OnceCell<Option<RuntimeEffect>>; 5],
     noise_seen: OnceCell<Option<RuntimeEffect>>,
     noise_by_hand: OnceCell<Option<RuntimeEffect>>,
     texture_by_hand: OnceCell<Option<RuntimeEffect>>,
@@ -857,6 +896,7 @@ impl Kit {
             .ok()
             .and_then(|effect| effect.make_blender(Data::new_copy(&[]), None));
         let tent = RuntimeEffect::make_for_shader(TENT, None).map_err(|error| log::warn!("native renderer: tent: {error}")).ok();
+        let every_other = RuntimeEffect::make_for_shader(EVERY_OTHER, None).map_err(|error| log::warn!("native renderer: every other: {error}")).ok();
         let noise = RuntimeEffect::make_for_shader(format!("{FBM}{NOISE}{NOISE_AT}"), None).map_err(|error| log::warn!("native renderer: noise: {error}")).ok();
         let texture = RuntimeEffect::make_for_shader(format!("{FBM}{TEXTURE}"), None).map_err(|error| log::warn!("native renderer: texture: {error}")).ok();
         let noise_over = RuntimeEffect::make_for_blender(NOISE_OVER, None)
@@ -866,17 +906,17 @@ impl Kit {
         let sampled = |at: &str| [IN_A_PIXEL, IN_A_SAMPLE].map(|main| RuntimeEffect::make_for_shader(format!("{at}{main}"), None).map_err(|error| log::warn!("native renderer: sampling: {error}")).ok());
         let (nearest, smoothed) = (sampled(NEAREST), sampled(SMOOTHED));
         let placed = [NEAREST, HALVED].map(|at| RuntimeEffect::make_for_shader(format!("{at}{IN_ITS_PLACE}"), None).map_err(|error| log::warn!("native renderer: sampling: {error}")).ok());
-        Self { blenders, diamond, luminance, divide, tent, noise, noise_over, texture, glass: Default::default(), noise_seen: OnceCell::new(), noise_by_hand: OnceCell::new(), texture_by_hand: OnceCell::new(), nearest, placed, smoothed, seen: Default::default() }
+        Self { blenders, diamond, luminance, divide, tent, every_other, noise, noise_over, texture, glass: Default::default(), noise_seen: OnceCell::new(), noise_by_hand: OnceCell::new(), texture_by_hand: OnceCell::new(), nearest, placed, smoothed, seen: Default::default() }
     }
 
     /// `GLASS`, made once something's drawn with it, as few pages have any.
-    /// Of a box, `plain` or not, or of a shape
-    pub(super) fn glass(&self, plain: Option<bool>) -> Option<&RuntimeEffect> {
+    /// Of a box, `plain` or not, in its plane or `on_screen`, or of a shape
+    pub(super) fn glass(&self, plain: Option<bool>, on_screen: bool) -> Option<&RuntimeEffect> {
         let make = || {
-            let seen = plain.map_or(GLASS_SHAPE.to_string(), |plain| format!("const bool PLAIN = {plain};{GLASS_BOX}"));
+            let seen = plain.map_or(GLASS_SHAPE.to_string(), |plain| format!("const bool PLAIN = {plain};const bool ON_SCREEN = {on_screen};{GLASS_BOX}"));
             RuntimeEffect::make_for_shader(format!("{GLASS}{seen}"), None).map_err(|error| log::warn!("native renderer: glass: {error}")).ok()
         };
-        self.glass[plain.map_or(2, |plain| plain as usize)].get_or_init(make).as_ref()
+        self.glass[plain.map_or(4, |plain| plain as usize + 2 * on_screen as usize)].get_or_init(make).as_ref()
     }
 
     /// `NOISE` as it is on a layer turned in three dimensions, made once
@@ -913,8 +953,9 @@ impl Kit {
     #[cfg(test)]
     pub fn every(&self) -> Vec<(&'static str, RuntimeEffect)> {
         let all = [
-            ("a diamond", self.diamond.as_ref()), ("a blur along", self.tent.as_ref()), ("noise", self.noise.as_ref()), ("noise in 3D", self.noise_seen()), ("texture", self.texture.as_ref()),
-            ("glass, a box", self.glass(Some(true))), ("glass, a box of any corners", self.glass(Some(false))), ("glass, a shape", self.glass(None)),
+            ("a diamond", self.diamond.as_ref()), ("a blur along", self.tent.as_ref()), ("half of a blur", self.every_other.as_ref()), ("noise", self.noise.as_ref()), ("noise in 3D", self.noise_seen()), ("texture", self.texture.as_ref()),
+            ("glass, a box", self.glass(Some(true), false)), ("glass, a box of any corners", self.glass(Some(false), false)), ("glass, a shape", self.glass(None, false)),
+            ("glass on the screen, a box", self.glass(Some(true), true)), ("glass on the screen, a box of any corners", self.glass(Some(false), true)),
             ("an image", self.nearest[0].as_ref()), ("an image in a sample", self.nearest[1].as_ref()), ("an image in its place", self.placed[0].as_ref()), ("an image, halved, in its place", self.placed[1].as_ref()),
             ("a pattern", self.smoothed[0].as_ref()), ("a pattern in a sample", self.smoothed[1].as_ref()),
             ("an image in 3D", self.seen(false, true)), ("an image in a sample in 3D", self.seen(false, false)), ("a pattern in 3D", self.seen(true, true)), ("a pattern in a sample in 3D", self.seen(true, false)),

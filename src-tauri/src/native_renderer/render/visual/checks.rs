@@ -404,7 +404,7 @@ fn glass_compiled_quickly() {
     let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
     let kit = Kit::new();
     for (name, plain) in [("a box", Some(true)), ("a box with corners that differ", Some(false)), ("a shape", None)] {
-        let effect = kit.glass(plain).unwrap();
+        let effect = kit.glass(plain, false).unwrap();
         let from: Vec<_> = effect.children().iter().map(|_| skia_safe::shaders::color(skia_safe::Color::RED).into()).collect();
         let mut paint = skia_safe::Paint::default();
         paint.set_shader(effect.make_shader(skia_safe::Data::new_copy(&vec![0; effect.uniform_size()]), &from, None).unwrap());
