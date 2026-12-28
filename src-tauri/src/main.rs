@@ -278,14 +278,83 @@ fn context() -> tauri::Context {
 }
 
 /// Ligma without its windows, under a name of its own so it has a data folder
-/// of its own
+/// of its own, as does each run of the tests: some end the WebView2 that all
+/// who share a folder have, and another run's tests then waited on it for good
 #[cfg(all(test, windows))]
 mod test_app {
+    use std::time::Duration;
+
     use tauri::Manager;
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+
+    const NAME: &str = "dev.ligma.tests.";
+
+    /// Removes the folders of runs of the tests, other than of those `kept`
+    fn remove(kept: impl Fn(u32) -> bool) {
+        for root in ["LOCALAPPDATA", "APPDATA"].iter().filter_map(std::env::var_os) {
+            for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+                let run = entry.file_name().to_str().and_then(|name| name.strip_prefix(NAME)?.parse().ok());
+                if run.is_some_and(|run| !kept(run)) && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    // WebView2's other processes end a moment after it
+                    for _ in 0..50 {
+                        if std::fs::remove_dir_all(entry.path()).is_ok() || !entry.path().exists() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        }
+    }
+
+    fn runs(process: u32) -> bool {
+        unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, process) }.is_ok_and(|process| {
+            let process = unsafe { windows_core::Owned::new(process) };
+            unsafe { WaitForSingleObject(*process, 0) }.0 != 0
+        })
+    }
+
+    /// Ends the WebView2 this run started, which else only ends after it
+    fn end_webview2() {
+        let mut process = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let Ok(all) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else { return };
+        let all = unsafe { windows_core::Owned::new(all) };
+        let mut more = unsafe { Process32FirstW(*all, &mut process) }.is_ok();
+        while more {
+            let name = String::from_utf16_lossy(&process.szExeFile);
+            if process.th32ParentProcessID == std::process::id() && name.trim_end_matches('\0') == "msedgewebview2.exe" {
+                if let Ok(browser) = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, process.th32ProcessID) } {
+                    let browser = unsafe { windows_core::Owned::new(browser) };
+                    unsafe {
+                        let _ = TerminateProcess(*browser, 0);
+                        WaitForSingleObject(*browser, 5000);
+                    }
+                }
+            }
+            more = unsafe { Process32NextW(*all, &mut process) }.is_ok();
+        }
+    }
+
+    /// As the tests are done. A run where one failed doesn't come here, and
+    /// has its folder removed by the next
+    extern "C" fn done() {
+        end_webview2();
+        remove(|run| run != std::process::id());
+    }
+
+    extern "C" {
+        fn atexit(done: extern "C" fn()) -> i32;
+    }
 
     /// `asked` hears each command a page of Ligma's runs
     pub fn build(asked: impl Fn(&str) + Send + Sync + 'static) -> tauri::App {
-        named("dev.ligma.tests", asked)
+        static TIDY: std::sync::Once = std::sync::Once::new();
+        TIDY.call_once(|| {
+            remove(runs);
+            unsafe { atexit(done) };
+        });
+        named(&format!("{NAME}{}", std::process::id()), asked)
     }
 
     /// With a data folder of its own by that name
