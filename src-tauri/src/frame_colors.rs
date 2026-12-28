@@ -267,6 +267,8 @@ const PAGE_JS: &str = r##"(() => {
       const strip = node && row.querySelector(newer ? ID : INDENTS);
       if (!strip) return { row, node };
       const box = strip.getBoundingClientRect();
+      // In a hidden panel, so where its parts are is still to be seen
+      if (!box.width && !box.height) all = true;
       const arrowBox = (caret?.querySelector("svg") ?? caret)?.getBoundingClientRect();
       const top = arrowBox && Math.round(arrowBox.bottom - box.top - 2);
       if (!newer) {

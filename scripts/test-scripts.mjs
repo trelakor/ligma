@@ -834,6 +834,15 @@ const ACTIONS = () => {
         window.figma = figma;
         icons(panel.children[4]).className = "back";
       },
+      "it changes while it's hidden": async () => {
+        // One in a frame, so with a guide
+        const row = [...panel.children].find((row) => row.querySelector("[data-testid$=-layers-panel-row][data-ligma-frame-color]"));
+        panel.style.display = "none";
+        icons(row).replaceWith(icons(row).cloneNode(true));
+        await settle();
+        panel.style.display = "";
+        panel.children[2].firstElementChild.className = "layer_row--box--a";
+      },
       "a frame's added": () => {
         const [id, depth] = ["99:1", 0];
         new Layer(id, "FRAME", figma.currentPage);
