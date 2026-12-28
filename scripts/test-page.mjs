@@ -757,6 +757,55 @@ await check("a drag of 500 doesn't have Figma make them all each frame, and copi
   taken();
   is(copies?.map(({ grids }) => grids[0].size), [7], "sizes of the copies'");
 });
+await check("guides of many frames are read a little at a time between frames, all of them as they are", async () => {
+  // As slow as Figma's, some 20 us a frame
+  const slow = (values) => {
+    const node = { ...values };
+    Object.defineProperty(node, "absoluteTransform", {
+      get: () => {
+        const since = performance.now();
+        while (performance.now() - since < 0.02);
+        inOne++;
+        return [[1, 0, values.x + moved], [0, 1, 0]];
+      },
+    });
+    return node;
+  };
+  let moved = 0;
+  let inOne = 0;
+  const grid = { pattern: "GRID", visible: true, sectionSize: 7, color: { r: 1, g: 0, b: 0, a: 0.1 } };
+  const children = Array.from({ length: 1500 }, (_, i) => slow({ id: `24:${i + 1}`, type: "FRAME", visible: true, width: 1, height: 1, x: i, layoutGrids: [grid], children: [] }));
+  for (const { id } of children) scene.set(id, { type: "FRAME", reversedChildrenGuids: [] });
+  scene.set("24:0", { type: "PAGE", reversedChildrenGuids: children.map(({ id }) => id).reverse() });
+  page.figma = { currentPage: { id: "24:0", children, selection: [] }, viewport: { zoom: 0.5 }, getNodeById: (id) => children[id.split(":")[1] - 1] ?? null };
+  shown.guides = true;
+  const from = () => {
+    send(frame(still));
+    return taken().header.guides?.map(({ frame: [x] }) => x);
+  };
+  send(frame({ ...still, updateMode: 0 }));
+  taken();
+  await wait(500);
+  from();
+  moved = 4000;
+  send(frame(edit(4000)));
+  taken();
+  // How many are read at most without a breath for the page
+  let most = 0;
+  let all;
+  for (const until = performance.now() + 600; performance.now() < until; ) {
+    inOne = 0;
+    await new Promise((resolve) => setImmediate(resolve));
+    most = Math.max(most, inOne);
+    all ??= from();
+  }
+  shown.guides = false;
+  send(frame());
+  taken();
+  is([all?.length, all?.filter((x) => x < 4000).length], [1500, 0], "those read, and those as they were");
+  ok(most < 300, `${most} read at once`);
+  return `${most} at once`;
+});
 await check("no frames are handed over once Ligma's given up, by what it has every tab run", async () => {
   const [, script] = /eval\("(window\.__ligmaHook[^"]*push\(null\))"\)/.exec(read(path.join(from, "run.rs")));
   send(frame());

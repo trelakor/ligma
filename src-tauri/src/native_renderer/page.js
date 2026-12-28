@@ -175,9 +175,13 @@
     asked: 0,
     // What's selected, the first `CHOSEN` of it, on which page and since when
     chosen: null,
+    // Whether more's to be read once what's being read is, and between frames
+    // how long at a time
+    again: false,
   };
   const CHOSEN = 16;
   const CHOSEN_FOR = 100;
+  const READ_FOR = 2;
   // Figma makes a layer of each one selected to say what is, 500 each frame of
   // a drag of as many. Of a lot, that's asked again once a button or key's gone
   // down or up, as only those change it, and else a few times a second
@@ -294,8 +298,9 @@
     readLater();
   }
   // Those in `area` of the canvas, read for no longer than `limit` ms: past
-  // it they're as they last were, and `late`
-  function readGuides(page, area, limit) {
+  // it they're as they last were, and `late`. So are those in `read`, which
+  // has what's read added
+  function readGuides(page, area, limit, read = null) {
     const began = performance.now();
     const places = new Map();
     // What's selected first, as it's what's dragged
@@ -313,11 +318,14 @@
     let late = false;
     for (const [id, frame] of order) {
       if (frame.as && !crosses(frame.as.frame, area)) continue;
-      if (frame.as && performance.now() - began > limit) {
+      if (frame.as && read?.has(id)) {
+        // As it was read
+      } else if (frame.as && performance.now() - began > limit) {
         late = true;
       } else {
         try {
           frame.as = guidesOf(frame.node, places);
+          read?.add(id);
         } catch {
           // Gone
           guides.frames.delete(id);
@@ -329,17 +337,32 @@
     shown.sort(([a], [b]) => (a < b ? -1 : 1));
     return { shown: shown.map(([, as]) => as), late };
   }
-  // Reads them all between frames and has Figma draw one to take them, as it
-  // draws none while nothing changes
+  // Reads them all between frames, a little at a time, and has Figma draw one
+  // to take them, as it draws none while nothing changes
   function readLater() {
-    guides.timer ||= setTimeout(() => {
-      guides.timer = 0;
-      const page = guides.area && api()?.currentPage;
-      if (!page) return;
-      const { shown } = readGuides(page, guides.area, Infinity);
-      if (JSON.stringify(shown) === guides.sent) return;
-      guides.ready = shown;
-      dispatchEvent(new Event("resize"));
+    guides.again = true;
+    guides.timer ||= setTimeout(async () => {
+      try {
+        guides.again = false;
+        const read = new Set();
+        for (;;) {
+          const page = guides.area && api()?.currentPage;
+          if (!page || page.id !== guides.page) return;
+          const { shown, late } = readGuides(page, guides.area, READ_FOR, read);
+          if (!late) {
+            if (JSON.stringify(shown) === guides.sent) return;
+            guides.ready = shown;
+            dispatchEvent(new Event("resize"));
+            return;
+          }
+          await yieldNow();
+        }
+      } catch {
+        // Figma's page is as it was, and they're read again with the next edit
+      } finally {
+        guides.timer = 0;
+        if (guides.again) readLater();
+      }
     }, 100);
   }
   // The layout guides of a frame of Figma's that shows `view` of the canvas,
