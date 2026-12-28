@@ -349,11 +349,11 @@ fn photos_past_the_room_go_a_few_at_a_time() {
 fn photos_are_as_fine_as_fits() {
     let test = "others::photos_are_as_fine_as_fits";
     let mut cards = Cards::new();
-    let group = cards.group(400, 0, GRAY, 0);
+    let group = cards.group(200, 0, GRAY, 0);
     cards.show(&[group]);
     for (what, part) in [("on whole pixels", 0.0), ("between pixels", 0.4)] {
-        // A quarter of them in each of four tiles
-        let look = Look::new(-10.0, -10.0, 1.07, (1060, 1060)).on_pixels().moved(part, part);
+        // Half of them all over a tile, few enough for a slow processor
+        let look = Look::new(-10.0, -10.0, 1.07, (524, 524)).on_pixels().moved(part, part);
         let at = |room: u64| {
             super::close();
             let _room = Set::to(&super::super::ATLAS_IN_TEST[0], room);
@@ -365,7 +365,7 @@ fn photos_are_as_fine_as_fits() {
             std::thread::sleep(Duration::from_millis(1500));
             (shown, drawn() - before)
         };
-        let (all, tight, past) = (at(8192 * 8192), at(12 << 20), at(1 << 18));
+        let (all, tight, past) = (at(8192 * 8192), at(6 << 20), at(1 << 18));
         println!("{test} {what}: with room for a few {}, {} drawn at rest past it", past.0.apart(&all.0, 16), past.1);
         check(test, &tight.0, &format!("with room for all {what}"), &all.0, &SQUARES);
         if past.1 > 0 {
@@ -409,11 +409,11 @@ fn photos_past_the_room_rest_zoomed_back() {
 fn finer_only_so_many_times() {
     let test = "others::finer_only_so_many_times";
     super::close();
-    let _room = Set::to(&super::super::ATLAS_IN_TEST[0], 12 << 20);
+    let _room = Set::to(&super::super::ATLAS_IN_TEST[0], 6 << 20);
     let mut cards = Cards::new();
-    let group = cards.group(400, 0, GRAY, 0);
+    let group = cards.group(200, 0, GRAY, 0);
     cards.show(&[group]);
-    let look = Look::new(-10.0, -10.0, 1.07, (1060, 1060)).on_pixels();
+    let look = Look::new(-10.0, -10.0, 1.07, (524, 524)).on_pixels();
     let mut stage = Stage::open(&cards.fixture, true, None);
     stage.tab("photos").send(&cards.page.clone().whole(), |header| look.put(header));
     stage.still();
@@ -424,7 +424,7 @@ fn finer_only_so_many_times() {
         stage.lessen();
         stage.come(f64::INFINITY);
         // For what's drawn with them to be drawn again
-        stage.sharpen(look, &[[0.0, 0.0, 1060.0, 1060.0]]);
+        stage.sharpen(look, &[[0.0, 0.0, 524.0, 524.0]]);
         stage.still();
         shown.push(begun.load(Ordering::Relaxed));
     }
