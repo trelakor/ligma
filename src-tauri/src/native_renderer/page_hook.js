@@ -2266,9 +2266,8 @@ onmessage = async (event) => {
   // preview, it makes sure their images are loaded (`loadAllImagesUnder`),
   // and those it's about to draw are decoded again then, as Figma decoded
   // them (`imagesNeeded`). What it draws without asking gets the smaller copy
-  // (counted in `fromSafety`). Most are never drawn at all, so where a copy
-  // that small is of an image with nothing see-through, it's its pixels packed
-  // that are kept, unpacked as they're drawn
+  // (counted in `fromSafety`). Most are never drawn at all, so it's the pixels
+  // of a copy that small packed that are kept, unpacked as they're drawn
   // Held 30 s, a file of 1,700 images opening kept 1.5 GB of them at once
   const KEEP_FULL = 5000;
   const SAFETY = 128;
@@ -2310,26 +2309,39 @@ onmessage = async (event) => {
         colorSpaceConversion: "none",
       });
     };
-    // A small bitmap's pixels in about a third of their bytes, each as it is,
-    // the way QOI has them (qoiformat.org), or null if any's see-through, as a
-    // canvas gives the colors of those back a little off
-    let canvas = null;
-    const pack = (bitmap) => {
+    // A small bitmap's pixels, with nothing asked of the GPU. Not by a canvas,
+    // which gives the colors of see-through ones back a little off. Null if
+    // they're in a way that isn't known
+    const pixelsOf = async (bitmap) => {
+      const frame = new VideoFrame(bitmap, { timestamp: 0 });
+      try {
+        const [, first, clear] = frame.format?.match(/^(RGB|BGR)(A|X)$/) ?? [];
+        const pixels = new Uint32Array(bitmap.width * bitmap.height);
+        if (!first || frame.allocationSize() !== pixels.byteLength) return null;
+        await frame.copyTo(pixels);
+        const solid = clear === "X" ? 0xff000000 : 0;
+        if (first === "BGR") for (let i = 0; i < pixels.length; i++) pixels[i] = (pixels[i] & 0xff00ff00) | ((pixels[i] & 255) << 16) | ((pixels[i] >>> 16) & 255) | solid;
+        else if (solid) for (let i = 0; i < pixels.length; i++) pixels[i] |= solid;
+        return pixels;
+      } finally {
+        frame.close();
+      }
+    };
+    // Those in about a third of their bytes, each as it is, the way QOI has
+    // them (qoiformat.org), or null if they take no fewer
+    const pack = async (bitmap) => {
       const { width, height } = bitmap;
-      canvas ??= new OffscreenCanvas(SAFETY, SAFETY).getContext("2d", { willReadFrequently: true });
-      canvas.clearRect(0, 0, SAFETY, SAFETY);
-      canvas.drawImage(bitmap, 0, 0);
-      const pixels = new Uint32Array(canvas.getImageData(0, 0, width, height).data.buffer);
-      const out = new Uint8Array(pixels.length * 4 + 1);
+      const pixels = await pixelsOf(bitmap);
+      if (!pixels) return null;
+      const out = new Uint8Array(pixels.length * 5 + 1);
       const seen = new Uint32Array(64);
       let last = 0xff000000;
       let at = 0;
       let run = 0;
       for (const pixel of pixels) {
-        if (pixel < 0xff000000) return null;
         if (pixel === last) {
-          if (++run === 64) {
-            out[at++] = 0xff;
+          if (++run === 63) {
+            out[at++] = 0xfe;
             run = 0;
           }
           continue;
@@ -2344,6 +2356,13 @@ onmessage = async (event) => {
         const blue = (((b - (last >> 16)) << 24) >> 24) - green;
         const [x, y, z] = [red + green + 2, green + 2, blue + green + 2];
         if (seen[place] === pixel) out[at++] = place;
+        else if ((pixel ^ last) >>> 24) {
+          out[at++] = 0xff;
+          out[at++] = r;
+          out[at++] = g;
+          out[at++] = b;
+          out[at++] = pixel >>> 24;
+        }
         else if ((x | y | z) >>> 2 === 0) out[at++] = 0x40 | (x << 4) | (y << 2) | z;
         else if (green >= -32 && green < 31 && red >= -8 && red < 8 && blue >= -8 && blue < 8) {
           out[at++] = 0x80 | (green + 32);
@@ -2357,7 +2376,7 @@ onmessage = async (event) => {
         seen[place] = last = pixel;
       }
       if (run) out[at++] = 0xc0 | (run - 1);
-      return { packed: out.slice(0, at), width, height };
+      return at < pixels.byteLength ? { packed: out.slice(0, at), width, height } : null;
     };
     const answer = async (message, transfer, { mark, hash }) => {
       const result = message.result ?? message;
@@ -2379,7 +2398,7 @@ onmessage = async (event) => {
           result.bitmap = small;
           ligma.tiny = tiny;
           sent = [small, tiny];
-          ligma.packed = pack(tiny);
+          ligma.packed = await pack(tiny);
           if (ligma.packed) sent.push(ligma.packed.packed.buffer);
         }
       } catch {}
@@ -2400,14 +2419,16 @@ onmessage = async (event) => {
     let last = 0xff000000;
     for (let i = 0, at = 0; i < pixels.length; ) {
       const byte = packed[at++];
-      if (byte >= 0xc0) {
+      if (byte >= 0xc0 && byte < 0xff) {
         pixels.fill(last, i, (i += byte - 0xbf));
         continue;
       }
       if (byte < 0x40) last = seen[byte];
       else {
         let r, g, b;
-        if (byte === 0xbf) [r, g, b] = [packed[at++], packed[at++], packed[at++]];
+        let alpha = last >>> 24;
+        if (byte === 0xff) [r, g, b, alpha] = [packed[at++], packed[at++], packed[at++], packed[at++]];
+        else if (byte === 0xbf) [r, g, b] = [packed[at++], packed[at++], packed[at++]];
         else if (byte < 0x80) {
           r = (last + (byte >> 4) - 6) & 255;
           g = ((last >> 8) + ((byte >> 2) & 3) - 2) & 255;
@@ -2419,7 +2440,7 @@ onmessage = async (event) => {
           g = ((last >> 8) + green) & 255;
           b = ((last >> 16) + green + (others & 15) - 8) & 255;
         }
-        last = (0xff000000 | (b << 16) | (g << 8) | r) >>> 0;
+        last = ((alpha << 24) | (b << 16) | (g << 8) | r) >>> 0;
         seen[(r * 3 + g * 5 + b * 7) & 63] = last;
       }
       pixels[i++] = last;

@@ -868,33 +868,50 @@ const CHECKS = async () => {
       const kept = hook.images.keptMB - before;
       const whole = Math.round((300 * 128 * 96 * 4) / 1e6);
       ok(kept < whole / 2, `${kept} MB kept of ${whole}`);
+      // As a logo or a cut-out is: none of it around, some of it at the edges
+      const cut = new OffscreenCanvas(640, 480);
+      const round = cut.getContext("2d");
+      for (let i = 0; i < 40; i++) {
+        round.fillStyle = `hsl(${i * 31} 80% ${30 + i}% / ${i % 3 ? 1 : 0.4})`;
+        round.beginPath();
+        round.arc(320, 240, 200 - i * 4, 0, 7);
+        round.fill();
+      }
       // One of each kind: one color, a pixel high once small, hardly any color twice in
-      // a row, and see-through
+      // a row, that see-through, and see-through
       const flat = new OffscreenCanvas(300, 200);
       const noise = new OffscreenCanvas(256, 256);
-      const [plain, dots] = [flat, noise].map((canvas) => canvas.getContext("2d"));
+      const fog = new OffscreenCanvas(256, 256);
+      const [plain, dots, mist] = [flat, noise, fog].map((canvas) => canvas.getContext("2d"));
       plain.fillStyle = "#c08040";
       plain.fillRect(0, 0, 300, 200);
       const random = dots.createImageData(256, 256);
       let seed = 1;
       for (let i = 0; i < random.data.length; i++) random.data[i] = i % 4 === 3 ? 255 : (seed = (seed * 48271) % 2147483647) >> 8;
       dots.putImageData(random, 0, 0);
+      // Of every alpha, more of it at the bottom
+      for (let i = 3; i < random.data.length; i += 4) random.data[i] = i >> 10;
+      mist.putImageData(random, 0, 0);
       const asFile = async (canvas) => {
         const type = "image/png";
         const bytes = new Uint8Array(await (await canvas.convertToBlob({ type })).arrayBuffer());
         return { bytes, type };
       };
-      const others = [await asFile(flat), await asFile(noise), await picture(4096, 2), await picture(640, 480, { clear: true })];
-      const all = [photos[0], photos.at(-1)];
+      const cuts = await held(await asFile(cut), 100);
+      await later();
+      const both = hook.images.keptMB - before;
+      ok(both - kept < whole / 6, `${both - kept} MB kept of ${Math.round(whole / 3)} of those see-through`);
+      const others = [await asFile(flat), await asFile(noise), await asFile(fog), await picture(4096, 2), await picture(640, 480, { clear: true })];
+      const all = [photos[0], photos.at(-1), cuts[0], cuts.at(-1)];
       for (const file of others) all.push(...(await held(file)));
       await later();
       for (const image of all) await small(image);
       const began = performance.now();
       for (const { texture } of photos.slice(1, 101)) device.createCommandEncoder().copyTextureToTexture({ texture }, { texture: device.createTexture({ size: [1, 1], format: "rgba8unorm", usage }) }, [1, 1]);
       const each = (performance.now() - began) / 100;
-      for (const { texture } of [...photos, ...all]) texture.destroy();
+      for (const { texture } of [...photos, ...cuts, ...all]) texture.destroy();
       is(hook.images.keptMB <= before, true, `kept once they're gone: ${hook.images.keptMB} MB of ${before}`);
-      return `${kept} MB of ${whole}, ${each.toFixed(2)} ms to draw one`;
+      return `${kept} MB of ${whole}, ${both - kept} of those see-through, ${each.toFixed(2)} ms to draw one`;
     }));
   await check("images Figma gave up on don't pile up", async () => {
     const files = await Promise.all([1, 2, 3].map(() => picture(1500, 900)));
