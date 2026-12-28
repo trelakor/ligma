@@ -240,29 +240,31 @@ mod tests {
     #[test]
     fn frames_are_waited_for() {
         let on = |on: bool| super::super::SHOW_STATS.store(on, Ordering::SeqCst);
-        let waits = |records: &Mutex<[Option<Record>; 2]>, act: fn()| {
+        let waits = |records: &Mutex<[Option<Record>; 2]>, most: u64, act: fn()| {
             let sent = records.lock().unwrap()[0].as_ref().map_or(0, |record| record.total);
             let began = Instant::now();
             let acting = std::thread::spawn(move || {
                 std::thread::sleep(FRAME_TICK * 3);
                 act();
             });
-            wait_frame(records, sent, Duration::from_secs(2));
+            wait_frame(records, sent, Duration::from_secs(most));
             let took = began.elapsed();
             acting.join().unwrap();
             took
         };
         on(true);
         // Its own, as other tests may show frames meanwhile
-        let idle = waits(&Mutex::new([None, None]), || {});
-        let frame = waits(&RECORDS, || presented(1.0, 1.0, true));
-        let off = waits(&RECORDS, || {
+        let idle = waits(&Mutex::new([None, None]), 2, || {});
+        // Far longer than a busy computer keeps a thread from running, so
+        // it's clear what ended it
+        let frame = waits(&RECORDS, 30, || presented(1.0, 1.0, true));
+        let off = waits(&RECORDS, 30, || {
             super::super::SHOW_STATS.store(false, Ordering::SeqCst);
             changed();
         });
         on(false);
         assert!(idle >= Duration::from_millis(1900), "woken after {idle:?} with nothing to show");
-        assert!(frame < Duration::from_secs(1), "a frame was seen {frame:?} on");
-        assert!(off < Duration::from_secs(1), "Show stats turned off was seen {off:?} on");
+        assert!(frame < Duration::from_secs(10), "a frame was seen {frame:?} on");
+        assert!(off < Duration::from_secs(10), "Show stats turned off was seen {off:?} on");
     }
 }
