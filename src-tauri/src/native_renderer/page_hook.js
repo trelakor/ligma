@@ -2266,7 +2266,9 @@ onmessage = async (event) => {
   // preview, it makes sure their images are loaded (`loadAllImagesUnder`),
   // and those it's about to draw are decoded again then, as Figma decoded
   // them (`imagesNeeded`). What it draws without asking gets the smaller copy
-  // (counted in `fromSafety`)
+  // (counted in `fromSafety`). Most are never drawn at all, so where a copy
+  // that small is of an image with nothing see-through, it's its pixels packed
+  // that are kept, unpacked as they're drawn
   // Held 30 s, a file of 1,700 images opening kept 1.5 GB of them at once
   const KEEP_FULL = 5000;
   const SAFETY = 128;
@@ -2281,7 +2283,9 @@ onmessage = async (event) => {
   // Images Figma decodes larger than it draws, made smaller on a canvas, it
   // writes as bytes (`written`) rather than copying from a bitmap, and those
   // are kept the same way
-  hook.images = { deferred: 0, written: 0, drawn: 0, fromSafety: 0, shrunk: 0, restored: 0, failed: 0, keptMB: 0, there: 0, stretched: 0, scaled: 0, twice: 0 };
+  // The most MB there's been of each that `PREVIEWS_MOST` holds down, and the
+  // least it could be for all those drawn so far to be as they were
+  hook.images = { deferred: 0, written: 0, drawn: 0, fromSafety: 0, shrunk: 0, restored: 0, failed: 0, keptMB: 0, packed: 0, untoldMostMB: 0, undrawnMostMB: 0, undrawnNeededMB: 0, there: 0, stretched: 0, scaled: 0, twice: 0 };
   // Runs in Figma's decoding worker before its own code. What `asked` marks
   // comes back made smaller, with its size, its smallest copy and the hash of
   // its file. Anything else, or whatever goes wrong, comes back as it was
@@ -2306,12 +2310,61 @@ onmessage = async (event) => {
         colorSpaceConversion: "none",
       });
     };
+    // A small bitmap's pixels in about a third of their bytes, each as it is,
+    // the way QOI has them (qoiformat.org), or null if any's see-through, as a
+    // canvas gives the colors of those back a little off
+    let canvas = null;
+    const pack = (bitmap) => {
+      const { width, height } = bitmap;
+      canvas ??= new OffscreenCanvas(SAFETY, SAFETY).getContext("2d", { willReadFrequently: true });
+      canvas.clearRect(0, 0, SAFETY, SAFETY);
+      canvas.drawImage(bitmap, 0, 0);
+      const pixels = new Uint32Array(canvas.getImageData(0, 0, width, height).data.buffer);
+      const out = new Uint8Array(pixels.length * 4 + 1);
+      const seen = new Uint32Array(64);
+      let last = 0xff000000;
+      let at = 0;
+      let run = 0;
+      for (const pixel of pixels) {
+        if (pixel < 0xff000000) return null;
+        if (pixel === last) {
+          if (++run === 64) {
+            out[at++] = 0xff;
+            run = 0;
+          }
+          continue;
+        }
+        if (run) out[at++] = 0xc0 | (run - 1);
+        run = 0;
+        const [r, g, b] = [pixel & 255, (pixel >> 8) & 255, (pixel >> 16) & 255];
+        const place = (r * 3 + g * 5 + b * 7) & 63;
+        // By how much each differs from the last, which wraps around
+        const green = ((g - (last >> 8)) << 24) >> 24;
+        const red = (((r - last) << 24) >> 24) - green;
+        const blue = (((b - (last >> 16)) << 24) >> 24) - green;
+        const [x, y, z] = [red + green + 2, green + 2, blue + green + 2];
+        if (seen[place] === pixel) out[at++] = place;
+        else if ((x | y | z) >>> 2 === 0) out[at++] = 0x40 | (x << 4) | (y << 2) | z;
+        else if (green >= -32 && green < 31 && red >= -8 && red < 8 && blue >= -8 && blue < 8) {
+          out[at++] = 0x80 | (green + 32);
+          out[at++] = ((red + 8) << 4) | (blue + 8);
+        } else {
+          out[at++] = 0xbf;
+          out[at++] = r;
+          out[at++] = g;
+          out[at++] = b;
+        }
+        seen[place] = last = pixel;
+      }
+      if (run) out[at++] = 0xc0 | (run - 1);
+      return { packed: out.slice(0, at), width, height };
+    };
     const answer = async (message, transfer, { mark, hash }) => {
       const result = message.result ?? message;
       const { bitmap } = result;
       const { width, height } = bitmap;
       const across = Math.max(width, height);
-      const ligma = { token: mark.token, hash: await hash.catch(() => null), width, height, tiny: null };
+      const ligma = { token: mark.token, hash: await hash.catch(() => null), width, height, tiny: null, packed: null };
       let sent = transfer;
       try {
         // One Figma asked for smaller it makes so from the whole
@@ -2326,6 +2379,8 @@ onmessage = async (event) => {
           result.bitmap = small;
           ligma.tiny = tiny;
           sent = [small, tiny];
+          ligma.packed = pack(tiny);
+          if (ligma.packed) sent.push(ligma.packed.packed.buffer);
         }
       } catch {}
       result.ligma = ligma;
@@ -2337,6 +2392,39 @@ onmessage = async (event) => {
       if (found && (message.result ?? message)?.bitmap instanceof ImageBitmap) answer(message, transfer, found);
       else post(message, transfer);
     };
+  };
+  // The pixels its `pack` packed
+  const unpack = ({ packed, width, height }) => {
+    const pixels = new Uint32Array(width * height);
+    const seen = new Uint32Array(64);
+    let last = 0xff000000;
+    for (let i = 0, at = 0; i < pixels.length; ) {
+      const byte = packed[at++];
+      if (byte >= 0xc0) {
+        pixels.fill(last, i, (i += byte - 0xbf));
+        continue;
+      }
+      if (byte < 0x40) last = seen[byte];
+      else {
+        let r, g, b;
+        if (byte === 0xbf) [r, g, b] = [packed[at++], packed[at++], packed[at++]];
+        else if (byte < 0x80) {
+          r = (last + (byte >> 4) - 6) & 255;
+          g = ((last >> 8) + ((byte >> 2) & 3) - 2) & 255;
+          b = ((last >> 16) + (byte & 3) - 2) & 255;
+        } else {
+          const green = (byte & 63) - 32;
+          const others = packed[at++];
+          r = (last + green + (others >> 4) - 8) & 255;
+          g = ((last >> 8) + green) & 255;
+          b = ((last >> 16) + green + (others & 15) - 8) & 255;
+        }
+        last = (0xff000000 | (b << 16) | (g << 8) | r) >>> 0;
+        seen[(r * 3 + g * 5 + b * 7) & 63] = last;
+      }
+      pixels[i++] = last;
+    }
+    return new ImageData(new Uint8ClampedArray(pixels.buffer), width, height);
   };
   hook.imageWorker = () => `try{(${inWorker})(${PREVIEW},${SAFETY})}catch{}`;
   try {
@@ -2365,10 +2453,12 @@ onmessage = async (event) => {
     // The pixels a bitmap has, where one made smaller says its image's size
     const wide = Object.getOwnPropertyDescriptor(ImageBitmap.prototype, "width").get;
     const high = Object.getOwnPropertyDescriptor(ImageBitmap.prototype, "height").get;
-    const pixels = (bitmap) => ({ width: wide.call(bitmap), height: high.call(bitmap) });
-    const bytesOf = (bitmap) => wide.call(bitmap) * high.call(bitmap) * 4;
+    const pixels = (bitmap) => (bitmap.packed ? bitmap : { width: wide.call(bitmap), height: high.call(bitmap) });
+    const bytesOf = (bitmap) => bitmap.packed?.length ?? wide.call(bitmap) * high.call(bitmap) * 4;
     // Those that came smaller from the worker: the smallest copy of each
     const smalls = new WeakMap();
+    // Those smallest copies' pixels packed, kept in their place
+    const packs = new WeakMap();
     // All that hold fewer pixels than they say, or none
     const lesser = new WeakSet();
     const keep = (bitmap) => {
@@ -2381,6 +2471,7 @@ onmessage = async (event) => {
       kept.delete(bitmap);
       keptBytes -= bytesOf(bitmap);
       hook.images.keptMB = Math.round(keptBytes / 1e6);
+      if (bitmap.packed) return;
       try {
         close.call(bitmap);
       } catch {}
@@ -2459,6 +2550,7 @@ onmessage = async (event) => {
       if (!ligma.tiny || !(bitmap instanceof ImageBitmap)) return;
       Object.defineProperties(bitmap, { width: { value: ligma.width }, height: { value: ligma.height } });
       smalls.set(bitmap, ligma.tiny);
+      if (ligma.packed) packs.set(ligma.tiny, ligma.packed);
       if (wide.call(bitmap) !== ligma.width) {
         lesser.add(bitmap);
         cameSmaller.add(ligma.token);
@@ -2521,6 +2613,7 @@ onmessage = async (event) => {
           toldOf(oldest);
           justTiny(oldest);
         }
+        hook.images.untoldMostMB = Math.max(hook.images.untoldMostMB, Math.round(untoldBytes / 1e6));
       }
       return hook.still().then(() => (toldOf(result), result));
     };
@@ -2804,7 +2897,7 @@ onmessage = async (event) => {
         following = false;
       }
       try {
-        copyExternal.call(image.device.queue, { ...pending.source, source: bitmap }, { ...pending.destination, texture }, small ? [width, height] : pending.copySize);
+        copyExternal.call(image.device.queue, { ...pending.source, source: bitmap.packed ? unpack(bitmap) : bitmap }, { ...pending.destination, texture }, small ? [width, height] : pending.copySize);
       } catch {
         hook.images.failed++;
       }
@@ -2817,6 +2910,7 @@ onmessage = async (event) => {
       const pending = image.pending;
       image.pending = null;
       unwanted(image);
+      if (recentImages.has(image)) hook.images.undrawnNeededMB = Math.max(hook.images.undrawnNeededMB, Math.round(bytesSince(image) / 1e6));
       recentGone(image);
       clearTimeout(image.timer);
       if (pending) hook.images.drawn++;
@@ -2922,12 +3016,17 @@ onmessage = async (event) => {
     };
     // Kept as decoded, or, decoded again for an export, whole till it's
     // drawn or let go of
-    const pend = (image, bitmap, pending, again = false) => {
+    const pend = (image, decoded, pending, again = false) => {
+      // Told of the smallest copy itself, Figma closes that
+      const bitmap = packs.get(decoded) ?? decoded;
       keep(bitmap);
       // Made smaller already, it stays that size here
-      const tiny = smalls.get(bitmap) ?? null;
-      smalls.delete(bitmap);
+      const smallest = smalls.get(decoded) ?? null;
+      const tiny = packs.get(smallest) ?? smallest;
+      smalls.delete(decoded);
       if (tiny) keep(tiny);
+      if (tiny !== smallest) close.call(smallest);
+      if ((tiny ?? bitmap).packed) hook.images.packed++;
       image.pending = { ...pending, bitmap, tiny };
       image.copied = { source: pending.source, destination: pending.destination };
       shrinkLater(image, again);
@@ -2947,10 +3046,18 @@ onmessage = async (event) => {
         clearTimeout(oldest.timer);
         keepSmaller(oldest, SAFETY);
       }
+      hook.images.undrawnMostMB = Math.max(hook.images.undrawnMostMB, Math.round(recentBytes / 1e6));
     };
     // Those with a `PREVIEW` copy yet to be drawn with, the oldest first
     const recentImages = new Map();
     let recentBytes = 0;
+    // Of the image and all since
+    const bytesSince = (image) => {
+      let bytes = 0;
+      let since = false;
+      for (const [one, size] of recentImages) if ((since ||= one === image)) bytes += size;
+      return bytes;
+    };
     const recentGone = (image) => {
       recentBytes -= recentImages.get(image) ?? 0;
       recentImages.delete(image);

@@ -226,7 +226,7 @@ const CHECKS = async () => {
   const shrunk = async (file, most) => {
     const bitmap = await wholeOf(file);
     const scale = most / Math.max(bitmap.width, bitmap.height);
-    return createImageBitmap(bitmap, { resizeWidth: Math.round(bitmap.width * scale), resizeHeight: Math.round(bitmap.height * scale), resizeQuality: "high", ...plainly });
+    return createImageBitmap(bitmap, { resizeWidth: Math.max(1, Math.round(bitmap.width * scale)), resizeHeight: Math.max(1, Math.round(bitmap.height * scale)), resizeQuality: "high", ...plainly });
   };
   // As Figma asks for nearly all of a file's images
   const decode = (file, most = 0) => io.decodeImage(file.bytes, file.type, most, most, true, true, true);
@@ -851,6 +851,51 @@ const CHECKS = async () => {
     is(hook.images.keptMB <= before, true, `kept once they're gone: ${hook.images.keptMB} MB of ${before}`);
     return `${kept} MB of ${Math.round((COUNT * 2 * 1024 * 576 * 4) / 1e6)}`;
   });
+  await check("the 128 px copies of photos take under half their pixels' bytes, and are drawn as they were", () =>
+    slowly(async () => {
+      const held = async (file, count = 1) => {
+        const images = [];
+        for (let i = 0; i < count; i++) {
+          const { bitmap } = await decode(file);
+          images.push({ ...file, texture: textured(bitmap) });
+          bitmap.close();
+        }
+        return images;
+      };
+      const before = hook.images.keptMB;
+      const photos = await held(await picture(640, 480, { type: "image/jpeg" }), 300);
+      await later();
+      const kept = hook.images.keptMB - before;
+      const whole = Math.round((300 * 128 * 96 * 4) / 1e6);
+      ok(kept < whole / 2, `${kept} MB kept of ${whole}`);
+      // One of each kind: one color, a pixel high once small, hardly any color twice in
+      // a row, and see-through
+      const flat = new OffscreenCanvas(300, 200);
+      const noise = new OffscreenCanvas(256, 256);
+      const [plain, dots] = [flat, noise].map((canvas) => canvas.getContext("2d"));
+      plain.fillStyle = "#c08040";
+      plain.fillRect(0, 0, 300, 200);
+      const random = dots.createImageData(256, 256);
+      let seed = 1;
+      for (let i = 0; i < random.data.length; i++) random.data[i] = i % 4 === 3 ? 255 : (seed = (seed * 48271) % 2147483647) >> 8;
+      dots.putImageData(random, 0, 0);
+      const asFile = async (canvas) => {
+        const type = "image/png";
+        const bytes = new Uint8Array(await (await canvas.convertToBlob({ type })).arrayBuffer());
+        return { bytes, type };
+      };
+      const others = [await asFile(flat), await asFile(noise), await picture(4096, 2), await picture(640, 480, { clear: true })];
+      const all = [photos[0], photos.at(-1)];
+      for (const file of others) all.push(...(await held(file)));
+      await later();
+      for (const image of all) await small(image);
+      const began = performance.now();
+      for (const { texture } of photos.slice(1, 101)) device.createCommandEncoder().copyTextureToTexture({ texture }, { texture: device.createTexture({ size: [1, 1], format: "rgba8unorm", usage }) }, [1, 1]);
+      const each = (performance.now() - began) / 100;
+      for (const { texture } of [...photos, ...all]) texture.destroy();
+      is(hook.images.keptMB <= before, true, `kept once they're gone: ${hook.images.keptMB} MB of ${before}`);
+      return `${kept} MB of ${whole}, ${each.toFixed(2)} ms to draw one`;
+    }));
   await check("images Figma gave up on don't pile up", async () => {
     const files = await Promise.all([1, 2, 3].map(() => picture(1500, 900)));
     const closed = [];
