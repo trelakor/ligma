@@ -14677,7 +14677,7 @@ const PAGE_JS: &str = r##"(() => {
     }
     if (now - followFound > (now - Math.max(touched, movedView) > 1000 ? FIND_ALL : FIND_ALL_MOST)) {
       followFound = now;
-      following = figma.currentPage.findAllWithCriteria({ types: HOLDERS, sharedPluginData: { namespace: PLUGIN, keys: FOLLOWS().map((effect) => effect.id) } }).map((group) => group.id);
+      following = window.__ligmaFigma.of(figma.currentPage).findAllWithCriteria({ types: HOLDERS, sharedPluginData: { namespace: PLUGIN, keys: FOLLOWS().map((effect) => effect.id) } }).map((group) => group.id);
       yield;
     }
     const groups = now - touched < 1500 || lookSoon.size ? selectedGroups(figma) : new Map();

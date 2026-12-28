@@ -3158,7 +3158,17 @@ onmessage = async (event) => {
     // The ids of the layers drawn with those of `ids`, and the images of what
     // holds them, which has others that aren't. `loaded` says their images
     // are, and that each of `ids` is drawn with what's around it
-    const besides = async (ids, loaded = false) => {
+    const besides = async (...args) => {
+      const { figma } = window;
+      try {
+        return await lookBesides(...args);
+      } catch (error) {
+        // A plugin's run has put another API in place of the one read
+        if (window.figma === figma) throw error;
+        return besides(...args);
+      }
+    };
+    const lookBesides = async (ids, loaded = false) => {
       const found = { layers: [], images: [] };
       let began = performance.now();
       const near = (box, area, by) => box && box.x < area.x + area.width + by && box.x + box.width > area.x - by && box.y < area.y + area.height + by && box.y + box.height > area.y - by;
@@ -3182,7 +3192,8 @@ onmessage = async (event) => {
         }
       };
       for (const id of ids ?? []) {
-        const layer = await figmaNow()?.getNodeByIdAsync?.(id);
+        const given = await figmaNow()?.getNodeByIdAsync?.(id);
+        const layer = window.__ligmaFigma?.of(given) ?? given;
         if (!layer || !(loaded || layer.type === "SECTION" || layer.type === "SLICE")) continue;
         for (const area of new Set([layer.absoluteBoundingBox, loaded && layer.absoluteRenderBounds])) {
           if (!area) continue;

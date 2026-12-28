@@ -89,9 +89,10 @@ const PAGE_JS: &str = r##"(() => {
   // files
   const counts = new Map();
   let shown = "";
-  const framesIn = (node) => {
-    const known = counts.get(node.id);
+  const framesIn = (layer) => {
+    const known = counts.get(layer.id);
     if (known && performance.now() - known.at < 1000) return known;
+    const node = window.__ligmaFigma.of(layer);
     const index = new Map();
     let at = 0;
     const children = "children" in node ? [...node.children] : [];

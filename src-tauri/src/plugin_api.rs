@@ -17,6 +17,11 @@
 /// It fails once it's gone `LIMIT` ms unanswered with the tab shown, as Figma
 /// draws nothing in a hidden one
 ///
+/// It costs about a microsecond for each layer it gives and value read of it,
+/// and memory for the first. `__ligmaFigma.of(layer)` is Figma's own, for going
+/// over all of what's in a layer or page at once, as what `findAll` calls gets
+/// too. Those aren't kept
+///
 /// `__ligmaFigma.away()` says whether there's no API only for now, as a
 /// plugin starts, when nothing can be made or put back. What's open waits
 /// then, rather than close, and `__ligmaFigma.back()` is for when it's over
@@ -101,7 +106,6 @@ pub const PAGE_JS: &str = r#"(() => {
     });
 
   const unwrap = (value) => {
-    if (typeof value === "function") return (...args) => unwrap(value(...args.map(wrap)));
     if (Array.isArray(value)) return states.has(value[0]) ? value.map(unwrap) : value;
     const state = states.get(value);
     if (!state) return value;
@@ -199,6 +203,7 @@ pub const PAGE_JS: &str = r#"(() => {
     where = file();
     return figma;
   };
+  there.of = unwrap;
   there.away = () => !window.figma && where === file() && performance.now() - last < AWAY;
   there.back = async () => {
     while (there.away()) await new Promise((done) => setTimeout(done, 50));

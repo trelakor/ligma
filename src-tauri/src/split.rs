@@ -138,7 +138,7 @@ pub const CARRY_JS: &str = r#"(() => {
     return { x: Math.min(...boxes.map((b) => b.x)), y: Math.min(...boxes.map((b) => b.y)) };
   };
   // The main components in `nodes`, which Figma may paste instances of
-  const mains = (nodes) => nodes.flatMap((n) => [n, ...(n.findAll?.(() => true) ?? [])]).filter((n) => n.type === "COMPONENT").length;
+  const mains = (nodes) => nodes.map((n) => window.__ligmaFigma.of(n)).flatMap((n) => [n, ...(n.findAll?.(() => true) ?? [])]).filter((n) => n.type === "COMPONENT").length;
   const clipboard = (type, data) => {
     const target = document.querySelector("input.focus-target");
     if (!target) return false;
@@ -153,7 +153,7 @@ pub const CARRY_JS: &str = r#"(() => {
   let press = null;
   // What's in a layer that someone else may change while it's carried, but
   // for where it is, which the drag does
-  const contents = (node) => JSON.stringify([node, ...(node.findAll?.(() => true) ?? [])].map((n) => [n.id, n.characters, n.width, n.height]));
+  const contents = (layer) => JSON.stringify([window.__ligmaFigma.of(layer)].flatMap((node) => [node, ...(node.findAll?.(() => true) ?? [])]).map((n) => [n.id, n.characters, n.width, n.height]));
   let out = null;
   let held = false;
   addEventListener("pointerdown", (e) => {
@@ -287,7 +287,7 @@ pub const CARRY_JS: &str = r#"(() => {
         if (!b || points.some((p) => p && p.x >= b.x && p.x <= b.x + b.width && p.y >= b.y && p.y <= b.y + b.height)) look(n);
       }
     };
-    look(page);
+    look(window.__ligmaFigma.of(page));
     return known;
   };
   Object.defineProperty(window, "__ligmaCarryIn", {

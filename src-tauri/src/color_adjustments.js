@@ -1489,11 +1489,11 @@
   // Any left by an edit that never finished, as when a tab closed mid-way,
   // on any page: not this tab's, and unused for a minute
   const dropStrayLoaders = (figma) => {
-    for (const page of figma.root?.children ?? []) {
+    for (const page of window.__ligmaFigma.of(figma).root?.children ?? []) {
       try {
         for (const child of page.children.slice(0, 8)) {
           const mark = child.getSharedPluginData(PLUGIN, LOADER);
-          if (!mark || loaders.has(child)) continue;
+          if (!mark || [...loaders].some(({ id }) => id === child.id)) continue;
           const [session, at] = mark.split(":");
           if (session !== SESSION && !(Date.now() - Number(at) < STRAY)) child.remove();
         }
@@ -1742,13 +1742,14 @@
       const box = node.absoluteRenderBounds ?? node.absoluteBoundingBox;
       const clips = [];
       let checked = 0;
-      let child = node;
-      for (let parent = node.parent; parent; child = parent, parent = parent.parent) {
+      const loading = new Set([...loaders].map(({ id }) => id));
+      let child = window.__ligmaFigma.of(node);
+      for (let parent = child.parent; parent; child = parent, parent = parent.parent) {
         const siblings = parent.children;
         const at = siblings.indexOf(child);
         for (let i = at + 1; i < siblings.length; i++) {
           const above = siblings[i];
-          if (loaders.has(above) || !above.visible) continue;
+          if (loading.has(above.id) || !above.visible) continue;
           if (++checked > 3000 || intersects(above.absoluteRenderBounds, box)) return null;
         }
         if (parent.type === "PAGE") break;
