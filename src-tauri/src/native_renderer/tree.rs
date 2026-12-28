@@ -890,9 +890,9 @@ pub struct Tree {
     owns: IdMap<u32, (u64, u64)>,
     /// Pattern tiles, by source, tiling and scale
     patterns: Mutex<HashMap<(u32, u64, u32), PatternTile>>,
-    /// Outlines halfway under borders, by those of the shape and border and
-    /// their scale, see `under_ring`
-    rings: Mutex<HashMap<(u64, u64, i32), Option<rt::Outline>>>,
+    /// Outlines halfway under borders, by those of the shape and border,
+    /// whether that's outside and their scale, see `Drawer::bordered`
+    rings: Mutex<HashMap<(u64, u64, bool, i32), Option<rt::Outline>>>,
     /// Figma's noise octaves, see `scene::Begin`
     pub octaves: Vec<f32>,
     /// Those of each other seed noise and grain have, as the page worked
@@ -2295,19 +2295,36 @@ fn same_place(a: &Matrix, b: &Matrix) -> bool {
     p.iter().zip(&q).enumerate().all(|(n, (p, q))| (p - q).abs() <= if matches!(n, 2 | 5) { 1e-2 } else { 1e-7 + p.abs() * 1e-4 })
 }
 
+/// The convex `outline` as far out as the middle of `stroke`, the part of it
+/// kept outside. None unless that goes all the way around
+fn over_ring(outline: &Path, stroke: &Path, scale: f32) -> Option<Path> {
+    let by = half_of_ring(outline, stroke)?;
+    let mut pen = Paint::default();
+    pen.set_style(skia_safe::PaintStyle::Stroke).set_stroke_width(2.0 * by);
+    let mut ring = skia_safe::PathBuilder::new();
+    skia_safe::path_utils::fill_path_with_paint(outline, &pen, &mut ring, None, Some(Matrix::scale((scale, scale)))).then_some(())?;
+    let grown = outline.op(&ring.detach(), skia_safe::PathOp::Union)?;
+    let covered = |line: &[Point]| {
+        let parts = ((line[1] - line[0]).length() / (2.0 * by)).ceil().clamp(1.0, 64.0);
+        (0..parts as usize).all(|part| stroke.contains(line[0] + (line[1] - line[0]) * ((part as f32 + 0.5) / parts)))
+    };
+    let covered = flat(&grown, scale).iter().all(|rec| rec.verb() != skia_safe::PathVerb::Line || covered(rec.points()));
+    (!grown.is_empty() && covered).then_some(grown)
+}
+
+/// Half of how far `stroke` reaches out of the convex `outline` it's all
+/// around: it's as far in
+fn half_of_ring(outline: &Path, stroke: &Path) -> Option<f32> {
+    let (all, wide) = (outline.bounds(), stroke.bounds());
+    let by = (all.left - wide.left).min(all.top - wide.top).min(wide.right - all.right).min(wide.bottom - all.bottom) / 2.0;
+    (outline.is_convex() && by > 0.0).then_some(by)
+}
+
 /// The convex `outline` as far in as the middle of `stroke`, the part of it
 /// kept inside, in lines. None unless that goes all the way around
 fn under_ring(outline: &Path, stroke: &Path, scale: f32) -> Option<Path> {
     use skia_safe::PathVerb;
-    if !outline.is_convex() {
-        return None;
-    }
-    // It's as far out of it as in
-    let (all, wide) = (outline.bounds(), stroke.bounds());
-    let by = (all.left - wide.left).min(all.top - wide.top).min(wide.right - all.right).min(wide.bottom - all.bottom) as f64 / 2.0;
-    if by <= 0.0 {
-        return None;
-    }
+    let by = half_of_ring(outline, stroke)? as f64;
     let mut corners: Vec<[f64; 2]> = Vec::new();
     for rec in flat(outline, scale).iter() {
         if let Some(&at) = rec.points().last().filter(|_| matches!(rec.verb(), PathVerb::Move | PathVerb::Line)) {
@@ -2715,9 +2732,7 @@ impl<'a> Drawer<'a> {
                 if !patterned(&geometry.paints) {
                     path = self.past_edge(path, &Matrix::default());
                 }
-                for paint in &geometry.paints {
-                    self.paint(node, paint, &path);
-                }
+                self.paints(node, &geometry.paints, &path);
                 self.canvas.restore();
             }
             Op::FillStroke | Op::ScatterBrushFill | Op::ScatterBrushFillStroke => {
@@ -3118,14 +3133,20 @@ impl<'a> Drawer<'a> {
         self.cast = was;
     }
 
-    /// How many of `nodes` after the first, a shape, are shadows inside it
+    /// How many of `nodes` after the first, a shape, are shadows inside it, or
+    /// fills of its own that blend with an opaque one it has
     fn shaded_inside(&self, nodes: &[u32]) -> usize {
         let Some(Node { op: Op::Fill, geometry: Some(rt::Geometry { path: Some(path), paints, .. }), transform, .. }) = self.tree.node(nodes[0]).map(Arc::as_ref) else { return 0 };
         if !self.aa || self.cast || patterned(paints) || paints.iter().any(|paint| blends(paint.blend_mode)) {
             return 0;
         }
         let at = rt::to_matrix(&transform.unwrap_or(rt::IDENTITY));
+        let opaque = paints.iter().any(|paint| paint.kind != Some(PaintType::Image) && !seen_through(self.images, paint));
         let inside = |&&id: &&u32| {
+            if let Some(Node { op: Op::Blend, child: Some(fill), .. }) = self.tree.node(id).map(Arc::as_ref) {
+                let Some(Node { op: Op::Fill, geometry: Some(rt::Geometry { path: Some(over), paints, .. }), transform, .. }) = self.tree.node(*fill).map(Arc::as_ref) else { return false };
+                return opaque && !patterned(paints) && same_place(&rt::to_matrix(&transform.unwrap_or(rt::IDENTITY)), &at) && self.tree.skia_path(over) == self.tree.skia_path(path);
+            }
             let Some(Node { op: Op::Mask, mask_op: Some(MaskOpType::InnerShadow), alpha_node: Some(alpha), .. }) = self.tree.node(id).map(Arc::as_ref) else { return false };
             self.tree.clip_of(*alpha, false).is_some_and(|(fill, by)| same_place(&by, &at) && self.tree.outline(fill) == Some(self.tree.skia_path(path)))
         };
@@ -3146,18 +3167,24 @@ impl<'a> Drawer<'a> {
         let bounds = bounds.with_outset((past, past));
         self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds));
         super::emit::layer(self.canvas, Some(&bounds));
-        let reaching = self.reaching(outline, &by);
+        let reaching = self.reaching(outline.clone(), &by);
         let edges = std::mem::replace(&mut self.edges, vec![reaching]);
         let fresh = std::mem::replace(&mut self.fresh, true);
         self.draw(nodes[0]);
-        self.fresh = fresh;
-        self.edges.clear();
+        self.fresh = false;
         for &id in &nodes[1..] {
             let Some(shadow) = self.tree.node(id).cloned() else { continue };
+            self.edges.clear();
+            if shadow.op == Op::Blend {
+                self.edges.push(self.reaching(outline.clone(), &by));
+                self.draw(id);
+                continue;
+            }
             if let (Some(alpha), Some(color)) = (shadow.alpha_node, shadow.color_node) {
                 self.shadow_inside(&shadow, alpha, color, bounds, false);
             }
         }
+        self.fresh = fresh;
         self.edges = edges;
         self.canvas.restore();
         self.canvas.restore();
@@ -3189,13 +3216,18 @@ impl<'a> Drawer<'a> {
     }
 
     /// The outline of `node`, moved by `by`, where it has an opaque border
-    /// all around inside it, and halfway under that. Vello, as Figma, has
-    /// each sample of a pixel in a shape or not, so what's under a border
-    /// doesn't show past it
+    /// all around inside or outside it, and halfway under that. Vello, as
+    /// Figma, has each sample of a pixel in a shape or not, so what's under a
+    /// border doesn't show past it
     fn bordered(&self, node: &Node, by: &Matrix) -> Option<Edge> {
-        if self.lens.is_none() || !self.aa || self.cast || node.op != Op::FillStroke || node.stroke_mode != Some(rt::StrokeMask::Inside) || !node.ext().instance_transforms.is_empty() {
+        if self.lens.is_none() || !self.aa || self.cast || node.op != Op::FillStroke || !node.ext().instance_transforms.is_empty() {
             return None;
         }
+        let out = match node.stroke_mode? {
+            rt::StrokeMask::Inside => false,
+            rt::StrokeMask::Outside => true,
+            _ => return None,
+        };
         let ([fill], [stroke]) = (&node.fill_geometries[..], &node.stroke_geometries[..]) else { return None };
         let hides = |paint: &Arc<rt::Paint>| paint.kind.unwrap_or(PaintType::Solid) == PaintType::Solid && !seen_through(self.images, paint);
         if !stroke.paints.iter().any(hides) {
@@ -3208,7 +3240,7 @@ impl<'a> Drawer<'a> {
         if rings.len() > 256 {
             rings.clear();
         }
-        let instead = rings.entry((outline.generation_id(), stroke.generation_id(), scale as i32)).or_insert_with(|| under_ring(&outline, &stroke, scale.exp2()).map(rt::Outline::new)).as_deref().cloned()?;
+        let instead = rings.entry((outline.generation_id(), stroke.generation_id(), out, scale as i32)).or_insert_with(|| if out { over_ring(&outline, &stroke, scale.exp2()) } else { under_ring(&outline, &stroke, scale.exp2()) }.map(rt::Outline::new)).as_deref().cloned()?;
         Some(Edge { outline, at: Matrix::concat(&self.canvas.local_to_device_as_3x3(), by), instead })
     }
 
@@ -3224,9 +3256,35 @@ impl<'a> Drawer<'a> {
             self.canvas.concat(&back);
             path = path.with_transform(&stamp);
         }
-        for paint in &geometry.paints {
-            self.paint(node, paint, &path);
+        self.paints(node, &geometry.paints, &path);
+        self.canvas.restore();
+    }
+
+    /// `paints` of `node` over each other in `path`. On a layer turned in
+    /// three dimensions they're cut by its edge once, where they come out the
+    /// same on their own: each cut there, what's under them would show
+    /// through all of them
+    fn paints(&mut self, node: &Node, paints: &[Arc<rt::Paint>], path: &Path) {
+        let alone = || paints.iter().all(|paint| !blends(paint.blend_mode)) || !matches!(paints[0].kind, Some(PaintType::Image)) && !seen_through(self.images, &paints[0]);
+        if self.lens.is_none() || !self.aa || self.cast || paints.len() < 2 || patterned(paints) || !alone() {
+            for paint in paints {
+                self.paint(node, paint, path);
+            }
+            return;
         }
+        let past = self.past(path.bounds());
+        let bounds = path.bounds().with_outset((past, past));
+        self.canvas.save();
+        self.canvas.clip_path(&self.volatile(path.clone()), ClipOp::Intersect, true);
+        super::emit::clip(self.canvas);
+        self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds));
+        super::emit::layer(self.canvas, Some(&bounds));
+        let fresh = std::mem::replace(&mut self.fresh, true);
+        for paint in paints {
+            self.paint(node, paint, &Path::rect(bounds, None));
+        }
+        self.fresh = fresh;
+        self.canvas.restore();
         self.canvas.restore();
     }
 
@@ -3260,8 +3318,19 @@ impl<'a> Drawer<'a> {
     }
 
     fn fill_stroke(&mut self, node: &Node) {
+        let border = self.bordered(node, &Matrix::default());
+        if self.lens.is_some() && self.aa {
+            let done = match node.stroke_mode {
+                Some(rt::StrokeMask::Outside) => self.outlined(node),
+                Some(rt::StrokeMask::Inside) if border.is_none() => self.lined(node),
+                _ => None,
+            };
+            if done.is_some() {
+                return;
+            }
+        }
         let edges = self.edges.len();
-        self.edges.extend(self.bordered(node, &Matrix::default()));
+        self.edges.extend(border);
         for geometry in &node.fill_geometries {
             self.painted(node, geometry);
         }
@@ -3291,6 +3360,85 @@ impl<'a> Drawer<'a> {
             self.painted(node, geometry);
         }
         self.canvas.restore();
+    }
+
+    /// `node` with a border outside it, on a layer turned in three
+    /// dimensions: drawn first, with what's over it in its place where the
+    /// shape is, as next to each other what's under both shows between them
+    fn outlined(&mut self, node: &Node) -> Option<()> {
+        let (fills, strokes) = (&node.fill_geometries, &node.stroke_geometries);
+        let paints = || fills.iter().chain(strokes).flat_map(|geometry| &geometry.paints);
+        if fills.is_empty() || strokes.iter().all(|geometry| geometry.paints.is_empty()) || patterned(&paints().cloned().collect::<Vec<_>>()) {
+            return None;
+        }
+        let hides = |geometry: &rt::Geometry| geometry.paints.iter().any(|paint| paint.kind != Some(PaintType::Image) && !seen_through(self.images, paint));
+        if fills.iter().all(hides) {
+            for geometry in strokes.iter().chain(fills) {
+                self.painted(node, geometry);
+            }
+            return Some(());
+        }
+        if fills.iter().any(|geometry| geometry.paints.is_empty()) || paints().any(|paint| blends(paint.blend_mode)) {
+            return None;
+        }
+        let bounds = strokes.iter().chain(fills).filter_map(|geometry| Some(*self.tree.skia_path(geometry.path.as_ref()?).bounds())).reduce(Rect::join2)?;
+        let past = self.past(&bounds);
+        let bounds = bounds.with_outset((past, past));
+        self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds));
+        super::emit::layer(self.canvas, Some(&bounds));
+        let fresh = std::mem::replace(&mut self.fresh, true);
+        for geometry in strokes {
+            self.painted(node, geometry);
+        }
+        for geometry in fills {
+            let Some(path) = &geometry.path else { continue };
+            let mut out = Paint::default();
+            out.set_blend_mode(BlendMode::DstOut);
+            out.set_anti_alias(true);
+            self.canvas.draw_path(&self.volatile(self.tree.skia_path(path)), &out);
+            let mut with = Paint::default();
+            with.set_blend_mode(BlendMode::Plus);
+            self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&with));
+            super::emit::layer(self.canvas, Some(&bounds));
+            self.painted(node, geometry);
+            self.canvas.restore();
+        }
+        self.fresh = fresh;
+        self.canvas.restore();
+        Some(())
+    }
+
+    /// `node` with a border inside it, on a layer turned in three dimensions,
+    /// both cut by its edge at once, as `cut_as_one`
+    fn lined(&mut self, node: &Node) -> Option<()> {
+        let [fill] = &node.fill_geometries[..] else { return None };
+        let paints = || node.stroke_geometries.iter().chain([fill]).flat_map(|geometry| &geometry.paints);
+        let hides = fill.paints.iter().any(|paint| paint.kind != Some(PaintType::Image) && !seen_through(self.images, paint));
+        if self.cast || fill.paints.is_empty() || paints().any(|paint| paint.kind == Some(PaintType::Pattern) || !hides && blends(paint.blend_mode)) {
+            return None;
+        }
+        let outline = self.tree.skia_path(fill.path.as_ref()?);
+        let past = self.past(outline.bounds());
+        let bounds = outline.bounds().with_outset((past, past));
+        self.canvas.save();
+        self.canvas.clip_path(&self.volatile(outline.clone()), ClipOp::Intersect, true);
+        super::emit::clip(self.canvas);
+        self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds));
+        super::emit::layer(self.canvas, Some(&bounds));
+        let reaching = self.reaching(outline, &Matrix::default());
+        let edges = std::mem::replace(&mut self.edges, vec![reaching]);
+        let fresh = std::mem::replace(&mut self.fresh, true);
+        self.painted(node, fill);
+        self.fresh = false;
+        self.edges.clear();
+        for geometry in &node.stroke_geometries {
+            self.painted(node, geometry);
+        }
+        self.fresh = fresh;
+        self.edges = edges;
+        self.canvas.restore();
+        self.canvas.restore();
+        Some(())
     }
 
     fn draw_layered(&mut self, id: u32) {

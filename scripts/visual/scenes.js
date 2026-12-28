@@ -1419,6 +1419,45 @@ const SCENES = {
     });
   },
 
+  // What meets at an edge on layers turned in three dimensions: borders
+  // around shapes, inside them and over their edges, and fills over fills,
+  // dark on light, so whatever shows between them does
+  async turned_edges() {
+    const turn = (n) => Object.assign(n, { transform3d: { type: "FIXED_ORDER", translateZ: 0, rotateX: 20, rotateY: 35, rotateZ: 0 } });
+    const on = (make) => async (x, y, p) => { const f = frame(p, x, y, 140, 120, solid(0.96, 0.98, 1), { clipsContent: false }); f.scene3d = { perspective: 500, preserve3d: true }; turn(make(f)); };
+    const dark = solid(0.15, 0.1, 0.3), ink = solid(0.45, 0.05, 0.2);
+    const edge = (strokeAlign, more = {}) => ({ strokes: ink, strokeWeight: 6, strokeAlign, ...more });
+    const box = (more, fills = dark) => on((f) => rect(f, 20, 20, 100, 80, fills, { cornerRadius: 14, ...more }));
+    const pointed = (more, fills = dark) => on((f) => star(f, 20, 10, 100, 100, fills, more));
+    const round = (more, fills = dark) => on((f) => oval(f, 20, 15, 100, 90, fills, more));
+    const word = (more, fills = dark) => on((f) => text(f, 15, 25, "Rag", 58, { style: "Bold", fills, ...more }));
+    const cut = (more) => on((f) => { const n = figma.subtract([rect(f, 20, 15, 100, 90, dark, { cornerRadius: 16 }), oval(f, 70, 40, 70, 60)], f); return Object.assign(n, { fills: dark, ...more }); });
+    const within = (more) => on((f) => { const g = frame(f, 22, 22, 96, 76, dark, { cornerRadius: 14, clipsContent: true, ...more }); oval(g, 30, 30, 90, 70, solid(0.1, 0.4, 0.3)); return g; });
+    const half = solid(0.1, 0.5, 0.3, 0.5), rainbow = (more) => gradient("LINEAR", RAINBOW, undefined, more);
+    await cells({
+      "outside": box(edge("OUTSIDE")),
+      "outside, a word": word(edge("OUTSIDE", { strokeWeight: 3 }), gradient("LINEAR")),
+      "outside, a star": pointed(edge("OUTSIDE", { strokeWeight: 4 })),
+      "outside, round and half there": round(edge("OUTSIDE", { strokes: solid(0.45, 0.05, 0.2, 0.5) })),
+      "outside a frame": within(edge("OUTSIDE")),
+      "inside, a word": word(edge("INSIDE", { strokeWeight: 2 })),
+      "inside, a star": pointed(edge("INSIDE", { strokeWeight: 5 })),
+      "inside, cut out": cut(edge("INSIDE")),
+      "inside a frame": within(edge("INSIDE")),
+      "inside, dashed": pointed(edge("INSIDE", { dashPattern: [10, 6] })),
+      "over its edge": pointed(edge("CENTER")),
+      "over its edge, a word": word(edge("CENTER", { strokeWeight: 2 })),
+      "round what's half there": box(edge("OUTSIDE"), solid(0.15, 0.1, 0.3, 0.5)),
+      "two lines": box(edge("OUTSIDE", { strokes: [...ink, ...half] })),
+      "its sides apart": on((f) => rect(f, 20, 20, 100, 80, dark, { strokes: ink, strokeAlign: "INSIDE", strokeTopWeight: 2, strokeRightWeight: 8, strokeBottomWeight: 12, strokeLeftWeight: 4 })),
+      "a fill over a fill": round({}, [...solid(1, 0.9, 0.2), ...dark]),
+      "fills half there": round({}, [...dark, ...half, ...rainbow({ opacity: 0.4 })]),
+      "fills that blend": round({}, [...dark, ...rainbow({ blendMode: "SCREEN", opacity: 0.4 }), { ...solid(0.3, 0.6, 0.9, 0.5)[0], blendMode: "OVERLAY" }]),
+      "blending with what's under them": round({}, [...half, ...rainbow({ blendMode: "MULTIPLY" })]),
+      "fills and a line outside": pointed(edge("OUTSIDE", { strokeWeight: 4 }), [...dark, ...rainbow({ opacity: 0.5 })]),
+    });
+  },
+
   // Layers turned in three dimensions that blur or bend what's behind them:
   // the frame they're in, layers turned beside them and the page
   async frosted() {
