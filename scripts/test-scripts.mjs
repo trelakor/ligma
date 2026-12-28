@@ -1568,6 +1568,40 @@ const FILE_CHECKS = async () => {
       for (const node of [...figma.currentPage.children]) if (!node.removed) node.remove();
     }
   });
+  await check("an effect applied with another page shown still lands", async () => {
+    for (const [id, name, settings, role] of [["repeater", "Repeater", { copies: 2 }, "copy"], ["longShadow", "Long Shadow", { length: 40 }, "made"]]) {
+      const [page, other] = file.pages;
+      const { group } = effect(id, name, settings, [role, "source"]);
+      page.selection = [group];
+      await press(`Edit ${name}`);
+      await until(() => group.children.length > 2, "no preview");
+      figma.currentPage = other;
+      await apply();
+      is([group.removed, group.children.filter((each) => each.visible && each.data["repeater-role"] === role).length > 0, other.selection.length], [false, true, 0], name);
+      figma.currentPage = page;
+      group.remove();
+    }
+  });
+  await check("a layer replaced by its effect is never gone with nothing in its place", async () => {
+    const [page, other] = file.pages;
+    const own = async (text) => (await button((each) => each.textContent === "Cancel", text)).closest("[data-ligma-effects-ui]").querySelectorAll("label");
+    const plain = async () => [...(await own("panel"))].find((each) => each.textContent.startsWith("Keep editable")).querySelector("input").click();
+    // Another page shown while the picture's made
+    for (const name of ["Bitcrush", "Disintegrate", "Dither"]) {
+      figma.currentPage = page;
+      const source = file.layer("source");
+      page.selection = [source];
+      await press("Add a Ligma effect");
+      await say(name);
+      await until(() => source.parent !== page && !source.visible, `${name}: no group`);
+      await plain();
+      await apply();
+      figma.currentPage = other;
+      await until(() => !document.querySelector("[data-ligma-effects-ui]"), `${name}: still open`);
+      is([page.children.length, page.children[0]?.visible, source.removed], [1, true, true], name);
+      page.children[0].remove();
+    }
+  });
   return checks;
 };
 const fileChecks = async () => {

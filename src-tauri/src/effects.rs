@@ -1755,6 +1755,13 @@ const PAGE_JS: &str = r##"(() => {
     if (wrap.children.length) figma.ungroup(wrap);
     else wrap.remove();
   };
+  // Selects layers on the page they're on, as another may be shown since,
+  // which can't select them
+  const selectOwn = (nodes) => {
+    let page = nodes[0];
+    while (page && page.type !== "PAGE") page = page.parent;
+    if (page) page.selection = nodes;
+  };
   // An effect with others made from it
   const underOthers = (group) => stackOf(group).indexOf(group) > 0;
   // While a stack's made again, each effect in it doesn't commit on its
@@ -2109,7 +2116,7 @@ const PAGE_JS: &str = r##"(() => {
       // Shown as it's made, so one that was hidden is shown again
       result.setSharedPluginData(PLUGIN, OFF, "");
       fitHolder(result);
-      figma.currentPage.selection = [result];
+      selectOwn([result]);
     } else {
       // Plain copies, which Repeater forgets, out of the preview's group
       for (const clone of current.clones) clone.setSharedPluginData(PLUGIN, ROLE, "");
@@ -2120,7 +2127,7 @@ const PAGE_JS: &str = r##"(() => {
       if (current.wrap && !current.wrap.removed) figma.ungroup(current.wrap);
       // A component or frame it's in stays, so it's fitted to what's left
       fitHolder(result);
-      figma.currentPage.selection = [source, ...current.clones];
+      selectOwn([source, ...current.clones]);
     }
     // Under others, it's committed with those made again above it
     if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
@@ -3720,7 +3727,7 @@ const PAGE_JS: &str = r##"(() => {
       result.setSharedPluginData(PLUGIN, DISINTEGRATE, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
       fitHolder(result);
-      figma.currentPage.selection = [result];
+      selectOwn([result]);
       // For the next effect up a stack being made again
       if (current.run && made && !current.frame) {
         const k = current.levels.full.k;
@@ -3737,7 +3744,7 @@ const PAGE_JS: &str = r##"(() => {
       if (!source.removed) source.remove();
       fitHolder(holder);
       image.name = image.name.replace(/ disintegrated$/, "");
-      figma.currentPage.selection = [image];
+      selectOwn([image]);
     }
     // The layer pictures load on goes before the commit, so its removal
     // isn't left for the next undo step
@@ -4492,7 +4499,7 @@ const PAGE_JS: &str = r##"(() => {
       result.setSharedPluginData(PLUGIN, BITCRUSH, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
       fitHolder(result);
-      figma.currentPage.selection = [result];
+      selectOwn([result]);
       // For the next effect up a stack being made again
       if (current.run && made && !current.frame) {
         const k = current.levels.full.k;
@@ -4509,7 +4516,7 @@ const PAGE_JS: &str = r##"(() => {
       if (!source.removed) source.remove();
       fitHolder(holder);
       image.name = image.name.replace(/ bitcrushed$/, "");
-      figma.currentPage.selection = [image];
+      selectOwn([image]);
     }
     // The layer pictures load on goes before the commit, so its removal
     // isn't left for the next undo step
@@ -5723,7 +5730,7 @@ const PAGE_JS: &str = r##"(() => {
       result.setSharedPluginData(PLUGIN, spec.id, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
       fitHolder(result);
-      figma.currentPage.selection = [result];
+      selectOwn([result]);
       // For the next effect up a stack being made again
       if (current.run && made && !current.frame) {
         const k = current.levels.full.k;
@@ -5739,7 +5746,7 @@ const PAGE_JS: &str = r##"(() => {
       if (!source.removed) source.remove();
       fitHolder(holder);
       image.name = image.name.replace(` (${spec.name})`, "");
-      figma.currentPage.selection = [image];
+      selectOwn([image]);
     }
     // The layer pictures load on goes before the commit, so its removal
     // isn't left for the next undo step
@@ -10211,7 +10218,7 @@ const PAGE_JS: &str = r##"(() => {
       result.setSharedPluginData(PLUGIN, FILL, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
       fitHolder(result);
-      figma.currentPage.selection = [result];
+      selectOwn([result]);
     } else {
       for (const node of nodes) node.setSharedPluginData(PLUGIN, ROLE, "");
       if (result && !result.removed) {
@@ -10221,7 +10228,7 @@ const PAGE_JS: &str = r##"(() => {
       if (current.wrap && !current.wrap.removed) figma.ungroup(current.wrap);
       // A component or frame it's in stays, so it's fitted to what's left
       fitHolder(result);
-      figma.currentPage.selection = nodes.length ? nodes : [container];
+      selectOwn(nodes.length ? nodes : [container]);
     }
     // The layer pictures load on goes before the commit, so its removal
     // isn't left for the next undo step
@@ -11423,7 +11430,7 @@ const PAGE_JS: &str = r##"(() => {
       result.setSharedPluginData(PLUGIN, OFF, "");
       fitHolder(result);
       forgetFollowed(result);
-      figma.currentPage.selection = [result];
+      selectOwn([result]);
     } else {
       for (const node of made) node.setSharedPluginData(PLUGIN, ROLE, "");
       if (result && !result.removed) {
@@ -11436,7 +11443,7 @@ const PAGE_JS: &str = r##"(() => {
       if (!keep && !source.removed) source.remove();
       // A component or frame it's in stays, so it's fitted to what's left
       fitHolder(result);
-      figma.currentPage.selection = made.length ? (keep ? [source, ...made] : made) : keep ? [source] : [];
+      selectOwn(keep ? [source, ...made] : made);
     }
     // What the effect keeps while open goes before the commit, so its
     // removal isn't left for the next undo step
@@ -14730,10 +14737,9 @@ const PAGE_JS: &str = r##"(() => {
       for (const { effect, settings, off } of [...layers].reverse()) {
         figma.currentPage.selection = [top];
         await effect.open(figma, false, settings);
-        const made = figma.currentPage.selection[0];
-        // Made from what was given, not some other effect's group that
-        // came to be selected meanwhile
-        if (!made || made === top || !effectOf(made) || sourceOf(made) !== top) throw new Error("not made");
+        // Made from what was given
+        const made = top.parent;
+        if (!effectOf(made) || sourceOf(made) !== top) throw new Error("not made");
         top = made;
         if (off) setOff(top, true);
       }
