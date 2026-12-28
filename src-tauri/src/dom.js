@@ -3,6 +3,7 @@
   // Changes at once past which everything's looked for again, rather than
   // each change looked through, as while a file loads
   const MANY = 200;
+  const EDITOR = "data-ligma-editor";
 
   // By selector: `{ selector, found, stale }`, `stale` once what's found
   // may no longer be the first there is
@@ -44,7 +45,17 @@
     }
     // What's gone from the page isn't kept from being let go of
     for (const entry of kept.values()) if (many || (entry.found && !entry.found.isConnected)) spoil(entry);
+    if (elements || many) mark();
     if (elements) tell();
+  };
+
+  // Whether there's a canvas to edit on, said on <body> before the page is
+  // next drawn, for styles to go by. `body:has(.gpu-view-content)` had the
+  // browser style all of the page again each time anything was added to it
+  const mark = () => {
+    const { body } = document;
+    const editor = !!find('[class~="gpu-view-content"]');
+    if (body && body.hasAttribute(EDITOR) !== editor) body.toggleAttribute(EDITOR, editor);
   };
 
   // `document`, not its <html>: WebView2 runs this before there is one

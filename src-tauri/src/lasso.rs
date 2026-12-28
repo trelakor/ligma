@@ -85,11 +85,14 @@ const PAGE_JS: &str = r##"(() => {
   // With the lasso picked, Figma's Pencil is on: the lasso is on with it
   const pencil = () => group()?.querySelector('[data-testid="Pencil-tool"]');
   const active = () => state.on && picked && pencil()?.getAttribute("aria-pressed") === "true";
+  const activeStyle = document.createElement("style");
   const show = () => {
     const root = document.documentElement;
     const on = active();
     if (state.on && picked) root.setAttribute(LASSO, on ? "active" : "picked");
     else root.removeAttribute(LASSO);
+    if (!on) activeStyle.remove();
+    else if (!activeStyle.isConnected) style.before(activeStyle);
     // The cursor is the lasso's over Figma's canvas only, not over the
     // color picker's own canvases
     if (on) {
@@ -1108,12 +1111,12 @@ const PAGE_JS: &str = r##"(() => {
     return curves;
   };
 
-  const style = document.createElement("style");
-  style.textContent = `
-    html[${LASSO}] [data-testid="Pencil-tool"] > svg { visibility: hidden; }
-    html[${LASSO}] [data-testid="Pencil-tool"] { position: relative; }
-    html[${LASSO}] [data-testid="Pencil-tool"]::before { content: ""; position: absolute; inset: 0; margin: auto; width: 24px; height: 24px; background-color: var(--fpl-icon-color, var(--color-icon)); -webkit-mask: ${MASK} center / 24px no-repeat; mask: ${MASK} center / 24px no-repeat; }
-    html[${LASSO}="active"] canvas[${CANVAS}] { cursor: ${CURSOR} !important; }
+  // Only in the page with the lasso on. A `:has()` that goes by a part of a
+  // class has the browser look whether any `:has()` is another's now each
+  // time any class changes, and the page's background goes by one (see
+  // appearance.rs): all of the page was styled again, 1 ms and more, for each
+  // layer pointed at
+  activeStyle.textContent = `
     html[${LASSO}="active"] ${PANEL} > :first-child h2 { visibility: hidden; position: relative; }
     html[${LASSO}="active"] ${PANEL} > :first-child h2::after { content: "Fill"; visibility: visible; position: absolute; left: 0; }
     html[${LASSO}="active"] ${PANEL} [data-testid="row-grabber"] { visibility: hidden; }
@@ -1126,6 +1129,13 @@ const PAGE_JS: &str = r##"(() => {
     html[${LASSO}="active"] ${CONTAINER} > :not([data-testid="non-consumed-style-panel"], ${STYLED}) :is(fieldset fieldset, [class*="advancedStroke"]) { display: none; }
     html[${LASSO}="active"] ${CONTAINER}[data-ligma-styled="fill"] > ${STYLED} > :first-child h2 span { visibility: hidden; position: relative; }
     html[${LASSO}="active"] ${CONTAINER}[data-ligma-styled="fill"] > ${STYLED} > :first-child h2 span::after { content: "Fill"; visibility: visible; position: absolute; left: 0; }
+  `;
+  const style = document.createElement("style");
+  style.textContent = `
+    html[${LASSO}] [data-testid="Pencil-tool"] > svg { visibility: hidden; }
+    html[${LASSO}] [data-testid="Pencil-tool"] { position: relative; }
+    html[${LASSO}] [data-testid="Pencil-tool"]::before { content: ""; position: absolute; inset: 0; margin: auto; width: 24px; height: 24px; background-color: var(--fpl-icon-color, var(--color-icon)); -webkit-mask: ${MASK} center / 24px no-repeat; mask: ${MASK} center / 24px no-repeat; }
+    html[${LASSO}="active"] canvas[${CANVAS}] { cursor: ${CURSOR} !important; }
     [${LASSO}="other"][data-ligma-place="after"] { border-top: 1px solid var(--color-border); margin-top: 8px; }
     [${LASSO}="other"][data-ligma-place="before"] { border-bottom: 1px solid var(--color-border); margin-bottom: 8px; }
     ${["stroke", "remove", "other", "remove-style"].map((part) => `html:not([${LASSO}="active"]) [${LASSO}="${part}"]`).join(", ")} { display: none !important; }

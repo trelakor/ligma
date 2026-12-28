@@ -11,6 +11,7 @@
 ///   that depends on other elements
 /// - `changed(run)` runs `run` before the next frame each time elements come
 ///   or go anywhere in the page, once a frame. Returns what stops it
+/// - `<body>` has `data-ligma-editor` while there's a canvas to edit on
 /// - `moving()` is whether the view's on the move, when what can wait should:
 ///   a few milliseconds is a frame of a fast screen
 pub const PAGE_JS: &str = include_str!("dom.js");

@@ -1267,7 +1267,7 @@ onmessage = async (event) => {
       }`;
     // Over the panels' color appearance.rs gives them (its `SEAM`)
     const css = `
-      html > body:has(.gpu-view-content), html .gpu-view-content, html .gpu-view-content > canvas {
+      html > body[data-ligma-editor], html .gpu-view-content, html .gpu-view-content > canvas {
         background-color: transparent !important; background-image: none !important;
       }
       html .gpu-view-content > canvas { opacity: 0 !important; }

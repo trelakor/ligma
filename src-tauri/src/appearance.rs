@@ -478,7 +478,7 @@ const PAGE_JS: &str = r##"(() => {
   // differently, leaving a pixel-wide gap at a panel's edge. Behind it is
   // the canvas's own black background or, past it, the transparent page
   // and the webview's white or black. Both take the panels' color
-  const SEAM = "body:has(.gpu-view-content), .gpu-view-content, .gpu-view-content > canvas { background-color: var(--color-bg) !important; }";
+  const SEAM = "body[data-ligma-editor], .gpu-view-content, .gpu-view-content > canvas { background-color: var(--color-bg) !important; }";
   // Home's Design, FigJam and Slides buttons draw their icons, white on the
   // product's color, in the menus' icon color, which light menus above
   // turn dark. They stay white, as in Figma
