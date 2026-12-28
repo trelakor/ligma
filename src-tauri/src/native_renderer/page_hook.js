@@ -2217,6 +2217,11 @@ onmessage = async (event) => {
   const PREVIEW = 1024;
   // Images Figma decodes for thumbnails, no larger than this across
   const THUMBNAIL = 512;
+  // The most bytes of `PREVIEW` copies kept at once, of those Figma's drawn
+  // none with yet, and of those it's yet to be told of. The oldest past it
+  // are kept only `SAFETY` across then and there: a file's hundreds decoded
+  // in a few seconds, or during a pan, took 2.4 MB each
+  const PREVIEWS_MOST = 96 << 20;
   // Images Figma decodes larger than it draws, made smaller on a canvas, it
   // writes as bytes (`written`) rather than copying from a bitmap, and those
   // are kept the same way
@@ -2443,7 +2448,42 @@ onmessage = async (event) => {
     // Figma's told of an image once the view's still. Made out here, as from
     // where it's decoded this would hold its file till then, 100 MB of them
     // in a pan as a file opens
-    const onceStill = (result) => hook.still().then(() => result);
+    // The pixels of those it's yet to be told of are held to `PREVIEWS_MOST`
+    const untold = new Map();
+    let untoldBytes = 0;
+    const toldOf = (result) => {
+      untoldBytes -= untold.get(result) ?? 0;
+      untold.delete(result);
+    };
+    const onceStill = (result) => {
+      const { bitmap } = result ?? {};
+      if (smalls.has(bitmap)) {
+        untold.set(result, bytesOf(bitmap));
+        untoldBytes += bytesOf(bitmap);
+        for (const [oldest] of untold) {
+          if (untoldBytes <= PREVIEWS_MOST) break;
+          toldOf(oldest);
+          justTiny(oldest);
+        }
+      }
+      return hook.still().then(() => (toldOf(result), result));
+    };
+    // The smallest copy in place of the larger, saying it's as big as it does
+    const justTiny = (result) => {
+      const { bitmap } = result;
+      const tiny = smalls.get(bitmap);
+      if (Math.max(wide.call(bitmap), high.call(bitmap)) <= THUMBNAIL) return;
+      try {
+        result.bitmap = tiny;
+      } catch {}
+      if (result.bitmap !== tiny) return;
+      Object.defineProperties(tiny, { width: { value: bitmap.width }, height: { value: bitmap.height } });
+      lesser.add(tiny);
+      if (decodes.has(bitmap)) decodes.set(tiny, decodes.get(bitmap));
+      smalls.delete(bitmap);
+      close.call(bitmap);
+      hook.images.shrunk++;
+    };
     // How Figma decodes images on the main thread, as its wasm gets it
     hook.imageIo = (value) => {
       if (!value || typeof value.decodeImage !== "function" || value.__ligmaDecode) return value;
@@ -2679,6 +2719,7 @@ onmessage = async (event) => {
       release(image.pending);
       image.pending = null;
       unwanted(image);
+      recentGone(image);
     });
     const full = (image, bitmap) => bitmap.width === image.size.width && bitmap.height === image.size.height;
     // Whether what's kept of an image is smaller than it
@@ -2720,6 +2761,7 @@ onmessage = async (event) => {
       const pending = image.pending;
       image.pending = null;
       unwanted(image);
+      recentGone(image);
       clearTimeout(image.timer);
       if (pending) hook.images.drawn++;
       if (smallerKept(image, pending)) hook.images.fromSafety++;
@@ -2758,6 +2800,7 @@ onmessage = async (event) => {
         release(image.pending);
         image.pending = null;
         unwanted(image);
+        recentGone(image);
         image.texture?.destroy();
       }
       freeSoon(image?.device ?? madeBy.get(this));
@@ -2785,6 +2828,7 @@ onmessage = async (event) => {
       if (image.wantedBy.size) return;
       const pending = image.pending;
       const { width, height } = pending?.bitmap ? pixels(pending.bitmap) : image.size;
+      if (most === SAFETY) recentGone(image);
       const scale = pending && most / Math.max(width, height);
       if (!(scale < 1)) return;
       if (most === SAFETY && pending.tiny) {
@@ -2836,6 +2880,24 @@ onmessage = async (event) => {
       if (!again) keepSmaller(image, PREVIEW);
       clearTimeout(image.timer);
       image.timer = setTimeout(() => keepSmaller(image, SAFETY), KEEP_FULL);
+      recentGone(image);
+      const bitmap = image.pending?.bitmap;
+      if (again || !image.pending?.tiny || Math.max(wide.call(bitmap), high.call(bitmap)) <= THUMBNAIL) return;
+      recentImages.set(image, bytesOf(bitmap));
+      recentBytes += bytesOf(bitmap);
+      for (const [oldest] of recentImages) {
+        if (recentBytes <= PREVIEWS_MOST) break;
+        recentGone(oldest);
+        clearTimeout(oldest.timer);
+        keepSmaller(oldest, SAFETY);
+      }
+    };
+    // Those with a `PREVIEW` copy yet to be drawn with, the oldest first
+    const recentImages = new Map();
+    let recentBytes = 0;
+    const recentGone = (image) => {
+      recentBytes -= recentImages.get(image) ?? 0;
+      recentImages.delete(image);
     };
     const pendBytes = (image, data, destination) => {
       keptBytes += data.byteLength;

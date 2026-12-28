@@ -802,6 +802,45 @@ const CHECKS = async () => {
     }
     is([real((await decode(await picture(1500, 900))).bitmap)[0], canvas.width > 0], [1024, true], "pixels of one once it's off the page");
   });
+  await check("of many photos at once, no more than 96 MB are kept larger than 128 px, for Figma to be told of or draw", async () => {
+    const file = await picture(1920, 1080, { type: "image/jpeg" });
+    const COUNT = 60;
+    const large = (bitmaps) => bitmaps.filter((bitmap) => real(bitmap)[0] === 1024).length;
+    const most = Math.floor((96 << 20) / (1024 * 576 * 4));
+    // The view on the move till all are decoded
+    const { still } = hook;
+    let rested;
+    const resting = new Promise((resolve) => (rested = resolve));
+    hook.still = () => resting;
+    const there = hook.images.there;
+    const decoding = Array.from({ length: COUNT }, () => decode(file));
+    try {
+      while (hook.images.there - there < COUNT) await wait(10);
+      await wait(100);
+    } finally {
+      hook.still = still;
+      rested();
+    }
+    const bitmaps = (await Promise.all(decoding)).map(({ bitmap }) => bitmap);
+    is(bitmaps.every(({ width, height }) => width === 1920 && height === 1080), true, "their sizes to Figma");
+    is(large(bitmaps), most, "kept at 1024 px till Figma's told");
+    // Told of them at once, and drawn none of
+    const before = hook.images.keptMB;
+    const more = [];
+    for (let i = 0; i < COUNT; i++) more.push((await decode(file)).bitmap);
+    const textures = [...bitmaps, ...more].map((bitmap) => textured(bitmap));
+    for (const bitmap of [...bitmaps, ...more]) bitmap.close();
+    const kept = hook.images.keptMB - before;
+    ok(kept < 110, `${kept} MB kept`);
+    // The latest is as it was, and any is whole for an export
+    const small = await shrunk(file, 1024);
+    is(apart(await readTexture(textures.at(-1), 1024, 576), await texturedWhole(small)), 0, "apart from the 1024 px copy");
+    await hook.imagesNeeded(() => [file.hash], "export");
+    is(apart(await readTexture(textures[0], 1920, 1080), await texturedWhole(await wholeOf(file))), 0, "the first, apart from the whole");
+    for (const texture of textures) texture.destroy();
+    is(hook.images.keptMB <= before, true, `kept once they're gone: ${hook.images.keptMB} MB of ${before}`);
+    return `${kept} MB of ${Math.round((COUNT * 2 * 1024 * 576 * 4) / 1e6)}`;
+  });
   await check("images Figma gave up on don't pile up", async () => {
     const files = await Promise.all([1, 2, 3].map(() => picture(1500, 900)));
     const closed = [];
