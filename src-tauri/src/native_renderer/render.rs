@@ -1508,6 +1508,8 @@ struct Replaced {
 /// something's dragged
 struct Strata {
     at: (i32, i32, u32),
+    /// The view's, which is made another with its corner where it was too
+    size: (i32, i32),
     phase: (f32, f32),
     /// Under what changes, over it where it's all drawn over what's under
     /// it as is, and between, each by the first and last units it's of and
@@ -7007,6 +7009,9 @@ impl Painter {
         }
         let _span = super::span::span("fill strata");
         let started = Instant::now();
+        if self.strata.as_ref().is_some_and(|strata| strata.size != (width, height)) {
+            self.drop_strata();
+        }
         let reach = Rect::from_xywh(ox as f32 / px, oy as f32 / px, width as f32 / px, height as f32 / px);
         let shown = |unit: &Unit| Rect::intersects2(&unit.bounds, &reach);
         let mut range: Option<(usize, usize)> = None;
@@ -7165,7 +7170,7 @@ impl Painter {
                 (sharp[index], built_at[index]) = (sharper[index], Instant::now());
             }
             built = timer.elapsed();
-            self.strata = Some(Strata { at, phase, layers, sharper: sharp, built: built_at, borders, members });
+            self.strata = Some(Strata { at, size: (width, height), phase, layers, sharper: sharp, built: built_at, borders, members });
         }
         // Where they were and are
         let mut areas = self.whole.as_ref().map_or_else(Vec::new, |whole| whole.patch.clone());

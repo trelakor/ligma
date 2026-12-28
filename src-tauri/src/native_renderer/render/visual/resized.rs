@@ -4,8 +4,10 @@
 
 use std::time::Instant;
 
-use super::super::EDITS_LAST;
-use super::page::Page;
+use super::super::super::rt::Value;
+use super::super::{EDITS_LAST, PAN_STILL};
+use super::editing::{paints, path_of, set_geometry};
+use super::page::{Fields, Page};
 use super::picture::Picture;
 use super::stage::{Fixture, Look, Stage};
 use super::{check, data, scenes, NEAR};
@@ -42,8 +44,40 @@ fn on_screen(look: Look, by: f64) -> Look {
     Look { scale: look.scale * by, size: (size(look.size.0), size(look.size.1)), dpr: look.dpr * by, ..look }
 }
 
-/// A layer of `name` dragged for a few frames at each of `looks` in turn
-fn dragged(name: &str, looks: impl Fn(Look) -> Vec<Look>) {
+/// Puts all of `page` in one that's dragged, over stripes that stay, past
+/// all that's looked at of it. A color alone looks the same drawn on past
+/// where it ends
+fn over_stripes(page: &mut Page) -> u32 {
+    let solid = page.solid();
+    let plain = |id: &u32| page.node(*id).op() == "FILL" && page.node(*id).place().is_some() && paints(&page.node(*id)).first().is_some_and(|paint| solid.contains(paint));
+    let mut fill = page.node(page.within(page.root).into_iter().find(plain).expect("a layer of one color"));
+    let path = page.path(path_of(&fill), |path| {
+        path.keep(|name| name != "metadata");
+        let mut stripes = Vec::new();
+        for left in (0..500).map(|at| at as f32 * 16.0) {
+            for (verb, x, y) in [(1, left, 0.0), (2, left + 8.0, 0.0), (2, left + 8.0, 8000.0), (2, left, 8000.0)] {
+                stripes.push(verb);
+                stripes.extend([x, y].iter().flat_map(|at: &f32| at.to_le_bytes()));
+            }
+            stripes.push(0);
+        }
+        path.set("commands", Value::Bytes(stripes));
+    });
+    let paint = page.paint(*solid.iter().min().unwrap(), [0.8, 0.9, 0.7]);
+    fill.put((-2000.0, -2000.0));
+    set_geometry(&mut fill, "pathIndex", Value::Uint(path));
+    set_geometry(&mut fill, "paintIndices", Value::Array(vec![Value::Uint(paint)]));
+    let mut at = Fields::default();
+    at.put((0.0, 0.0));
+    let all = page.add("STATIC_TRANSFORM_BINDING", vec![("childIndex", Value::Uint(page.root)), ("transform", at.get("transform").unwrap().clone())]);
+    let fill = page.put(fill);
+    page.root = page.add("GROUP", vec![("childIndices", Value::Array(vec![Value::Uint(fill), Value::Uint(all)]))]);
+    all
+}
+
+/// A layer of `name`, or `all` of them over what stays, dragged for a few
+/// frames at each of `looks` in turn
+fn dragged(name: &str, all: bool, looks: impl Fn(Look) -> Vec<Look>) {
     let test = std::thread::current().name().and_then(|name| name.split_once("visual::")).unwrap().1.to_string();
     super::close();
     let fixture = Fixture::open(&data().join(format!("scenes/{name}.zip")));
@@ -58,8 +92,8 @@ fn dragged(name: &str, looks: impl Fn(Look) -> Vec<Look>) {
     let mut ids: Vec<u32> = page.within(page.root).into_iter().filter(|&id| page.node(id).place().is_some() && page.count(id) <= 400 && shown(page.origin(id))).collect();
     ids.sort_by(|a, b| page.origin(*a).0.total_cmp(&page.origin(*b).0));
     assert!(ids.len() > 1);
-    let id = ids[ids.len() - 1];
     let mut page = page;
+    let id = if all { over_stripes(&mut page) } else { ids[ids.len() - 1] };
     stage.tab("dragged").send(&page.whole(), |header| first.put(header));
     let mut before = stage.still();
     let mut frames: Vec<(String, Page, Look, Picture)> = Vec::new();
@@ -75,6 +109,10 @@ fn dragged(name: &str, looks: impl Fn(Look) -> Vec<Look>) {
             if index == 0 {
                 assert!(shown.apart(&before, 8).pixels > 0, "{test}: {id} doesn't show");
                 before = shown.clone();
+            }
+            // What's edited as the view changes isn't drawn over what's kept
+            if all && step == 0 {
+                std::thread::sleep(PAN_STILL);
             }
             // What the first edit there makes, and what's gone on from it
             if step != 1 {
@@ -119,7 +157,26 @@ macro_rules! dragged {
         mod $scene {
             $(#[test]
             fn $way() {
-                super::dragged(stringify!($scene), super::$way);
+                super::dragged(stringify!($scene), false, super::$way);
+            })+
+        }
+    };
+}
+
+/// As much of the view as changes with many selected is drawn over what's
+/// under them, kept from when they started changing
+macro_rules! all_dragged {
+    ($($scene:ident)+) => {
+        mod all {
+            $(mod $scene {
+                #[test]
+                fn wider_a_little() {
+                    super::super::dragged(stringify!($scene), true, super::super::wider_a_little);
+                }
+                #[test]
+                fn taller() {
+                    super::super::dragged(stringify!($scene), true, super::super::taller);
+                }
             })+
         }
     };
@@ -128,3 +185,4 @@ macro_rules! dragged {
 dragged!(dense [wider_a_little wider narrower_and_back taller panel_on_the_left another_screen]);
 dragged!(frosted [wider_a_little wider narrower_and_back taller panel_on_the_left another_screen]);
 dragged!(blurs [wider taller another_screen]);
+all_dragged!(dense frosted blurs);
