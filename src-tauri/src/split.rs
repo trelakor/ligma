@@ -136,6 +136,8 @@ pub const CARRY_JS: &str = r#"(() => {
     const boxes = nodes.map((n) => n.absoluteBoundingBox ?? { x: n.x, y: n.y, width: n.width, height: n.height });
     return { x: Math.min(...boxes.map((b) => b.x)), y: Math.min(...boxes.map((b) => b.y)) };
   };
+  // The main components in `nodes`, which Figma may paste instances of
+  const mains = (nodes) => nodes.flatMap((n) => [n, ...(n.findAll?.(() => true) ?? [])]).filter((n) => n.type === "COMPONENT").length;
   const clipboard = (type, data) => {
     const target = document.querySelector("input.focus-target");
     if (!target) return false;
@@ -180,6 +182,7 @@ pub const CARRY_JS: &str = r#"(() => {
       if (!selection.length) return (press = null);
       press.nodes = selection;
       press.at = box(selection);
+      press.from = selection.map((node) => ({ node, parent: node.parent, index: node.parent?.children?.indexOf(node), at: node.relativeTransform }));
       press.on = under(figma, selection, press.pointer);
     }
     if (!inside(halves.theirs, e.clientX, e.clientY)) return;
@@ -190,7 +193,7 @@ pub const CARRY_JS: &str = r#"(() => {
     const data = new DataTransfer();
     if (!clipboard("copy", data) || !data.getData("text/html")) return;
     // Where it was grabbed, from where it was when pressed
-    out = { nodes, was: nodes.map(contents), html: data.getData("text/html"), offset: { x: press.at.x - press.pointer.x, y: press.at.y - press.pointer.y }, at: [e.clientX, e.clientY] };
+    out = { nodes, from: press.from, was: nodes.map(contents), mains: mains(nodes), html: data.getData("text/html"), offset: { x: press.at.x - press.pointer.x, y: press.at.y - press.pointer.y }, at: [e.clientX, e.clientY] };
     press = null;
     window.__ligmaSplitAsk?.("carry");
   }, true);
@@ -199,7 +202,7 @@ pub const CARRY_JS: &str = r#"(() => {
     held = false;
   }, true);
   Object.defineProperty(window, "__ligmaCarryOut", {
-    value: () => out && { html: out.html, offset: out.offset, count: out.nodes.length, at: out.at },
+    value: () => out && { html: out.html, offset: out.offset, count: out.nodes.length, at: out.at, mains: out.mains, file: location.pathname },
   });
   // Puts `nodes` with `offset` from the point of the canvas at `x`, `y`
   const follow = (figma, nodes, offset, x, y) => {
@@ -223,10 +226,11 @@ pub const CARRY_JS: &str = r#"(() => {
     },
   });
   // Once they're in the other file, after Figma has finished the drag here:
-  // it won't take them away mid-drag
+  // it won't take them away mid-drag. Where only a copy came in, they go
+  // back where they were instead
   Object.defineProperty(window, "__ligmaCarryDone", {
     value: (moved) => {
-      const { nodes = [], was = [] } = out ?? {};
+      const { nodes = [], was = [], from = [] } = out ?? {};
       out = null;
       if (!moved) {
         // On the page they're on, as another may be shown since
@@ -241,6 +245,15 @@ pub const CARRY_JS: &str = r#"(() => {
       const started = performance.now();
       const remove = () => {
         const waiting = held && performance.now() - started < 1500;
+        if (!waiting && moved === "copied") {
+          for (const { node, parent, index, at } of from.sort((a, b) => a.index - b.index)) {
+            try {
+              if (node.parent.id !== parent.id) parent.insertChild(Math.min(index, parent.children.length), node);
+              node.relativeTransform = at;
+            } catch {}
+          }
+          return;
+        }
         if (!waiting) {
           nodes.forEach((node, i) => {
             try {
@@ -277,7 +290,7 @@ pub const CARRY_JS: &str = r#"(() => {
     return known;
   };
   Object.defineProperty(window, "__ligmaCarryIn", {
-    value: ({ html, offset, count, at }) => {
+    value: ({ html, offset, count, at, mains, file }) => {
       const figma = api();
       carried = null;
       if (!figma) return;
@@ -289,7 +302,7 @@ pub const CARRY_JS: &str = r#"(() => {
       const pages = new Map([[page, within(page, [figma.viewport.center, world(figma, ...at)])]]);
       // Figma doesn't always mark the paste as handled: what lands tells
       clipboard("paste", data);
-      const now = (carried = { offset, page, pages, count, nodes: null, at: null, started: performance.now() });
+      const now = (carried = { offset, page, pages, count, mains, file, nodes: null, at: null, started: performance.now() });
       const look = () => {
         if (carried !== now || now.nodes) return;
         if (api()) landed();
@@ -330,7 +343,9 @@ pub const CARRY_JS: &str = r#"(() => {
       if (landed()) follow(figma, carried.nodes, carried.offset, x, y);
     },
   });
-  // With `keep`, true if what was carried came in, false if not; without,
+  // With `keep`, true if what was carried came in, false if not, and
+  // "copied" if the main components in it are still only where they were,
+  // as deleting them there would leave their instances without; without,
   // it's deleted again, not undone, as the last to undo may be the user's.
   // Null while the paste is still landing, for a while
   Object.defineProperty(window, "__ligmaCarryEnd", {
@@ -347,7 +362,8 @@ pub const CARRY_JS: &str = r#"(() => {
       } else if (carried.at) {
         window.__ligmaCarryMove(...carried.at);
       }
-      const { page } = carried;
+      const { page, file } = carried;
+      const had = carried.mains;
       const nodes = carried.nodes?.filter((n) => !n.removed) ?? [];
       carried = null;
       if (!keep) {
@@ -359,6 +375,7 @@ pub const CARRY_JS: &str = r#"(() => {
         return false;
       }
       if (nodes.length) page.selection = nodes;
+      if (nodes.length && had && (file === location.pathname || mains(nodes) < had)) return "copied";
       return nodes.length > 0;
     },
   });
@@ -944,12 +961,12 @@ fn carry(app: &AppHandle, from: u32) {
         });
         match rx.recv_timeout(std::time::Duration::from_secs(2)).as_deref() {
             Ok("null") => std::thread::sleep(std::time::Duration::from_millis(50)),
-            Ok(answer) => break answer == "true",
-            Err(_) => break false,
+            Ok(answer @ ("true" | "\"copied\"")) => break answer.to_owned(),
+            _ => break "false".to_owned(),
         }
     };
     let _ = source.eval(format!("window.__ligmaCarryDone?.({moved})"));
-    let _ = crate::tabs::select(app, if moved { to } else { from });
+    let _ = crate::tabs::select(app, if moved == "false" { from } else { to });
 }
 
 /// Where tab `id`'s half of its split was last laid out, in logical pixels

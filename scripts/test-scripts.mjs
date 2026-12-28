@@ -674,12 +674,12 @@ const CHECKS = async () => {
     // As it lands: not under the pointer yet
     const add = (to, node) => (to.appendChild(node), node);
     const pageOf = (id) => layer(undefined, { id, type: "PAGE", selection: [], children: [], absoluteBoundingBox: undefined });
-    const start = (count = 1) => {
+    const start = (count = 1, more = {}) => {
       const page = (window.figma.currentPage = pageOf("0:7"));
       const theirs = [add(page, layer(3))];
       const frame = add(page, layer(-200, { type: "FRAME", width: 400, height: 400, children: [] }));
       theirs.push(frame, add(frame, layer(4)));
-      window.__ligmaCarryIn({ html: "<p>", offset: { x: 0, y: 0 }, count, at: [500, 300] });
+      window.__ligmaCarryIn({ html: "<p>", offset: { x: 0, y: 0 }, count, at: [500, 300], ...more });
       const was = () => theirs.map(({ id, x, y, removed, parent }) => [id, x, y, removed, parent.id].join());
       return { page, frame, theirs, was };
     };
@@ -777,6 +777,21 @@ const CHECKS = async () => {
           move();
           is([ending(keep), ours.removed, ours.x !== 7, theirs.x, theirs.removed, was(), page.selection.length], [...ends, true, 50, false, before, 0], `${how}, landed on the page shown`);
         }
+        // Figma pastes a main component as an instance of it, and a set in
+        // its own file as another set
+        for (const [what, type, mains, file, told] of [
+          ["a main component", "INSTANCE", 1, "/design/other/x", "copied"],
+          ["a set", "COMPONENT_SET", 1, "/design/other/x", true],
+          ["a set in its own file", "COMPONENT_SET", 1, location.pathname, "copied"],
+          ["a frame in its own file", "FRAME", 0, location.pathname, true],
+        ]) {
+          const { page } = start(1, { mains, file });
+          const variant = { id: "5:99", type: "COMPONENT" };
+          const ours = add(page, layer(7, { type, findAll: (is) => (type === "COMPONENT_SET" ? [variant] : []).filter(is) }));
+          page.selection = [ours];
+          move();
+          is([ending(keep), ours.removed], [keep && told, !keep], `${how}, ${what}`);
+        }
       }
     } finally {
       delete performance.now;
@@ -815,6 +830,45 @@ const CHECKS = async () => {
         window.__ligmaCarryDone(true);
         await wait(120);
         is(frame.removed, !left, `${what}: taken away`);
+      }
+      // What only a copy landed of stays, back where it was
+      {
+        const box = canvas.getBoundingClientRect();
+        const make = (id, type, more) => ({
+          id, type, width: 2e5, height: 2e5, removed: false, relativeTransform: [[1, 0, -1e5], [0, 1, -1e5]],
+          get x() { return this.relativeTransform[0][2]; }, set x(x) { this.relativeTransform = [[1, 0, x], [0, 1, this.y]]; },
+          get y() { return this.relativeTransform[1][2]; }, set y(y) { this.relativeTransform = [[1, 0, this.x], [0, 1, y]]; },
+          get absoluteBoundingBox() { return { x: this.x, y: this.y, width: this.width, height: this.height }; },
+          findAll: (is) => [].filter(is), remove() { this.removed = true; }, ...more,
+        });
+        const holder = (id, type) => ({
+          id, type, children: [],
+          insertChild(at, node) {
+            const from = node.parent.children;
+            from.splice(from.indexOf(node), 1);
+            this.children.splice(at, 0, node);
+            node.parent = this;
+          },
+        });
+        const page = Object.assign(holder("0:9", "PAGE"), { selection: [] });
+        const frame = holder("6:1", "FRAME");
+        const nodes = ["6:2", "6:3", "6:4"].map((id) => make(id, id === "6:3" ? "RECTANGLE" : "COMPONENT", { parent: frame }));
+        frame.children.push(...nodes);
+        frame.parent = page;
+        page.children.push(frame);
+        page.selection = [nodes[2], nodes[0]];
+        window.figma.currentPage = page;
+        press("pointerdown", box.left + 50, 1);
+        press("pointermove", box.left + 60, 1);
+        press("pointermove", 700, 1);
+        press("pointerup", 700, 0);
+        is([window.__ligmaCarryOut()?.mains, window.__ligmaCarryOut()?.file], [2, location.pathname], "a main component: carried");
+        // As the drag out of its frame does
+        for (const node of [nodes[0], nodes[2]]) page.insertChild(0, node);
+        window.__ligmaCarryFollow(900, 500);
+        window.__ligmaCarryDone("copied");
+        await wait(120);
+        is([frame.children.map((n) => n.id), nodes.map((n) => [n.removed, n.x, n.y])], [["6:2", "6:3", "6:4"], nodes.map(() => [false, -1e5, -1e5])], "a main component: back where it was");
       }
     } finally {
       window.__ligmaSplit(false);
