@@ -1000,9 +1000,10 @@ await check("frames sent by another name, or none, leave Figma's worker all it's
   }
 });
 await check("a frame that can't be handed over has the whole scene sent, and Figma's renderer draws if none can for a second", async () => {
-  const { now } = performance;
+  // By the test's own clock, as a computer busy with others takes any time
+  const began = performance.now();
   let later = 0;
-  performance.now = () => now.call(performance) + later;
+  performance.now = () => began + later;
   const failing = (tab, how) => async (more) => {
     if (how === "on its way") tab.answer = 500;
     // Read as it's made, not copied by the test
