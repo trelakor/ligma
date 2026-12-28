@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::super::super::present::{COARSE_SHOWN, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
-use super::super::{FINER_TIMES, MADE_SMALLER, MADE_SMALLER_AT_ONCE, OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, VELLO_PACE, WORK};
+use super::super::{ATLAS_IN_TEST, FINER_TIMES, MADE_SMALLER, MADE_SMALLER_AT_ONCE, NO_ROOM_IN_TEST, OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, VELLO_PACE, WORK};
 use super::bursts::{Cards, ACROSS, APART, BLUE, GRAY, GREEN, RED, SQUARES};
 use super::editing::{boxed, set_geometry};
 use super::memory::gpu_used;
@@ -432,6 +432,50 @@ fn finer_only_so_many_times() {
     if first == 0 || shown[0] == 0 || begun.load(Ordering::Relaxed) > FINER_TIMES {
         fail(test, &[], &format!("a tile was begun {first} times opened, then {shown:?}"));
     }
+}
+
+/// Vello's atlas has this much room while it's held, however the test ends
+struct Room(u64);
+
+impl Room {
+    fn of(pixels: u64) -> Room {
+        Room(ATLAS_IN_TEST[0].swap(pixels, Ordering::Relaxed))
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        ATLAS_IN_TEST[0].store(self.0, Ordering::Relaxed);
+    }
+}
+
+/// `count` cards with photos no other has, opened at `look`
+fn photos(count: usize, look: Look) -> (Cards, Stage) {
+    super::close();
+    let mut cards = Cards::new();
+    let group = cards.group(count, 0, GRAY, 0);
+    cards.show(&[group]);
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    stage.tab("photos").send(&cards.page.clone().whole(), |header| look.put(header));
+    (cards, stage)
+}
+
+/// A part of a tile drawn as fine as fits that Vello ran out of room for is
+/// drawn again with the room it needs, not left coarse
+#[test]
+fn as_fine_where_vello_ran_out_of_room() {
+    let test = "others::as_fine_where_vello_ran_out_of_room";
+    let look = Look::new(-10.0, -10.0, 1.07, (1060, 1060)).on_pixels();
+    let all = photos(400, look).1.still();
+    let _room = Room::of(12 << 20);
+    let (cards, mut stage) = photos(400, look);
+    stage.still();
+    // With all its photos there, as any that come have it drawn again
+    NO_ROOM_IN_TEST.store(6, Ordering::Relaxed);
+    stage.tab("again").send(&cards.page.clone().whole(), |header| look.put(header));
+    let shown = stage.still();
+    assert_eq!(NO_ROOM_IN_TEST.swap(0, Ordering::Relaxed), 0, "{test}: none ran out");
+    check(test, &shown, "with room for all", &all, &SQUARES);
 }
 
 /// After hundreds of edits here and there, as the view rests, pans and zooms,

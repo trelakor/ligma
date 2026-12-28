@@ -851,6 +851,10 @@ const FINER_TIMES: u32 = 3;
 #[cfg(test)]
 static FINER_BEGUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// How many more parts of tiles drawn so are to have run out of room
+#[cfg(test)]
+static NO_ROOM_IN_TEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// The four quarters of the part of a view at (`x`, `y`), `w` by `h`
 fn quarters((x, y, w, h): (i32, i32, i32, i32)) -> [(i32, i32, i32, i32); 4] {
     let (left, top) = (w - w / 2, h - h / 2);
@@ -2069,6 +2073,8 @@ struct DrawnTiles {
     started: Instant,
     submitted: Duration,
     span: (i32, i32, i32, i32),
+    /// Only this part of it drawn, as fine as fits, see `finer_again`
+    finer: Option<skia_safe::IRect>,
 }
 
 /// Where in a tile images or blurs were drawn coarser than they're wanted, as
@@ -5120,7 +5126,7 @@ impl Painter {
                 0 => stats,
                 count => format!("patched={count} parts={} covering={} {stats}", parts.len(), parts.iter().map(|part| part.width() * part.height()).sum::<i32>()),
             };
-            Ok(DrawnTiles { tiles, first, renders: 0, fence: self.gpu.signal(), exact, counts, stats, started, submitted: started.elapsed(), span: (x0, y0, x1 - x0 + 1, y1 - y0 + 1) })
+            Ok(DrawnTiles { tiles, first, renders: 0, fence: self.gpu.signal(), exact, counts, stats, started, submitted: started.elapsed(), span: (x0, y0, x1 - x0 + 1, y1 - y0 + 1), finer: None })
         });
         drop(had);
         self.await_check(drawn.map_err(fail)?);
@@ -5186,6 +5192,7 @@ impl Painter {
         self.pipelined = true;
         let rendered = self.vello_render(left, top, (0.0, 0.0), part.width(), part.height(), px, reach, None, false, None);
         self.pipelined = false;
+        let again = finer.is_some().then_some(part);
         let drawn = rendered.and_then(|(out, _, stats, _)| {
             let _span = super::span::span("copy out");
             let image = gpu::images::borrow_texture_from(&mut self.gpu.context, &out.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None).ok_or("Vello's texture")?;
@@ -5217,7 +5224,7 @@ impl Painter {
                 resized,
                 ..DrawnTile::new(key, tex)
             };
-            Ok(DrawnTiles { tiles: vec![tile], first: key, renders: 0, fence: self.gpu.signal(), exact: true, counts, stats, started, submitted: started.elapsed(), span: (key.x, key.y, 1, 1) })
+            Ok(DrawnTiles { tiles: vec![tile], first: key, renders: 0, fence: self.gpu.signal(), exact: true, counts, stats, started, submitted: started.elapsed(), span: (key.x, key.y, 1, 1), finer: again })
         });
         self.await_check(drawn?);
         Ok(())
@@ -5414,6 +5421,11 @@ impl Painter {
             Some(vello) => vello.check(drawn.renders).map(|short| (short, vello.waited, std::mem::take(&mut vello.stages))),
             None => Err("no Vello".into()),
         };
+        #[cfg(test)]
+        let checked = match drawn.finer.is_some() && NO_ROOM_IN_TEST.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |left| left.checked_sub(1)).is_ok() {
+            true => Ok((Some("as a test has it".to_string()), Duration::ZERO, String::new())),
+            false => checked,
+        };
         let (waited, stages) = match checked {
             Ok((None, waited, stages)) => (waited, stages),
             failed => {
@@ -5423,7 +5435,13 @@ impl Painter {
                 match failed {
                     // Drawn again with the room it needs where it's still
                     // wanted
-                    Ok((Some(why), ..)) if !why.starts_with("too big") => trace(|| format!("  vello ran out of room, drawing again: {why}")),
+                    Ok((Some(why), ..)) if !why.starts_with("too big") => {
+                        trace(|| format!("  vello ran out of room, drawing again: {why}"));
+                        let finer = self.tiles.get_mut(&drawn.first).and_then(|tile| tile.coarse.finer.as_mut());
+                        if let Some((finer, part)) = finer.zip(drawn.finer) {
+                            finer.0.push(part);
+                        }
+                    }
                     Ok((Some(why), ..)) | Err(why) => self.vello_cannot(drawn.first, &why),
                     Ok((None, ..)) => {}
                 }
