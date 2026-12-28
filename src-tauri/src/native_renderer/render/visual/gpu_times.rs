@@ -413,3 +413,64 @@ fn gpu_times() {
     }
     assert!(!super::super::super::hung::HUNG.load(Ordering::SeqCst), "Windows stopped the GPU meanwhile, see D3D12 above");
 }
+
+/// What layers with a blur behind them in 3D take the GPU, those of
+/// `LIGMA_VISUAL_OWN="scenes/panes"` or another scene: all of it drawn from
+/// nothing, and one of them moved a step at a time
+#[test]
+#[ignore = "only says how long things take"]
+fn frosted_in_3d() {
+    use super::page::Page;
+    const SIZE: (u32, u32) = (1640, 1160);
+    let middle = |mut all: Vec<f64>| {
+        all.sort_by(f64::total_cmp);
+        (all[all.len() / 2], all[0], all[all.len() * 9 / 10])
+    };
+    hook(&super::super::super::present::Device::open().expect("a GPU").device, 2048);
+    let scene = std::env::var("LIGMA_VISUAL_OWN").unwrap_or("scenes/panes".into());
+    open(&scene, true, |open| {
+        for scale in [1.0, 2.0] {
+            let look = Look::new(0.0, 0.0, scale, SIZE);
+            let mut took = Vec::new();
+            for round in 0..14 {
+                submissions();
+                open.start(look).rest(Till::Shown);
+                std::thread::sleep(Duration::from_millis(20));
+                let all = busy(&submissions());
+                // The first has what it needs made
+                took.extend((round > 1).then_some(all));
+            }
+            let (half, least, most) = middle(took);
+            println!("\n3d|{scene} at {scale}|from nothing {half:.3} ms, {least:.3} at least, {most:.3} at 90 %");
+        }
+        let mut page = Page::read(&open.fixture.frames[0]);
+        let panes: Vec<u32> = page.ids().into_iter().filter(|&id| page.node(id).op() == "STATIC_TRANSFORM_BINDING" && page.node(id).place().is_some() && page.node(id).get("childIndex").and_then(|child| child.num()).is_some_and(|child| page.node(child as u32).op() == "METADATA")).collect();
+        let scale = 2.0;
+        let mut look = Look::new(0.0, 0.0, scale, SIZE);
+        let (mut all, mut worst) = (Vec::new(), Vec::new());
+        for index in 0..8 {
+            let id = panes[(index * 2 + 1) * panes.len() / 16];
+            let (x, y) = page.origin(page.id(id));
+            look = Look { x: (x as f64 - 300.0).max(0.0), y: (y as f64 - 200.0).max(0.0), ..look };
+            let was = page.node(id).place().unwrap();
+            let stage = open.tab();
+            stage.send(&page.whole(), |header| look.put(header));
+            stage.still();
+            let mut took = Vec::new();
+            for step in 0..24 {
+                let by = step as f32 * 0.5;
+                let body = page.edit(&[id], |_, _, node| node.put((was.0 + by, was.1 + by * 0.4)));
+                submissions();
+                stage.send(&body, |header| look.put(header));
+                stage.rest(Till::Shown);
+                std::thread::sleep(Duration::from_millis(8));
+                took.push(busy(&submissions()));
+            }
+            let (half, _, most) = middle(took.split_off(4));
+            all.push(half);
+            worst.push(most);
+        }
+        println!("3d|{scene} moved at {scale}|a step {:.3} ms, each layer's {all:.2?}, at 90 % {worst:.2?}", all.iter().sum::<f64>() / all.len() as f64);
+        *STAMPS.lock().unwrap() = None;
+    });
+}
