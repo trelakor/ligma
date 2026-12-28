@@ -998,6 +998,9 @@ static DRAWN_AGAIN: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::at
 /// kept of units gone through to let go of what's of none
 #[cfg(test)]
 static WORK: [std::sync::atomic::AtomicUsize; 7] = [const { std::sync::atomic::AtomicUsize::new(0) }; 7];
+/// Units looked at to find those over what's drawn
+#[cfg(test)]
+pub(super) static UNITS_LOOKED_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Has an edit made after this last till the next, however long that takes
 /// to draw, as where the processor draws it takes longer than one lasts
 #[cfg(test)]
@@ -2470,6 +2473,8 @@ pub struct Painter {
     /// How far into its pixel the view is, as Figma draws from there
     phase: (f32, f32),
     units: Vec<Unit>,
+    /// Where they are, see `units_over`
+    runs: super::runs::Runs,
     /// Where there's anything drawn, in units, all `units` cover
     content: Option<Rect>,
     /// By unit, zoom level and whether edges are anti-aliased
@@ -3000,11 +3005,6 @@ fn let_go<V, S: std::hash::BuildHasher>(map: &mut HashMap<(usize, bool), V, S>, 
     }
 }
 
-/// Where there's anything drawn, in units
-fn content(units: &[Unit]) -> Option<Rect> {
-    units.iter().map(|unit| unit.bounds).reduce(|all, bounds| Rect::join2(all, bounds))
-}
-
 impl Painter {
     pub fn new(mut gpu: Gpu, requests: Arc<Requests>, effects: Sender<Job>, kept: Kept, hub: Arc<Hub>) -> Self {
         let opened = gpu.vello.take();
@@ -3077,6 +3077,7 @@ impl Painter {
             seeds_asked: HashMap::new(),
             phase: (0.0, 0.0),
             units: Vec::new(),
+            runs: Default::default(),
             content: None,
             pictures: Default::default(),
             unrecorded: Default::default(),
@@ -4922,6 +4923,18 @@ impl Painter {
         Some(Duration::ZERO)
     }
 
+    /// The units over `area`, in the order they're drawn, each with which it
+    /// is of them all
+    fn units_over(&self, area: Rect) -> impl Iterator<Item = (usize, &Unit)> {
+        let look = move |index: usize| {
+            #[cfg(test)]
+            UNITS_LOOKED_AT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let unit = &self.units[index];
+            Rect::intersects2(&unit.bounds, &area).then_some((index, unit))
+        };
+        self.runs.over(area).filter_map(look)
+    }
+
     /// Whether there's a tile at `key` with nothing in it
     fn is_blank(&self, key: &TileKey) -> bool {
         self.tiles.get(key).zip(self.blank.as_ref()).is_some_and(|(tile, (blank, _))| Arc::ptr_eq(&tile.tex, blank))
@@ -4943,7 +4956,7 @@ impl Painter {
     /// draws a little, and a texture of its own
     fn put_blank(&mut self, key: TileKey) -> bool {
         let (area, px) = (key.area(), key.px());
-        if self.is_drawing(&key) || self.units.iter().any(|unit| Rect::intersects2(&unit.bounds, &area) && unit.bounds.width().max(unit.bounds.height()) * px >= 0.5) {
+        if self.is_drawing(&key) || self.units_over(area).any(|(_, unit)| unit.bounds.width().max(unit.bounds.height()) * px >= 0.5) {
             return false;
         }
         if self.blank.is_none() {
@@ -5524,7 +5537,10 @@ impl Painter {
         let column = |at: f32| tiles_from(at, px, first.x);
         let row = |at: f32| tiles_from(at, px, first.y);
         let mut around = Vec::new();
-        for unit in &self.units {
+        // Those a tile further out too, for what rounding puts in it
+        let near = |from: i32, over: i32| ((from - over - 1) as f32 * TILE as f32 / px, (from + over + 2) as f32 * TILE as f32 / px);
+        let ((left, right), (top, bottom)) = (near(first.x, over_x), near(first.y, over_y));
+        for (_, unit) in self.units_over(Rect::new(left, top, right, bottom)) {
             let b = &unit.bounds;
             if b.width().max(b.height()) * px < 0.5 {
                 continue;
@@ -5913,16 +5929,10 @@ impl Painter {
         let (mut units, mut counts, mut inexact, mut skia_took, mut kinds) = (0, Counts::default(), 0, Duration::ZERO, String::new());
         let level = super::vello::level(px);
         // Of those it draws alone, as hashing them all takes a while
-        let stamps: Vec<u64> = self
-            .units
-            .iter()
-            .enumerate()
-            .map(|(index, unit)| {
-                if !Rect::intersects2(&unit.bounds, &reach) || !within(index) {
-                    return 0;
-                }
-                self.stamp(unit, self.tree.as_ref().zip(unit.place.as_ref()).map(|(tree, place)| tree.content(place.id)))
-            })
+        let stamped_units: Vec<(usize, u64)> = self
+            .units_over(reach)
+            .filter(|(index, unit)| within(*index) && unit.bounds.width().max(unit.bounds.height()) * px >= 0.5)
+            .map(|(index, unit)| (index, self.stamp(unit, self.tree.as_ref().zip(unit.place.as_ref()).map(|(tree, place)| tree.content(place.id)))))
             .collect();
         let stamped = started.elapsed();
         let (mut put_took, mut append_took) = (Duration::ZERO, Duration::ZERO);
@@ -5940,7 +5950,7 @@ impl Painter {
         let edge = PATCH_EDGE as f64;
         plan.parts = self.part.iter().flat_map(|(parts, _)| parts).map(|part| vello::kurbo::Rect::new(part.left as f64 - edge, part.top as f64 - edge, part.right as f64 + edge, part.bottom as f64 + edge)).collect();
         plan.page = self.page_color().filter(|_| !self.off_page);
-        plan.under = self.page_under(self.units.iter().enumerate().filter(|(index, unit)| within(*index) && Rect::intersects2(&unit.bounds, &reach)).map(|(_, unit)| unit));
+        plan.under = self.page_under(self.units_over(reach).filter(|(index, _)| within(*index)).map(|(_, unit)| unit));
         let whole = vello::kurbo::Rect::new(0.0, 0.0, w as f64, h as f64);
         let part = self.part.clone();
         let near = |unit: &Unit| part.as_ref().is_none_or(|(_, areas)| areas.iter().any(|area| Rect::intersects2(&unit.bounds, area)));
@@ -5953,7 +5963,7 @@ impl Painter {
                 let (images, units_all) = (&self.images, &self.units);
                 // The units in view, by index, with the fragment each draws,
                 // where there's one of use yet
-                let mut shown: Vec<(usize, Option<(usize, bool, i32)>)> = Vec::new();
+                let mut shown: Vec<(usize, Option<(usize, bool, i32)>)> = Vec::with_capacity(stamped_units.len());
                 // Dev tools: the units drawn with the most paths
                 let mut biggest: Vec<(u32, u32, u32, Rect)> = Vec::new();
                 // Those to encode, by where they're shown, with what stands
@@ -5963,10 +5973,8 @@ impl Painter {
                 let mut jobs: Vec<(usize, Option<(usize, bool, i32)>, bool)> = Vec::new();
                 let mut whole_tree = true;
                 let finding = super::span::span("find fragments");
-                for (index, (unit, &stamp)) in units_all.iter().zip(&stamps).enumerate() {
-                    if !Rect::intersects2(&unit.bounds, &reach) || unit.bounds.width().max(unit.bounds.height()) * px < 0.5 || !within(index) {
-                        continue;
-                    }
+                for &(index, stamp) in &stamped_units {
+                    let unit = &units_all[index];
                     if unit.place.is_none() {
                         whole_tree = false;
                         break;
@@ -6099,7 +6107,7 @@ impl Painter {
                         match made {
                             Some(made) => {
                                 made_count += 1;
-                                fragments.insert(key, Encoded { stamp: stamps[shown[at].0], made: Box::new(made), used: now });
+                                fragments.insert(key, Encoded { stamp: stamped_units[at].1, made: Box::new(made), used: now });
                             }
                             None => reused += 1,
                         }
@@ -10933,7 +10941,8 @@ impl Painter {
                 }
             }
             drop(alone_span);
-            self.content = content(&units);
+            self.runs.update(units.len(), |at| units[at].bounds, 0, 0);
+            self.content = self.runs.content();
             self.units = units;
             self.take_moved(gone, &moved);
             self.take_worn(gone, &new);
@@ -11000,7 +11009,8 @@ impl Painter {
                 }
             };
         }
-        self.content = content(&units);
+        self.runs.update(units.len(), |at| units[at].bounds, 0, 0);
+        self.content = self.runs.content();
         self.units = units;
         let mut backdrops = Vec::new();
         fn blurs(scene: &Scene, slot: usize, out: &mut Vec<(Rect, f32)>) {

@@ -23,7 +23,7 @@ use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
 use super::super::super::tree::{HASHED_ALONE, TOLD_APART};
 use super::super::super::validation::EXPECTED;
-use super::super::{Counted, Painter, COUNTED, EDITS_LAST, FRAGMENTS_KEPT, FRAMES_FOR_DRAWING, MAKING_HELD, TILES_DRAWN, WHOLE_AHEAD, WORK};
+use super::super::{Counted, Painter, COUNTED, EDITS_LAST, FRAGMENTS_KEPT, FRAMES_FOR_DRAWING, MAKING_HELD, TILES_DRAWN, UNITS_LOOKED_AT, WHOLE_AHEAD, WORK};
 use super::memory::gpu_used;
 use super::page::{Fields, Page};
 use super::picture::Picture;
@@ -158,9 +158,9 @@ pub struct Edit {
     pub name: &'static str,
     /// Closer up than all of the page
     pub near: Look,
-    first: Vec<Vec<u8>>,
+    pub first: Vec<Vec<u8>>,
     pub steps: Vec<Vec<u8>>,
-    turns: Vec<Vec<u8>>,
+    pub turns: Vec<Vec<u8>>,
     /// The page after all of them
     after: Page,
 }
@@ -825,6 +825,31 @@ fn a_faded_or_blurred_frame_isnt_encoded_again() {
         let [.., encoded, _] = work_of(name, 20);
         assert_eq!(encoded, 0, "units encoded for each step of {name}");
     }
+}
+
+/// Every unit of the page was looked at, several times over, for each tile
+/// drawn or left blank, to find the few in it
+#[test]
+fn whats_drawn_looks_at_the_units_near_it() {
+    super::close();
+    let (fixture, scene) = small();
+    let mut stage = Stage::open(&fixture, true, None);
+    let near = scene.look.zoomed(0.35);
+    stage.tab("moved").send(&scene.page.clone().whole(), |header| near.put(header));
+    stage.still();
+    let units = stage.sizes().iter().find(|(name, _)| *name == "units").unwrap().1;
+    let mut looked = |step: f64, steps: usize| {
+        let before = UNITS_LOOKED_AT.load(Ordering::SeqCst);
+        for at in 1..=steps {
+            stage.look(near.moved(at as f64 * step, 0.0));
+            stage.rest(Till::Drawn);
+        }
+        (UNITS_LOOKED_AT.load(Ordering::SeqCst) - before) / steps
+    };
+    // Over what's drawn already, then onto more
+    let (nudged, panned) = (looked(2.0, 20), looked(60.0, 20));
+    println!("of {units} units, {nudged} looked at each time it's nudged and {panned} as it's panned");
+    assert!(nudged < units / 4, "{nudged} of {units} units looked at each time it's nudged");
 }
 
 /// Each two of thousands of areas changed were looked at to merge them, a

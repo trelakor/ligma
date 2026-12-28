@@ -589,3 +589,88 @@ fn cpu() {
         taken("at rest", stage, seconds(10), |_, _| {});
     });
 }
+
+/// What the thread that draws takes over each step of moving over a made-up
+/// big page and editing it, one step at a time: `LIGMA_VISUAL_PAGE="34 2500"`
+/// says how many frames and layers are in it. `LIGMA_VISUAL_ROUNDS=4` only
+/// says what the thread took of each, that many times over
+#[test]
+#[ignore = "only says how much of the processor it takes"]
+fn page() {
+    use super::super::{TILES_DRAWN, UNITS_LOOKED_AT, WORK};
+    use super::editing::{edits, Scene};
+    super::close();
+    let given = |name: &str, or: &str| std::env::var(name).unwrap_or(or.into());
+    let size: Vec<usize> = given("LIGMA_VISUAL_PAGE", "34 2500").split_whitespace().map(|size| size.parse().unwrap()).collect();
+    let only = given("LIGMA_VISUAL_SPEED", "");
+    let rounds: usize = given("LIGMA_VISUAL_ROUNDS", "0").parse().unwrap();
+    let fixture = super::stage::Fixture::open(&super::data().join("scenes/dense.zip"));
+    let scene = Scene::big(&fixture, size[0], size[1]);
+    BARE.store(true, Ordering::Relaxed);
+    let mut stage = Stage::open(&fixture, true, None);
+    let near = scene.look.zoomed(0.35);
+    let whole = scene.page.clone().whole();
+    let mut run = |name: &str, body: &[u8], from: Look, act: &dyn Fn(&mut Stage) -> usize, ready: &dyn Fn(&mut Stage)| {
+        if !only.is_empty() && !only.split('|').any(|only| name.contains(only)) {
+            return;
+        }
+        let begin = |stage: &mut Stage, name: &str| {
+            stage.tab(name).send(body, |header| from.put(header));
+            stage.rest(Till::Still);
+            ready(stage);
+        };
+        if rounds == 0 {
+            begin(&mut stage, name);
+            println!("{} nodes, {} units", scene.page.len(), stage.sizes().iter().find(|(name, _)| *name == "units").unwrap().1);
+            taken(name, &mut stage, Duration::ZERO, |stage, _| {
+                act(stage);
+            });
+        }
+        for round in 0..rounds {
+            begin(&mut stage, &format!("{name} {round}"));
+            let counts = || {
+                let cycles: u64 = threads().into_values().filter(|(name, _)| name == "native-render").map(|(_, cycles)| cycles).sum();
+                [cycles as usize, ALLOCATED[0].load(Ordering::Relaxed) as usize, UNITS_LOOKED_AT.load(Ordering::Relaxed), WORK[0].load(Ordering::Relaxed), WORK[1].load(Ordering::Relaxed), TILES_DRAWN[0].load(Ordering::Relaxed)]
+            };
+            let before = counts();
+            let steps = act(&mut stage);
+            let after = counts();
+            let [cycles, made, looked, encoded, drawn, tiles] = std::array::from_fn(|at| (after[at] - before[at]) as f64 / steps as f64);
+            println!("{name}: {:.0} us a step, {made:.0} allocations, {looked:.0} units looked at, {encoded:.1} encoded, {drawn:.0} drawn, {tiles:.2} tiles", cycles / a_ms() * 1000.0);
+        }
+    };
+    let step = |stage: &mut Stage, look: Look| {
+        stage.look(look);
+        stage.rest(Till::Drawn);
+    };
+    const STEPS: usize = 20;
+    for (name, from, looks) in [
+        ("nudged", near, (&|at| near.moved(at * 2.0, 0.0)) as &dyn Fn(f64) -> Look),
+        ("panned near", near, &|at| near.moved(at * 60.0, at * 20.0)),
+        ("panned far", scene.look, &|at| scene.look.moved(at * 40.0, at * 10.0)),
+        ("zoomed", scene.look, &|at| scene.look.zoomed(scene.look.scale * 1.05f64.powf(at))),
+    ] {
+        let act = |stage: &mut Stage| {
+            (1..=STEPS).for_each(|at| step(stage, looks(at as f64)));
+            STEPS
+        };
+        run(name, &whole, from, &act, &|_| {});
+    }
+    for (mut page, edit) in edits(&scene, "", STEPS) {
+        let send = |stage: &mut Stage, frames: &[Vec<u8>]| {
+            for frame in frames {
+                stage.send(frame, |header| edit.near.put(header));
+                stage.rest(Till::Drawn);
+            }
+            frames.len()
+        };
+        let whole = page.whole();
+        run(edit.name, &whole, edit.near, &|stage| send(stage, &edit.steps), &|stage| {
+            send(stage, &edit.first);
+        });
+        run(&format!("{}, undone and redone", edit.name), &whole, edit.near, &|stage| send(stage, &edit.turns), &|stage| {
+            send(stage, &edit.first);
+            send(stage, &edit.steps);
+        });
+    }
+}
