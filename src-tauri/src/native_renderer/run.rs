@@ -1049,11 +1049,19 @@ pub fn stop() {
         ctx.stop.store(true, Ordering::SeqCst);
         // On a GPU that's gone nothing's shown that Figma's canvas has to be
         // there before, and the next can't start till all have let go of it
-        if ctx.hub.lost.load(Ordering::SeqCst) {
+        let lost = ctx.hub.lost.load(Ordering::SeqCst);
+        if lost {
             let _ = ctx.messages.send(Msg::Quit);
         }
         let replaced = std::mem::take(&mut *ctx.replaced.lock().unwrap());
-        replaced.iter().for_each(give_back);
+        for webview in &replaced {
+            // Hidden ones needn't be drawn by Figma's till it's started over
+            if lost && !shown(&ctx, webview.label()) {
+                rest(webview);
+            } else {
+                give_back(webview);
+            }
+        }
         // After it's marked stopped, which `open` looks at after asking for
         // them, so they're never left on
         TICKS.lock().unwrap().run(false);

@@ -1179,6 +1179,8 @@ once! {
     closed_as_it_opens: "open 0; open 1; + close 1";
     /// Its window stayed, empty
     closed_as_it_is_dragged_out: "open 0; open 1; + out 0; + close 0; + close 0";
+    /// Figma's renderer drew the hidden one, and Ligma was sent it too
+    gpu_lost_with_a_tab_hidden: "renderer 1; open 0; open 1; lost";
 }
 
 #[test]
