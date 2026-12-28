@@ -4084,13 +4084,14 @@ impl<'a> Drawer<'a> {
         let fitted = self.fitted.filter(|_| self.lens.is_none());
         let asks = if fitted.is_some() { EFFECT_TEXELS / 1.25 * 1.06 } else { 1.42 };
         let Some(mut img) = self.images.get(&key) else {
-            if !self.missing_images.iter().any(|(missing, _)| *missing == key) {
-                let place = image_place(paint, w, h);
-                self.missing_images.push((key, (place.width().max(place.height()) * node_scale * self.px * asks) as f64));
+            let asks = (image_width(paint, w, h) * node_scale * self.px * asks) as f64;
+            match self.missing_images.iter_mut().find(|(missing, _)| *missing == key) {
+                Some((_, wide)) => *wide = wide.max(asks),
+                None => self.missing_images.push((key, asks)),
             }
             return None;
         };
-        let (to_node, tile) = image_layout(paint, w, h, img)?;
+        let (to_node, tile) = image_layout(paint, w, h, img.original)?;
         let iw = img.original.0 as f32;
         let shown = draw::image_scale(&to_node) * node_scale * iw * self.px;
         let kept = img.image.width() as f32;
@@ -4963,10 +4964,24 @@ pub(super) fn image_place(paint: &rt::Paint, w: f32, h: f32) -> Rect {
     at.map_rect(Rect::from_wh(1.0, 1.0)).0
 }
 
-/// How image fill `paint` lays `img` in a `w` by `h` node: what maps the
-/// original's pixels to the node's coordinates, and how it tiles
-pub(super) fn image_layout(paint: &rt::Paint, w: f32, h: f32, img: &Img) -> Option<(Matrix, TileMode)> {
-    let (iw, ih) = (img.original.0 as f32, img.original.1 as f32);
+/// How wide all of image fill `paint` is in a `w` by `h` node before it's come,
+/// by the size Figma says it has, for one that's cropped or tiled to be asked
+/// for as big as it's needed at once, not again once it has. As big as where
+/// it goes if it doesn't say
+pub(super) fn image_width(paint: &rt::Paint, w: f32, h: f32) -> f32 {
+    let side = |side: Option<i32>| side.and_then(|side| u32::try_from(side).ok()).filter(|side| *side > 0);
+    let original = side(paint.original_image_width).zip(side(paint.original_image_height)).filter(|_| paint.emoji_id.is_none());
+    let laid = original.and_then(|original| Some(draw::image_scale(&image_layout(paint, w, h, original)?.0) * original.0 as f32));
+    laid.filter(|wide| wide.is_finite() && *wide > 0.0).unwrap_or_else(|| {
+        let place = image_place(paint, w, h);
+        place.width().max(place.height())
+    })
+}
+
+/// How image fill `paint` lays an image `original` big in a `w` by `h` node:
+/// what maps the original's pixels to the node's coordinates, and how it tiles
+pub(super) fn image_layout(paint: &rt::Paint, w: f32, h: f32, original: (u32, u32)) -> Option<(Matrix, TileMode)> {
+    let (iw, ih) = (original.0 as f32, original.1 as f32);
     let mode = paint.image_scale_mode.unwrap_or(rt::ImageScaleMode::Fill);
     let (to_node, tile) = match mode {
         rt::ImageScaleMode::Tile => {
@@ -5028,6 +5043,37 @@ pub(super) fn single_draw(tree: &Tree, id: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A photo's asked for as wide before it's here as once it is, however
+    /// it's laid. Where Figma says nothing of its size, as wide as its node
+    #[test]
+    fn as_wide_before_it_comes() {
+        use rt::{ImageScaleMode, Paint};
+        let modes = [ImageScaleMode::Fill, ImageScaleMode::Fit, ImageScaleMode::Tile, ImageScaleMode::Stretch];
+        // A third of it across and half of it down
+        let crop = Some([1.0 / 3.0, 0.0, 0.2, 0.0, 0.5, 0.1]);
+        for (mode, degrees, size) in modes.into_iter().flat_map(|mode| [0.0, 90.0].into_iter().flat_map(move |degrees| [(4000, 3000), (300, 900)].map(|size| (mode, degrees, size)))) {
+            let paint = |width, height| Paint {
+                image_scale_mode: Some(mode),
+                image_rotation_deg: Some(degrees),
+                image_scaling_factor: Some(0.5),
+                transform: crop,
+                original_image_width: width,
+                original_image_height: height,
+                ..Paint::default()
+            };
+            let said = paint(Some(size.0), Some(size.1));
+            let (to_node, _) = image_layout(&said, 200.0, 100.0, (size.0 as u32, size.1 as u32)).unwrap();
+            let here = draw::image_scale(&to_node) * size.0 as f32;
+            assert_eq!(image_width(&said, 200.0, 100.0), here, "{size:?} turned {degrees}");
+            for unsaid in [paint(None, None), paint(Some(0), Some(size.1)), paint(Some(size.0), Some(-1)), paint(Some(size.0), None)] {
+                assert_eq!(image_width(&unsaid, 200.0, 100.0), 200.0);
+            }
+        }
+        // Squeezed to nothing, there's no telling
+        let flat = Paint { image_scale_mode: Some(ImageScaleMode::Stretch), transform: Some([0.0; 6]), original_image_width: Some(40), original_image_height: Some(30), ..Paint::default() };
+        assert_eq!(image_width(&flat, 200.0, 100.0), 200.0);
+    }
 
     /// Written out as text, what thousands of nodes draw took longer to hash
     /// than all else of a change to them

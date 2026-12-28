@@ -1268,6 +1268,27 @@ fn shaders_on_images_that_never_come() {
     });
 }
 
+/// A photo cropped, turned or tiled in what it fills is asked for as big as
+/// it's needed the first time. It was asked for as big as what it fills, then
+/// again once here, a third of a page's photos twice
+#[test]
+fn photos_are_asked_for_once() {
+    let test = "memory::photos_are_asked_for_once";
+    for scene in ["images", "photos", "turned_things"] {
+        open(&format!("scenes/{scene}"), true, |open| {
+            open.stage.forget();
+            DECODED.lock().unwrap().replace(Vec::new());
+            open.start(super::view(scene, "x1")).still();
+            let had = DECODED.lock().unwrap().take().unwrap();
+            let mut keys: Vec<&str> = had.iter().map(|one| &*one.0).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            println!("{test}: {scene}'s {} images had {} times", keys.len(), had.len());
+            assert_eq!(keys.len(), had.len(), "{test}: some of {scene}'s images were had again: {:?}", had.iter().map(|one| (&one.0[..one.0.len().min(6)], one.1, one.2)).collect::<Vec<_>>());
+        });
+    }
+}
+
 /// Images made smaller at rest are noted in the tiles that drew them, to be
 /// drawn again with what changes over them. A small part of a tile that's
 /// drawn again leaves the rest as noted

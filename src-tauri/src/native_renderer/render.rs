@@ -6257,6 +6257,12 @@ impl Painter {
         let tex = if !copy { out } else { self.vello_copy(&out, w, h)? };
         let asked_span = super::span::span("units asked");
         self.lacking.clear();
+        // One yet to come is asked for once, as wide as any of them needs it
+        let mut widest: HashMap<&str, f64> = HashMap::new();
+        for (key, width) in asked.iter().flat_map(|(_, _, kept, drawn)| kept.as_deref().into_iter().chain([drawn])).flat_map(|asked| &asked.missing) {
+            let wide = widest.entry(key.as_str()).or_default();
+            *wide = wide.max(*width);
+        }
         for (unit, bounds, kept, drawn) in &asked {
             let (unit, bounds) = (*unit, *bounds);
             // As it was encoded, then what's drawn in it for the view. Their
@@ -6298,7 +6304,10 @@ impl Painter {
                 if zooming && index >= missing_count && in_view.is_some_and(|view| !Rect::intersects2(&at, &view)) {
                     continue;
                 }
-                self.ask(std::slice::from_ref(image), Some(at));
+                match widest.get(name(image)).filter(|wide| **wide > image.1) {
+                    Some(&wide) => self.ask(&[(image.0.clone(), wide)], Some(at)),
+                    None => self.ask(std::slice::from_ref(image), Some(at)),
+                }
             }
             for key in images().map(name) {
                 if !key.starts_with(EFFECT) {

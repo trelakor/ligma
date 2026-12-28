@@ -4986,7 +4986,7 @@ impl<'a> Encoder<'a> {
                     return Some(false);
                 };
                 let (w, h) = (size[0].max(1e-3), size[1].max(1e-3));
-                let (to_node, tile) = tree::image_layout(paint, w, h, img)?;
+                let (to_node, tile) = tree::image_layout(paint, w, h, img.original)?;
                 let covered = to_node.map_rect(Rect::from_wh(img.original.0 as f32, img.original.1 as f32)).0;
                 // A brush's stamps go past the box it's laid over, where
                 // there's none of it
@@ -5017,13 +5017,17 @@ impl<'a> Encoder<'a> {
         let node_scale = self.m.scale_x().hypot(self.m.skew_y()) * shows;
         let place = tree::image_place(paint, w, h);
         let Some(img) = self.images.get(&key) else {
-            if !self.asked.missing.iter().any(|(missing, _)| *missing == key) {
-                self.place_asked(&key, place);
-                self.asked.missing.push((key, (place.width().max(place.height()) * node_scale * ASKED as f32) as f64));
+            let asks = (tree::image_width(paint, w, h) * node_scale * ASKED as f32) as f64;
+            match self.asked.missing.iter_mut().find(|(missing, _)| *missing == key) {
+                Some((_, wide)) => *wide = wide.max(asks),
+                None => {
+                    self.place_asked(&key, place);
+                    self.asked.missing.push((key, asks));
+                }
             }
             return Picture::Nothing;
         };
-        let Some((to_node, tile)) = tree::image_layout(paint, w, h, img) else { return Picture::Nothing };
+        let Some((to_node, tile)) = tree::image_layout(paint, w, h, img.original) else { return Picture::Nothing };
         let (iw, ih) = (img.original.0 as f32, img.original.1 as f32);
         let shown = draw::image_scale(&to_node) * node_scale * iw;
         let kept = img.image.width() as f32;
