@@ -1441,7 +1441,7 @@ const launch = async (html, sources) => {
 
 // What's written to the file while others edit it too, each check by name
 // `half` is which of every two checks to do, as they're done in two pages
-const FILE_CHECKS = async (half) => {
+const FILE_CHECKS = async (part, parts) => {
   const checks = [];
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const is = (value, expected, what) => {
@@ -1454,7 +1454,7 @@ const FILE_CHECKS = async (half) => {
   const { figma, __file: file } = window;
   let count = 0;
   const check = async (name, run) => {
-    if (count++ % 2 !== half) return;
+    if (count++ % parts !== part) return;
     try {
       await run();
       checks.push([name, null]);
@@ -2292,9 +2292,10 @@ const FILE_CHECKS = async (half) => {
   });
   return checks;
 };
-const fileChecks = async (half) => {
+const FILE_PAGES = 4;
+const fileChecks = async (part) => {
   const { evaluate, errors } = await launch(PAGE, [`(${BEFORE})()`, `(${FILE})()`, ...scriptsOf(true)]);
-  const checks = await evaluate(`(${FILE_CHECKS})(${half})`);
+  const checks = await evaluate(`(${FILE_CHECKS})(${part}, ${FILE_PAGES})`);
   return [...checks, ["no script failed while the file's edited", errors.size ? [...errors].join("\n        ") : null]];
 };
 
@@ -2337,7 +2338,7 @@ const acted = async (sources, [hook, page] = []) => {
 let failed = 0;
 try {
   const costs = Promise.all([acted([]), acted(scriptsOf(true)), acted(scriptsOf(true), rendererOf())]);
-  const written = Promise.all([fileChecks(0), fileChecks(1)]);
+  const written = Promise.all(Array.from({ length: FILE_PAGES }, (_, part) => fileChecks(part)));
   costs.catch(() => {});
   written.catch(() => {});
   const { send, evaluate, errors, timed } = await launch(PAGE, [`(${BEFORE})()`, `window.__row = ${JSON.stringify(row(0))}`, ...scriptsOf(!!process.env.ALL)]);
