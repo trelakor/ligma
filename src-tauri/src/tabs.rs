@@ -2167,6 +2167,12 @@ fn close_tabs(app: &AppHandle, ids: &[u32]) -> tauri::Result<()> {
         for window in &emptied {
             state.actives.remove(window);
         }
+        // At once, so whatever closes or moves it before it's selected has
+        // another selected in its place
+        for &id in &next {
+            let window = state.tabs.iter().find(|tab| tab.id == id).map(|tab| tab.window.clone());
+            state.actives.extend(window.map(|window| (window, id)));
+        }
         (next, emptied)
     };
     // And any begun meanwhile, before they were gone
@@ -2242,8 +2248,11 @@ fn move_to_window(app: &AppHandle, id: u32, target: &str, index: usize, back: bo
             return Ok(());
         }
         let next = (state.actives.get(&source) == Some(&id)).then(|| state.without(&source, id, back));
-        if next.is_some() {
-            state.actives.remove(&source);
+        // At once, as in `close_tabs`
+        match next {
+            Some(Some(next)) => _ = state.actives.insert(source.clone(), next),
+            Some(None) => _ = state.actives.remove(&source),
+            None => {}
         }
         let mut tab = state.tabs.remove(from);
         tab.window = target.to_owned();

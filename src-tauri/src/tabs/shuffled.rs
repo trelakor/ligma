@@ -1378,6 +1378,8 @@ once! {
     closed_as_its_split: "open 0; open 1; open 2; split 2 1; split 0 2; + close 3";
     /// It went back to a window that was closing, and was lost with it
     back_as_its_window_closes: "open 0; open 1; out 2; there 1 0";
+    /// The second was to be shown for the first, and nothing was
+    neighbors_dragged_out_at_once: "open 0; open 1; open 2; out 2; + out 1";
     /// It was left blank
     crashed_again: "open 0; crash 0; crash 0";
 }
