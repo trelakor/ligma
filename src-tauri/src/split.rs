@@ -133,9 +133,15 @@ pub const CARRY_JS: &str = r#"(() => {
     const { center, zoom } = figma.viewport;
     return middle && { x: center.x + (x - middle[0]) / zoom, y: center.y + (y - middle[1]) / zoom };
   };
+  const spot = (n) => n.absoluteBoundingBox ?? { x: n.x, y: n.y };
   const box = (nodes) => {
-    const boxes = nodes.map((n) => n.absoluteBoundingBox ?? { x: n.x, y: n.y, width: n.width, height: n.height });
-    return { x: Math.min(...boxes.map((b) => b.x)), y: Math.min(...boxes.map((b) => b.y)) };
+    const spots = nodes.map(spot);
+    return { x: Math.min(...spots.map((b) => b.x)), y: Math.min(...spots.map((b) => b.y)) };
+  };
+  // Where each of `nodes` is from the corner of them all
+  const spread = (nodes) => {
+    const corner = box(nodes);
+    return new Map(nodes.map((n) => [n, { x: spot(n).x - corner.x, y: spot(n).y - corner.y }]));
   };
   // The main components in `nodes`, which Figma may paste instances of
   const mains = (nodes) => nodes.map((n) => window.__ligmaFigma.of(n)).flatMap((n) => [n, ...(n.findAll?.(() => true) ?? [])]).filter((n) => n.type === "COMPONENT").length;
@@ -188,6 +194,7 @@ pub const CARRY_JS: &str = r#"(() => {
       if (!selection.length) return (press = null);
       press.nodes = selection;
       press.at = box(selection);
+      press.spread = spread(selection);
       press.from = selection.map((node) => ({ node, parent: node.parent, index: node.parent?.children?.indexOf(node), at: node.relativeTransform }));
       press.on = under(figma, selection, press.pointer);
     }
@@ -199,7 +206,7 @@ pub const CARRY_JS: &str = r#"(() => {
     const data = new DataTransfer();
     if (!clipboard("copy", data) || !data.getData("text/html")) return;
     // Where it was grabbed, from where it was when pressed
-    out = { nodes, from: press.from, was: nodes.map(contents), mains: mains(nodes), html: data.getData("text/html"), offset: { x: press.at.x - press.pointer.x, y: press.at.y - press.pointer.y }, at: [e.clientX, e.clientY] };
+    out = { nodes, spread: press.spread, from: press.from, was: nodes.map(contents), mains: mains(nodes), html: data.getData("text/html"), offset: { x: press.at.x - press.pointer.x, y: press.at.y - press.pointer.y }, at: [e.clientX, e.clientY] };
     press = null;
     window.__ligmaSplitAsk?.("carry");
   }, true);
@@ -210,25 +217,35 @@ pub const CARRY_JS: &str = r#"(() => {
   Object.defineProperty(window, "__ligmaCarryOut", {
     value: () => out && { html: out.html, offset: out.offset, count: out.nodes.length, at: out.at, mains: out.mains, file: location.pathname },
   });
-  // Puts `nodes` with `offset` from the point of the canvas at `x`, `y`
-  const follow = (figma, nodes, offset, x, y) => {
+  // Puts `nodes` with `offset` from the point of the canvas at `x`, `y`, as
+  // they were `spread`. Each goes to its own place, not as far as the rest,
+  // so one Figma moves itself or won't have moved, as a connector may be,
+  // doesn't take the others along. True if they're all there
+  const follow = (figma, { nodes, spread, offset }, x, y) => {
     const pointer = world(figma, x, y);
-    nodes = nodes.filter((n) => !n.removed);
-    if (!pointer || !nodes.length) return;
-    const now = box(nodes);
-    const dx = pointer.x + offset.x - now.x;
-    const dy = pointer.y + offset.y - now.y;
-    if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return;
-    for (const node of nodes) {
-      node.x += dx;
-      node.y += dy;
+    if (!pointer) return true;
+    const away = (node) => {
+      const [at, from] = [spot(node), spread.get(node)];
+      return { x: pointer.x + offset.x + from.x - at.x, y: pointer.y + offset.y + from.y - at.y };
+    };
+    const there = nodes.filter((n) => !n.removed);
+    for (const node of there) {
+      try {
+        const by = away(node);
+        if (Math.abs(by.x) > 1e-6) node.x += by.x;
+        if (Math.abs(by.y) > 1e-6) node.y += by.y;
+      } catch {}
     }
+    return there.every((node) => {
+      const by = away(node);
+      return Math.abs(by.x) < 1 && Math.abs(by.y) < 1;
+    });
   };
   // Keeps what's carried out under the pointer too, for it coming back
   Object.defineProperty(window, "__ligmaCarryFollow", {
     value: (x, y) => {
       const figma = api();
-      if (figma && out) follow(figma, out.nodes, out.offset, x, y);
+      if (figma && out) follow(figma, out, x, y);
     },
   });
   // Once they're in the other file, after Figma has finished the drag here:
@@ -338,6 +355,7 @@ pub const CARRY_JS: &str = r#"(() => {
           page.appendChild(node);
         } catch {}
       }
+      carried.spread = spread(fresh);
     }
     return carried.nodes;
   };
@@ -346,12 +364,13 @@ pub const CARRY_JS: &str = r#"(() => {
       const figma = api();
       if (!figma || !carried) return;
       carried.at = [x, y];
-      if (landed()) follow(figma, carried.nodes, carried.offset, x, y);
+      if (landed()) carried.there = follow(figma, carried, x, y);
     },
   });
   // With `keep`, true if what was carried came in, false if not, and
   // "copied" if the main components in it are still only where they were,
-  // as deleting them there would leave their instances without; without,
+  // as deleting them there would leave their instances without, or if some
+  // of it couldn't be put where it was dropped; without,
   // it's deleted again, not undone, as the last to undo may be the user's.
   // Null while the paste is still landing, for a while
   Object.defineProperty(window, "__ligmaCarryEnd", {
@@ -368,7 +387,7 @@ pub const CARRY_JS: &str = r#"(() => {
       } else if (carried.at) {
         window.__ligmaCarryMove(...carried.at);
       }
-      const { page, file } = carried;
+      const { page, file, there = true } = carried;
       const had = carried.mains;
       const nodes = carried.nodes?.filter((n) => !n.removed) ?? [];
       carried = null;
@@ -381,6 +400,7 @@ pub const CARRY_JS: &str = r#"(() => {
         return false;
       }
       if (nodes.length) page.selection = nodes;
+      if (nodes.length && !there) return "copied";
       if (nodes.length && had && (file === location.pathname || mains(nodes) < had)) return "copied";
       return nodes.length > 0;
     },

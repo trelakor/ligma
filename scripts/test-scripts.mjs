@@ -876,6 +876,26 @@ const CHECKS = async () => {
           move();
           is([ending(keep), ours.removed], [keep && told, !keep], `${how}, ${what}`);
         }
+        // One Figma won't have moved, as a connector attached to others may
+        // be, leaves the rest where they belong, however far they're taken
+        for (const [what, told] of [["refusing", "copied"], ["staying", "copied"], ["following by itself", true]]) {
+          const { page } = start(3);
+          const [first, last] = [layer(100), layer(130)];
+          const stuck = layer(0);
+          let to = 0;
+          for (const key of ["x", "y"])
+            Object.defineProperty(stuck, key, {
+              get: () => (what === "following by itself" ? first[key] - 100 : 0),
+              set: () => { to++; if (what !== "staying") throw new Error("Cannot move"); },
+            });
+          const ours = [first, stuck, last].map((each) => add(page, each));
+          page.selection = ours;
+          for (const x of [500, 900, 700]) window.__ligmaCarryMove(x, 400);
+          const box = canvas.getBoundingClientRect();
+          const at = [700 - box.left - box.width / 2 + 100, 700 - box.left - box.width / 2 + 130];
+          is([first.x, last.x].map(Math.round), at.map(Math.round), `${how}, with one ${what}: the others`);
+          is([ending(keep), ours.map(({ removed }) => removed)], [keep && told, ours.map(() => !keep)], `${how}, with one ${what}`);
+        }
       }
     } finally {
       delete performance.now;
