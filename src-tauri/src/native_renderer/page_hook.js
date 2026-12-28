@@ -75,11 +75,6 @@
           publisher.abandonInFlightDecodes();
         } catch {}
       }),
-    // Changes when the scene might have, for what's worked out from it to
-    // be worked out again, and each second regardless
-    get playback() {
-      return edits + Math.floor(performance.now() / 1000);
-    },
     // Figma's noise octaves, once worked out (see below)
     octaves: null,
   });
@@ -557,6 +552,47 @@
   // over it (see `Frame::edits` in tree.rs)
   const changes = (f, length) => f.updateMode === 0 || length > 16 || !!f.releasedNodeIds?.length;
 
+  // What the frame before drew the canvas from, another for another page
+  let rootSent = null;
+
+  // Which nodes have animated custom effects, which Figma works out by going
+  // over the page several times a frame, 3 to 5 ms in a file with many. It
+  // reads its scene and which page is shown, and nothing of the view. It's
+  // gone over again as those may have changed, or as the code of another
+  // effect has come, which may say it's animated. What else there may be is
+  // looked for each second it's asked for, but between frames and with the
+  // view still, as it'd cost a pan a frame each time. A drag's moves and
+  // resizes don't change it
+  const PLAYBACK_FOR = 1000;
+  const playback = { of: null, nodes: null, edits: 0, effects: 0, at: 0, due: false };
+  const playbackAgain = () => {
+    playback.due = false;
+    const { of, nodes, edits: before } = playback;
+    // Gone over since, as something changed
+    if (before !== edits || performance.now() - playback.at < PLAYBACK_FOR) return;
+    try {
+      playbackNow(of);
+    } catch {
+      return void (playback.nodes = null);
+    }
+    // Figma draws again with those, as it may do nothing till it's asked to
+    if (nodes?.length !== playback.nodes?.length || nodes?.some((node, i) => node.guid !== playback.nodes[i].guid)) dispatchEvent(new Event("resize"));
+  };
+  const playbackNow = (of) => {
+    const nodes = of.__ligmaPlaybackNodes();
+    Object.assign(playback, { of, nodes, edits, effects: of._codeComponents?.size, at: performance.now() });
+    return nodes;
+  };
+  hook.playbackNodes = (of) => {
+    const { nodes } = playback;
+    if (!nodes || playback.of !== of || playback.edits !== edits || playback.effects !== of._codeComponents?.size) return playbackNow(of);
+    if (!playback.due && performance.now() - playback.at >= PLAYBACK_FOR) {
+      playback.due = true;
+      hook.still().then(() => (window.requestIdleCallback ? requestIdleCallback(playbackAgain, { timeout: PLAYBACK_FOR }) : setTimeout(playbackAgain)));
+    }
+    return nodes;
+  };
+
   // True when Ligma takes the frame in place of Figma's worker
   function frame(params) {
     const f = params?.frame;
@@ -576,7 +612,8 @@
         loading(f, length);
       } catch {}
     }
-    if (!hook.panels?.dragging && edited) edits++;
+    if (f.canvasRootNodeId !== rootSent || (!hook.panels?.dragging && edited)) edits++;
+    rootSent = f.canvasRootNodeId;
     if (hook.pushTo) {
       try {
         send(f, edited);
@@ -1358,16 +1395,12 @@ onmessage = async (event) => {
           ),
       },
       {
-        // Which nodes have animated custom effects, which Figma's threaded
-        // renderer works out by walking the page several times a frame,
-        // 3 to 5 ms a frame in a file with many, a third of a pan's frame.
-        // It's kept till the scene changes (`playback`), and a drag's moves
-        // and resizes don't change it
+        // Which nodes have animated custom effects (see `playbackNodes`)
         match: (source) => source.includes("getPlaybackNodes(){") && source.includes("hasAnimatedCustomEffectOrDescendant"),
         source: (source) =>
           source.replace(
             "getPlaybackNodes(){",
-            "getPlaybackNodes(){const h=window.__ligmaHook;if(!h)return this.__ligmaPlaybackNodes();if(this.__ligmaPlaybackAt!==h.playback||!this.__ligmaPlayback){this.__ligmaPlayback=this.__ligmaPlaybackNodes();this.__ligmaPlaybackAt=h.playback}return this.__ligmaPlayback}__ligmaPlaybackNodes(){",
+            "getPlaybackNodes(){return window.__ligmaHook?.playbackNodes?.(this)??this.__ligmaPlaybackNodes()}__ligmaPlaybackNodes(){",
           ),
       },
       {

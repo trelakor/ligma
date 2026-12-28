@@ -333,21 +333,6 @@ await check("nothing's worked out for a trace unless Ligma traces", async () => 
   is([memory.dom, long, typeof first, typeof ran], [12000, [], "number", "number"], "what a trace gets");
   is(observed.filter((type) => type === "long-animation-frame").length, 1, "long frames watched while it traces");
 });
-await check("what's worked out from the scene is again as it changes, and each second", async () => {
-  const at = hook.playback;
-  send(frame());
-  const same = hook.playback;
-  send(frame({ renderTreeForest: new Uint8Array(17) }));
-  const { now } = performance;
-  ok(same - at <= 1 && hook.playback > same, "not as a frame changed it");
-  const changed = hook.playback;
-  Object.defineProperty(performance, "now", { configurable: true, value: () => now.call(performance) + 1000 });
-  for (const run of timers) run();
-  const later = hook.playback;
-  delete performance.now;
-  ok(later > changed, "not a second later");
-  taken();
-});
 await check("the page is styled again only as the canvas moves, not each time the window's said to change size", async () => {
   hook.replace(false);
   hook.replace(true);
@@ -912,6 +897,77 @@ await check("memory the browser takes back has frames come as requests", async (
     is([frames().length, hook.error], [2, null], "as a request");
   });
 });
+await check("which nodes are animated is worked out as the scene or page changes, and else only between frames with the view still", () => anotherTab(async (tab) => {
+  // As Figma's is, `hasAnimatedCustomEffectOrDescendant` in it
+  const patch = patches.findLast(({ match }) => match("getPlaybackNodes(){ hasAnimatedCustomEffectOrDescendant"));
+  const Manager = (0, eval)(`(${patch.source("class { _codeComponents = new Map(); getPlaybackNodes(){ return this.walk() } }")})`);
+  let [walks, animated, inFrame, walkedInFrame, resized] = [0, ["1:1"], false, 0, 0];
+  const manager = Object.assign(new Manager(), { walk: () => (walks++, inFrame && walkedInFrame++, animated.map((guid) => ({ guid }))) });
+  const { now } = performance;
+  let later = 0;
+  performance.now = () => now.call(performance) + later;
+  const { dispatchEvent } = page;
+  page.dispatchEvent = ({ type }) => (type === "resize" && resized++, true);
+  const idle = [];
+  page.requestIdleCallback = (run) => idle.push(run);
+  const root = { canvasRootNodeId: 7 };
+  // One of the page's frames, in which Figma asks a few times
+  const drawn = (more) => {
+    inFrame = true;
+    let nodes;
+    for (let i = 0; i < 4; i++) nodes = manager.getPlaybackNodes();
+    inFrame = false;
+    tab.port.postMessage({ jsonrpc: "2.0", id: 0, method: "sendCanvasFrameToRenderWorker", params: { frame: frame({ ...root, ...more }) } });
+    return nodes.map(({ guid }) => guid).join();
+  };
+  const walked = async (run) => {
+    const before = walks;
+    await run();
+    return walks - before;
+  };
+  try {
+    drawn();
+    is(await walked(() => drawn()), 0, "again for nothing");
+    // A pan of 5 s at 125 frames a second
+    walkedInFrame = 0;
+    for (let i = 0; i < 625; i++) {
+      later += 8;
+      drawn({ canvasToPixels: { scale: 0.5, offset: { x: i, y: 0 } } });
+      await null;
+    }
+    is([walkedInFrame, idle.length], [0, 0], "in a pan's frames, and between them");
+    animated = ["1:1", "1:2"];
+    await wait(250);
+    is(idle.length, 1, "looks as it's still");
+    is(await walked(() => idle.pop()()), 1, "as the page is idle");
+    is([resized, drawn()], [1, "1:1,1:2"], "drawn again as there's another, with it");
+    is(await walked(() => wait(300)), 0, "at rest after");
+    is(idle.length, 0, "looks at rest");
+    // An edit, another page, and an effect whose code's come
+    drawn({ renderTreeForest: new Uint8Array(17) });
+    is(await walked(() => drawn()), 1, "after an edit");
+    root.canvasRootNodeId = 8;
+    drawn();
+    is(await walked(() => drawn()), 1, "after another page is shown");
+    manager._codeComponents.set("an effect", {});
+    is(await walked(() => drawn()), 1, "after an effect's code has come");
+    // A drag doesn't, but for its end
+    tab.hook.panels.dragging = true;
+    drawn({ renderTreeForest: new Uint8Array(17) });
+    is(await walked(() => drawn()), 0, "in a drag");
+    tab.hook.panels.dragging = false;
+    // One gone, as with its file
+    manager.walk = () => { throw new Error("gone"); };
+    later += 1100;
+    drawn();
+    await wait(250);
+    idle.pop()();
+  } finally {
+    delete performance.now;
+    delete page.requestIdleCallback;
+    page.dispatchEvent = dispatchEvent;
+  }
+}));
 // What each frame costs the page by what's going on, with layout guides shown,
 // as they are at first: reads of Figma's plugin API and the layers it makes for
 // them, both slow, searches and layouts, bytes copied and made, and time.
