@@ -10263,7 +10263,6 @@ impl Painter {
         stats.tiles = self.tiles.len();
         stats.tile_bytes = self.drawn_count() * (TILE * TILE * 4) as usize;
         stats.cache_bytes = self.gpu.context.resource_cache_usage().resource_bytes;
-        stats.vram_device = self.gpu.used();
     }
 
     /// Unit `unit`'s version, see `versions`

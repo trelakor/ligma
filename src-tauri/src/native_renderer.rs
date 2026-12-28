@@ -350,8 +350,6 @@ pub struct Stats {
     /// and of WebView2's (Figma), in bytes
     pub vram_ligma: u64,
     pub vram_webview: u64,
-    /// The renderer's own use of the GPU's memory, as D3D12 counts it
-    pub vram_device: u64,
     /// Reading the page: until its first part was in, in the page, moving
     /// it over, and parsing it
     pub first_batch_ms: f64,
