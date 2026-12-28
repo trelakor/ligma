@@ -298,13 +298,25 @@ pub(super) fn tent_layer(canvas: &Canvas, kit: &Kit, radius: f32, device: f32, b
         builder.set_uniform_float("inside", &[inside.left, inside.top, inside.right, inside.bottom]).ok()?;
         image_filters::runtime_shader_with_options(&builder, TENT_MOST + 1.0, "content", input, false)
     };
-    let filter = along([0.0, 1.0], Some(along([1.0, 0.0], None)?))?;
+    let within = scaled(bounds).with_outset((2.0, 2.0));
+    // Skia can't tell where a shader stops, and would run each over all of the
+    // picture, however little is blurred
+    let cut = |area: Rect, filter| image_filters::crop(area, TileMode::Decal, filter);
+    let across = cut(within.with_outset((0.0, TENT_MOST + 1.0)), along([1.0, 0.0], None)?)?;
+    let filter = along([0.0, 1.0], Some(across))?;
+    // With the last one cropped, Skia's index of where a picture's calls draw
+    // has what's in a node of its own in the layer elsewhere, and tiles leave
+    // it out. A clip does as well, but not in perspective, where it's a shape
+    // to cut out, and where there's no index
+    let seen = canvas.local_to_device_as_3x3().has_perspective();
     let mut paint = Paint::default();
-    paint.set_image_filter(filter);
+    paint.set_image_filter(if seen { cut(within, filter)? } else { filter });
     canvas.save();
     // A unit's a pixel of it, as shaders in filters have them
     canvas.scale((1.0 / scale, 1.0 / scale));
-    let within = scaled(bounds).with_outset((2.0, 2.0));
+    if !seen {
+        canvas.clip_rect(within, ClipOp::Intersect, false);
+    }
     canvas.save_layer(&skia_safe::canvas::SaveLayerRec::default().bounds(&within).paint(&paint));
     super::emit::layer(canvas, Some(&within));
     canvas.scale((scale, scale));
