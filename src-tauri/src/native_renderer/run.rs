@@ -1872,6 +1872,7 @@ fn read_ring(app: AppHandle, tab: String, ring: crate::webview2::Shared) {
                     drop(reading);
                     crate::webview2::unshare_closed(&app, IMAGE_BYTES);
                     crate::webview2::unshare_closed(&app, image_files::PART_BYTES);
+                    image_files::let_go_closed(|tab| app.get_webview(tab).is_some());
                     crate::webview2::unshare(&app, ring, move || READING.lock().unwrap().iter().any(|(reading, _)| *reading == tab));
                     return;
                 }

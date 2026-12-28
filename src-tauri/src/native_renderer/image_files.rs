@@ -84,6 +84,14 @@ impl Pages {
         }
     }
 
+    /// Lets go of those of tabs that aren't `open`. That's asked with nothing
+    /// locked, as the main thread waits for this to give a file back
+    fn let_go_closed(&self, open: impl Fn(&str) -> bool) {
+        let mut gone: Vec<String> = self.0.lock().unwrap().keys().cloned().collect();
+        gone.retain(|tab| !open(tab));
+        self.0.lock().unwrap().retain(|tab, _| !gone.contains(tab));
+    }
+
     /// The bytes of image `hash` for tab `tab`'s page
     fn read(&self, tab: &str, hash: &str) -> Option<Vec<u8>> {
         whole(self.0.lock().unwrap().get(tab)?.files.get(hash)?.1.as_ref()?)
@@ -171,6 +179,11 @@ pub fn page_gone(tab: &str) {
     pages().0.lock().unwrap().remove(tab);
 }
 
+/// Lets go of those of tabs with no page, asleep ones too
+pub fn let_go_closed(open: impl Fn(&str) -> bool) {
+    pages().let_go_closed(open);
+}
+
 /// Lets go of them all, as Ligma quits
 pub fn quit() {
     pages().0.lock().unwrap().clear();
@@ -211,7 +224,11 @@ mod tests {
         assert!(std::fs::remove_file(dir.join("same")).is_err() && std::fs::write(dir.join("same"), b"x").is_err(), "it could be taken away");
         // The tab's next page has let go of none
         assert_eq!(ask("2"), (vec![], 2));
-        pages.0.lock().unwrap().clear();
+        // Once the tab's asleep there's no page to have them
+        pages.let_go_closed(|tab| tab == "tab");
+        assert!(pages.read("tab", "same").is_some());
+        pages.let_go_closed(|tab| tab == "another");
+        assert!(pages.read("tab", "same").is_none() && std::fs::remove_file(dir.join("same")).is_ok(), "still held");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
