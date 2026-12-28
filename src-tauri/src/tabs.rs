@@ -1018,9 +1018,11 @@ fn remake_bar(app: &AppHandle, label: &str) {
             close_popups(&app);
         }
         // Again for as long as it takes, as when it ends each time it starts
-        let mut wait = Duration::from_millis(500);
-        while let Some(window) = app.get_window(&label) {
+        while app.get_window(&label).is_some() {
             close_webview(&app, &label);
+            let wait = BARS.lock().unwrap().entry(label.clone()).or_default().wait(Instant::now());
+            std::thread::sleep(wait);
+            let Some(window) = app.get_window(&label) else { break };
             let made = content_size(&app, &window).and_then(|size| {
                 // `fit_tab_bar` has it as high as it's to be
                 let bounds = tauri::Rect { position: LogicalPosition::new(0.0, 0.0).into(), size: size.into() };
@@ -1030,14 +1032,39 @@ fn remake_bar(app: &AppHandle, label: &str) {
                 crate::webview2::lower(&bar);
                 set_up_bar(&app, &label, &bar)
             });
+            BARS.lock().unwrap().entry(label.clone()).or_default().made = Some(Instant::now());
             match made {
                 Ok(()) => return fit_tab_bar(&app, &label),
                 Err(error) => log::warn!("the tab bar couldn't be made again: {error}"),
             }
-            std::thread::sleep(wait);
-            wait = (wait * 2).min(Duration::from_secs(30));
         }
+        BARS.lock().unwrap().remove(&label);
     });
+}
+
+/// When a window's tab bar was made again last, and how long that waits
+#[cfg(windows)]
+#[derive(Default)]
+struct Remade {
+    made: Option<Instant>,
+    wait: Duration,
+}
+
+#[cfg(windows)]
+static BARS: Mutex<std::collections::BTreeMap<String, Remade>> = Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(windows)]
+impl Remade {
+    /// How long to wait till it's made again, once it has ended at `now`: not
+    /// at all where it lasted, else longer each time, so one that ends as
+    /// soon as it's there doesn't keep the computer busy
+    fn wait(&mut self, now: Instant) -> Duration {
+        self.wait = match self.made {
+            Some(made) if now.duration_since(made) < LASTED => (self.wait * 2).clamp(Duration::from_secs(1), Duration::from_secs(30)),
+            _ => Duration::ZERO,
+        };
+        self.wait
+    }
 }
 
 /// Closes Ligma's windows other than those with tabs, each made again once
@@ -4171,6 +4198,14 @@ mod tests {
     #[cfg(windows)]
     static ENDS_WEBVIEW2: Mutex<()> = Mutex::new(());
 
+    /// Alone, with the tab bar made again at once the first time it ends
+    #[cfg(windows)]
+    fn ends_webview2() -> std::sync::MutexGuard<'static, ()> {
+        let alone = ENDS_WEBVIEW2.lock().unwrap_or_else(|held| held.into_inner());
+        BARS.lock().unwrap().clear();
+        alone
+    }
+
     #[cfg(windows)]
     pub fn end(process: u32) {
         use windows::Win32::Foundation::CloseHandle;
@@ -4180,6 +4215,22 @@ mod tests {
             TerminateProcess(process, 1).unwrap();
             let _ = CloseHandle(process);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_tab_bar_that_keeps_ending_waits_longer_each_time() {
+        let mut bar = Remade::default();
+        let mut now = Instant::now();
+        let mut ends_after = |seconds: u64| {
+            now += Duration::from_secs(seconds);
+            let wait = bar.wait(now);
+            now += wait;
+            bar.made = Some(now);
+            wait.as_secs()
+        };
+        assert_eq!([3000, 0, 0, 1, 0, 0, 0, 0].map(&mut ends_after), [0, 1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!([59, 60, 5, 61].map(ends_after), [30, 0, 1, 0]);
     }
 
     /// The process WebView2 itself runs in under `webview`, if it's there
@@ -4202,7 +4253,7 @@ mod tests {
     #[test]
     #[ignore = "starts WebView2, out of sight"]
     fn both_halves_back_after_webview2_ends() {
-        let _alone = ENDS_WEBVIEW2.lock().unwrap_or_else(|held| held.into_inner());
+        let _alone = ends_webview2();
         let app = crate::test_app::build(|_| {});
         build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
         let handle = app.handle().clone();
@@ -4242,7 +4293,7 @@ mod tests {
     #[test]
     #[ignore = "starts WebView2, out of sight"]
     fn gives_up_on_a_webview_that_never_comes_after_webview2_ends() {
-        let _alone = ENDS_WEBVIEW2.lock().unwrap_or_else(|held| held.into_inner());
+        let _alone = ends_webview2();
         let app = crate::test_app::build(|_| {});
         build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
         let handle = app.handle().clone();
@@ -4273,7 +4324,7 @@ mod tests {
     #[ignore = "starts WebView2, out of sight"]
     fn gives_up_on_a_webview_the_next_webview2_never_makes() {
         use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
-        let _alone = ENDS_WEBVIEW2.lock().unwrap_or_else(|held| held.into_inner());
+        let _alone = ends_webview2();
         let app = crate::test_app::build(|_| {});
         build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
         let handle = app.handle().clone();
@@ -4302,7 +4353,7 @@ mod tests {
     #[test]
     #[ignore = "starts WebView2, out of sight"]
     fn a_shown_tab_that_couldnt_be_made_is_tried_again() {
-        let _alone = ENDS_WEBVIEW2.lock().unwrap_or_else(|held| held.into_inner());
+        let _alone = ends_webview2();
         let app = crate::test_app::build(|_| {});
         let window = build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
         let handle = app.handle().clone();
@@ -4353,7 +4404,7 @@ mod tests {
     #[test]
     #[ignore = "starts WebView2, out of sight"]
     fn app_goes_on_after_webview2_ends_as_a_tab_is_made() {
-        let _alone = ENDS_WEBVIEW2.lock().unwrap_or_else(|held| held.into_inner());
+        let _alone = ends_webview2();
         let app = crate::test_app::build(|_| {});
         build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
         let handle = app.handle().clone();
@@ -4364,6 +4415,7 @@ mod tests {
                 std::process::exit(1)
             };
             for after in (80..160).step_by(8) {
+                BARS.lock().unwrap().clear();
                 let until = Instant::now() + Duration::from_secs(20);
                 let browser = loop {
                     if let Some(browser) = browser_of(&handle, MAIN) {
@@ -4402,7 +4454,7 @@ mod tests {
     #[test]
     #[ignore = "starts WebView2, out of sight"]
     fn tab_bar_back_after_webview2_ends() {
-        let _alone = ENDS_WEBVIEW2.lock().unwrap_or_else(|held| held.into_inner());
+        let _alone = ends_webview2();
         static READY: AtomicU64 = AtomicU64::new(0);
         let app = crate::test_app::build(|command| {
             if command == "tab_bar_ready" {
