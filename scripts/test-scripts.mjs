@@ -2125,6 +2125,58 @@ const FILE_CHECKS = async (part, parts) => {
       }
     });
   }
+  await check("a layer put in a copy an effect made isn't gone with it", async () => {
+    const [page] = file.pages;
+    const card = () => {
+      const card = file.holder("FRAME", "card");
+      Object.assign(card, { width: 4, height: 4 });
+      const inside = file.layer("in", file.holder("FRAME", "row", card), { width: 4, height: 4 });
+      card.exportAsync = () => inside.exportAsync();
+      return card;
+    };
+    const copiesIn = (group) => group.children.filter((each) => each.visible && ["copy", "fill-copy", "made"].includes(each.data["repeater-role"]));
+    // Put in a frame in a copy, 3 right and 2 down of it
+    const put = (copy) => file.layer("theirs", copy.children[0], { data: { "repeater-role": "copy" }, relativeTransform: [[1, 0, 3], [0, 1, 2]] });
+    for (const name of ["Repeater", "Shape Fill", "Scatter Brush"])
+      for (const how of ["changed", "cancelled", "taken out"]) {
+        const source = name === "Repeater" ? card() : file.layer("source", page, { width: 60 });
+        page.selection = name === "Repeater" ? [source] : [source, card()];
+        await press("Add a Ligma effect");
+        await say(name);
+        await until(() => source.parent !== page, `${name}: no group`);
+        await wait(300);
+        let theirs, was;
+        const putIn = (group) => {
+          theirs = put(copiesIn(group).at(-1));
+          was = theirs.absoluteTransform;
+        };
+        if (how === "cancelled") {
+          if (name === "Shape Fill") await say("Cancel");
+          else {
+            putIn(source.parent);
+            await say("Cancel");
+          }
+        } else {
+          await apply();
+          await until(() => !document.querySelector("[data-ligma-effects-ui]"), `${name}: not applied`);
+          const group = source.parent;
+          putIn(group);
+          page.selection = [group];
+          if (how === "taken out") await press(`Remove ${name}`);
+          else {
+            await press(`Edit ${name}`);
+            await button((each) => each.textContent === "Cancel", "Cancel");
+            await wait(300);
+            await apply();
+          }
+          await until(() => !document.querySelector("[data-ligma-effects-ui]") && !theirs.parent?.parent?.data["repeater-role"], `${name} ${how}: it's still in the copy`);
+          await wait(100);
+        }
+        if (theirs) is([theirs.removed, page.findAll(() => true).includes(theirs), theirs.absoluteTransform, theirs.data["repeater-role"]], [false, true, was, undefined], `${name} ${how}`);
+        is(page.findAll((each) => each.name === "theirs").length, theirs ? 1 : 0, `${name} ${how}: how many`);
+        for (const each of [...page.children]) if (!each.removed) each.remove();
+      }
+  });
   await check("cancelling an effect leaves what's been put in its group meanwhile", async () => {
     for (const name of ["Repeater", "Long Shadow", "Shape Fill", "Bitcrush", "Disintegrate", "Dither"]) {
       const page = figma.currentPage;

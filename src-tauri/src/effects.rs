@@ -1719,6 +1719,7 @@ const PAGE_JS: &str = r##"(() => {
       const copy = node.clone();
       instanceMains(node, copy);
       unflow(copy);
+      noteOwn(copy);
       return copy;
     }
     const copy = node.createInstance();
@@ -1761,6 +1762,62 @@ const PAGE_JS: &str = r##"(() => {
       for (const key of made.getSharedPluginDataKeys(PLUGIN)) instance.setSharedPluginData(PLUGIN, key, made.getSharedPluginData(PLUGIN, key));
       made.remove();
     });
+  };
+  // The layers in `node`, as Figma has them, not those in an instance, which
+  // nothing can be put in. Those in one `stop` gives true for are left out
+  const layersIn = function* (node, stop = () => false) {
+    if (!("children" in node) || node.type === "INSTANCE") return;
+    for (const child of node.children) {
+      yield child;
+      if (!stop(child)) yield* layersIn(child, stop);
+    }
+  };
+  // A copy's layers are all made at once, so what has an id from another
+  // session, or before or after theirs, was put in it by someone. Which
+  // they are is kept with the copy's own id, as a copy of it has others
+  const OWN = "repeater-own";
+  const idOf = (node) => node.id.split(":").map(Number);
+  const noteOwn = (copy) => {
+    let [low, high] = [Infinity, -Infinity];
+    for (const node of layersIn(window.__ligmaFigma.of(copy))) {
+      const [, at] = idOf(node);
+      [low, high] = [Math.min(low, at), Math.max(high, at)];
+    }
+    if (high >= low) copy.setSharedPluginData(PLUGIN, OWN, [copy.id, low, high].join());
+  };
+  // What someone's put in a copy an effect made goes beside it, where it is
+  const letOut = (copy) => {
+    if (copy.removed || !("children" in copy)) return;
+    const [id, low, high] = copy.getSharedPluginData(PLUGIN, OWN).split(",");
+    const [session] = idOf(copy);
+    const theirs = (node) => {
+      const [from, at] = idOf(node);
+      return from !== session || (id === copy.id && (at < low || at > high));
+    };
+    const holder = copy.parent;
+    for (const { id } of [...layersIn(window.__ligmaFigma.of(copy), theirs)].filter(theirs)) {
+      const node = window.__ligmaFigma().getNodeById(id);
+      const at = node.absoluteTransform;
+      holder.insertChild(holder.children.indexOf(copy) + 1, node);
+      unflow(node);
+      node.relativeTransform = relativeFor(holder, at);
+      node.setSharedPluginData(PLUGIN, ROLE, "");
+    }
+  };
+  // A layer an effect made is the user's own from now on
+  const forget = (node) => {
+    for (const key of [ROLE, OWN]) node.setSharedPluginData(PLUGIN, key, "");
+  };
+  // Takes out a layer an effect made
+  const takeOut = (node) => {
+    if (node.removed) return;
+    try {
+      letOut(node);
+    } catch {
+      // Left there rather than taking someone's layer with it
+      return;
+    }
+    node.remove();
   };
   // Takes away the group an effect's preview was in, its original out of it
   // again, but not what's been put in it meanwhile
@@ -2054,13 +2111,13 @@ const PAGE_JS: &str = r##"(() => {
     const placed = layout(settings, width, height);
     // Undone since, all of them are made again
     if (fresh || current.clones.some((clone) => clone.removed)) {
-      for (const clone of current.clones) if (!clone.removed) clone.remove();
+      for (const clone of current.clones) takeOut(clone);
       current.clones = [];
       current.scales = [];
     }
     const parent = source.parent;
     while (current.clones.length > placed.length) {
-      current.clones.pop().remove();
+      takeOut(current.clones.pop());
       current.scales.pop();
     }
     while (current.clones.length < placed.length) {
@@ -2147,7 +2204,7 @@ const PAGE_JS: &str = r##"(() => {
 
   const placeRepeater = (current, quiet) => {
     const { figma, source, settings } = current;
-    for (const node of current.kept) if (!node.removed) node.remove();
+    for (const node of current.kept) takeOut(node);
     let result = current.group ?? current.wrap;
     if (settings.editable) {
       const parent = source.parent;
@@ -2166,7 +2223,7 @@ const PAGE_JS: &str = r##"(() => {
       selectOwn([result]);
     } else {
       // Plain copies, which Repeater forgets, out of the preview's group
-      for (const clone of current.clones) clone.setSharedPluginData(PLUGIN, ROLE, "");
+      for (const clone of current.clones) forget(clone);
       if (result && !result.removed) {
         result.setSharedPluginData(PLUGIN, SETTINGS, "");
         source.setSharedPluginData(PLUGIN, ROLE, "");
@@ -2190,7 +2247,7 @@ const PAGE_JS: &str = r##"(() => {
     repeating = null;
     doneUnfinished(current);
     if (!applied) {
-      for (const clone of current.clones) if (!clone.removed) clone.remove();
+      for (const clone of current.clones) takeOut(clone);
       for (const node of current.kept) if (!node.removed) node.visible = true;
       // The original back where it was, and the preview's group with it
       // gone, as Figma removes empty groups
@@ -10182,7 +10239,7 @@ const PAGE_JS: &str = r##"(() => {
         current.panel?.progress(at + 1, placed.length);
         await new Promise((resolve) => requestAnimationFrame(resolve));
         if (filling !== current) {
-          for (const copy of copies) if (!copy.removed) copy.remove();
+          for (const copy of copies) takeOut(copy);
           return null;
         }
       }
@@ -10292,7 +10349,7 @@ const PAGE_JS: &str = r##"(() => {
     while (current.placing) await new Promise((resolve) => setTimeout(resolve, 16));
     const nodes = await makeCopies(current);
     if (!nodes || filling !== current) return;
-    for (const node of current.kept) if (!node.removed) node.remove();
+    for (const node of current.kept) takeOut(node);
     if (current.result && !current.result.removed) current.result.remove();
     container.visible = settings.showShape ? current.wasVisible : false;
     let result = current.group ?? current.wrap;
@@ -10308,7 +10365,7 @@ const PAGE_JS: &str = r##"(() => {
       fitHolder(result);
       selectOwn([result]);
     } else {
-      for (const node of nodes) node.setSharedPluginData(PLUGIN, ROLE, "");
+      for (const node of nodes) forget(node);
       if (result && !result.removed) {
         result.setSharedPluginData(PLUGIN, FILL, "");
         container.setSharedPluginData(PLUGIN, ROLE, "");
@@ -11247,7 +11304,7 @@ const PAGE_JS: &str = r##"(() => {
       made.push(node);
     }
     for (const node of vectors) node.remove();
-    for (const list of clones.values()) for (const node of list) node.remove();
+    for (const list of clones.values()) for (const node of list) takeOut(node);
     // In order, bottom first, under the original or where it is. Layers are
     // reused in the order they were, so when only some are added after
     // the rest, only those are moved
@@ -11503,7 +11560,7 @@ const PAGE_JS: &str = r##"(() => {
       current.queued = false;
       buildVector(current);
     }
-    for (const node of current.kept) if (!node.removed) node.remove();
+    for (const node of current.kept) takeOut(node);
     const made = current.made.filter((node) => !node.removed);
     source.visible = sourceShown(spec, settings) && current.wasVisible;
     let result = current.group ?? current.wrap;
@@ -11520,7 +11577,7 @@ const PAGE_JS: &str = r##"(() => {
       forgetFollowed(result);
       selectOwn([result]);
     } else {
-      for (const node of made) node.setSharedPluginData(PLUGIN, ROLE, "");
+      for (const node of made) forget(node);
       if (result && !result.removed) {
         result.setSharedPluginData(PLUGIN, spec.id, "");
         source.setSharedPluginData(PLUGIN, ROLE, "");
@@ -11551,7 +11608,7 @@ const PAGE_JS: &str = r##"(() => {
     closeColorPicker();
     current.spec.close?.(current);
     if (!applied) {
-      for (const node of current.made) if (!node.removed) node.remove();
+      for (const node of current.made) takeOut(node);
       for (const node of current.kept) if (!node.removed) node.visible = true;
       putBackSource(current);
       if (current.first && current.first.node !== current.source && !current.first.node.removed)
@@ -14453,7 +14510,7 @@ const PAGE_JS: &str = r##"(() => {
       spec.read?.(current);
       const old = madeIn(group, source);
       syncMade(current, spec.make(current) ?? []);
-      for (const node of old) if (!node.removed) node.remove();
+      for (const node of old) takeOut(node);
       fitHolder(group);
     } finally {
       spec.close?.(current);
@@ -14883,6 +14940,7 @@ const PAGE_JS: &str = r##"(() => {
       for (let at = outer; at && at !== base; at = sourceOf(at)) {
         const under = sourceOf(at);
         const made = new Set(madeIn(at, under));
+        for (const node of made) letOut(node);
         const from = at.children.indexOf(under);
         const own = at.children.map((node, i) => ({ node, below: i < from })).filter(({ node }) => node !== under && !made.has(node));
         put.unshift(...own.filter(({ below }) => below).reverse(), ...own.filter(({ below }) => !below));
