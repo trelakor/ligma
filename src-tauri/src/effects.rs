@@ -14829,7 +14829,9 @@ const PAGE_JS: &str = r##"(() => {
   // { group, effect, settings, off }, and gives what's made. `base` is copied, so
   // the old one shows until the new one's made
   const remake = async (figma, outer, base, layers) => {
-    const parent = outer.parent;
+    // A variant's made beside its set, which only holds those
+    const beside = outer.parent.type === "COMPONENT_SET" ? outer.parent : outer;
+    const { parent } = beside;
     let top = null;
     let copy = null;
     let swapped = false;
@@ -14839,7 +14841,7 @@ const PAGE_JS: &str = r##"(() => {
       // Paired now, as they're copied, so a change to the original while
       // the stack's made can't pair them otherwise
       const mains = mainsOf(base, copy);
-      parent.insertChild(parent.children.indexOf(outer), top);
+      parent.insertChild(parent.children.indexOf(beside), top);
       // A copy of a layer in a group, moved out of it, is placed as if the
       // group were at the page's origin, so it's put back where it was
       top.relativeTransform = relativeFor(top.parent, base.absoluteTransform);

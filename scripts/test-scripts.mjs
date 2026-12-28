@@ -2161,6 +2161,23 @@ const FILE_CHECKS = async (part, parts) => {
       parent.remove();
     }
   });
+  await check("an effect in a stack that's a variant is removed, and the variant stays in its set", async () => {
+    const [page] = file.pages;
+    const set = file.holder("COMPONENT_SET", "set");
+    set.relativeTransform = [[1, 0, 500], [0, 1, 0]];
+    file.holder("COMPONENT", "other", set);
+    const over = effect("longShadow", "Long Shadow", { length: 40 }, ["made", "source"], set, "COMPONENT");
+    over.source.remove();
+    const under = effect("repeater", "Repeater", { copies: 1 }, ["copy", "source"], over.group);
+    under.group.data["repeater-role"] = "source";
+    const { source } = under;
+    const [, , place] = source.absoluteTransform[0];
+    page.selection = [over.group];
+    await press("Remove Repeater");
+    await until(() => under.group.removed, "it's still there");
+    await wait(200);
+    is([over.group.parent === set, set.children.length, source.parent === over.group, source.absoluteTransform[0][2], page.children.length], [true, 2, true, place, 1], "once it's removed");
+  });
   await check("a shape in something hidden, as under another effect, is still filled", async () => {
     const [page] = file.pages;
     const copies = (group) => group.children.filter((each) => each.data["repeater-role"] === "fill-copy" && each.visible).length;
