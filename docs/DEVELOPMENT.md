@@ -34,27 +34,40 @@ The installers have their own art, drawn in `assets/installer/installer.html` an
 
 The Windows installer is one click: it installs over any earlier version and opens Ligma. It's built from `src-tauri/installer/installer.nsi`, Tauri's NSIS template with Ligma's changes marked `Ligma:`. When it's opened by hand, it shows Ligma's own window in place of the NSIS wizard: a small WebView2 program in `src-tauri/installer/ui` that reads the wizard's progress and hands the wizard back if the install stops on an error. A first install, with no earlier Ligma in the registry, walks through a welcome (with a desktop shortcut checkbox), the install, a theme, saved to `settings.json` along with `last-version` so What's New stays quiet, and an Open Ligma button. Reinstalls show only the install and open Ligma by themselves. To see the first-install steps on a PC with Ligma, uninstall it first. `scripts/installer-ui.mjs` builds it before Tauri bundles (`beforeBundleCommand`), and without WebView2 the installer falls back to the wizard's progress page. The updater's `/P /UPDATE` installs never show either. The template is tied to the Tauri CLI version in `package-lock.json`, so when the CLI is upgraded, start from Tauri's new template and carry the marked changes over.
 
+## Testing
+
+`cargo test --manifest-path src-tauri/Cargo.toml --bin ligma -- --skip visual` runs the unit tests, without the renderer's pictures. What runs in Figma's page and what the renderer draws have tests of their own, below. Run those of what you changed:
+
+| Changed | Run |
+| --- | --- |
+| `src-tauri/src/native_renderer/`, `src-tauri/vendor/vello*` | `npm run test:renderer` |
+| `page_hook.js`, `page.js`, `stats_panel.js`, `modules.rs` | `npm run test:page`, and `npm run test:images` where it's how images or textures are handled |
+| Any other script Ligma adds to Figma's page | `npm run test:scripts` |
+| How `effects.rs` makes an effect again as its original changes | `npm run test:effects` |
+
+A pull request that changes the renderer has its pictures checked by GitHub too, without a GPU, and Ligma checked to build on macOS and Linux (`.github/workflows/renderer.yml`). The pictures of what's off are the run's artifacts. Its parts are weighed by what each kind of test took (`WEIGHTS` in `scripts/test-renderer.mjs`), which each says at its end (`Longest`)
+
 ## Testing how effects follow their original
 
-`npm run test:effects` runs the part of `effects.rs` that makes Extrude 3D and Long Shadow again as their original changes, against a stand-in for Figma whose layers take as long to read as the real ones. It checks edits and undo are followed, and that looking for them never holds Figma's page up. Run it after any change there, it takes under a minute
+`npm run test:effects` runs the part of `effects.rs` that makes Extrude 3D and Long Shadow again as their original changes, against a stand-in for Figma whose layers take as long to read as the real ones. It checks edits and undo are followed, and that looking for them never holds Figma's page up. It takes under a minute
 
 ## Testing the images Figma decodes
 
-`npm run test:images` runs `page_hook.js` in a hidden Edge or Chrome that reaches no network, against stand-ins for Figma's image decoder, its workers and its publisher. It checks that images made smaller in Figma's own worker look as they did, that exports and Figma's renderer still get them whole, and how long they hold the page up. It also checks that textures Figma hasn't used for a while leave the GPU and come back with the same pixels, in whatever way they're used next. Run it after any change to how `page_hook.js` handles images or textures, it takes under a minute. `GPU=1` runs it on your GPU rather than the processor
+`npm run test:images` runs `page_hook.js` in a hidden Edge or Chrome that reaches no network, against stand-ins for Figma's image decoder, its workers and its publisher. It checks that images made smaller in Figma's own worker look as they did, that exports and Figma's renderer still get them whole, and how long they hold the page up. It also checks that textures Figma hasn't used for a while leave the GPU and come back with the same pixels, in whatever way they're used next. It takes under a minute. `GPU=1` runs it on your GPU rather than the processor
 
 The stand-ins only call Ligma as Figma did when they were written, so check in a real file too: `__ligmaHook.images.there` in the page's console should be close to `deferred`, with `stretched`, `scaled` and `failed` at 0, and `__ligmaHook.parked.failed` too
 
 ## Testing what runs in Figma's page
 
-`npm run test:page` runs `page_hook.js`, `page.js`, `stats_panel.js` and the script in `modules.rs` in node alone, against stand-ins for the page. It checks that frames reach Ligma as Figma made them, that nothing there holds Figma's page up or keeps memory longer than it's needed, and that Figma's renderer draws the tab again, with no error in the page, where Figma's changed. It ends with what a frame costs the page while panning, dragging, typing and so on. The counts can be compared from run to run, the times only on an idle computer. Run it after any change to these, it takes a few seconds
+`npm run test:page` runs `page_hook.js`, `page.js`, `stats_panel.js` and the script in `modules.rs` in node alone, against stand-ins for the page. It checks that frames reach Ligma as Figma made them, that nothing there holds Figma's page up or keeps memory longer than it's needed, and that Figma's renderer draws the tab again, with no error in the page, where Figma's changed. It ends with what a frame costs the page while panning, dragging, typing and so on. The counts can be compared from run to run, the times only on an idle computer. It takes a few seconds
 
-`npm run test:scripts` runs all the other scripts Ligma adds to Figma's page in a hidden Edge or Chrome that reaches no network, against a stand-in for the page. It checks that what they add still comes and goes with Figma's own, and that they search, measure, look up and write next to nothing while the page is edited, left alone, panned or hidden, then lists the time each took. In a second browser it types, drags, scrolls the layers panel, points at layers, opens menus, undoes and switches page in a big made-up file, with all of Ligma's settings on and with no Ligma, and compares how much of the page is styled again, the time it's busy and the memory held. A third has `page_hook.js` and `page.js` in as well, with a made-up canvas that sends its frames and asks for its images as Figma does, for what the renderer holds and takes there. It also checks that every script, found in the Rust code, means the same as `lean` in `tabs.rs` gives it to the page (`scripts/lean.mjs`). Run it after any change to one of them, it takes about a minute. `npm run test:scripts -- main` runs those of a git ref instead, to compare with, and `ALL=1` has the first of them run with the settings that are off at first on too, worth it after a change to frame colors, layer previews, effects or the AI tools' icons. It needs nothing else
+`npm run test:scripts` runs all the other scripts Ligma adds to Figma's page in a hidden Edge or Chrome that reaches no network, against a stand-in for the page. It checks that what they add still comes and goes with Figma's own, and that they search, measure, look up and write next to nothing while the page is edited, left alone, panned or hidden, then lists the time each took. In a second browser it types, drags, scrolls the layers panel, points at layers, opens menus, undoes and switches page in a big made-up file, with all of Ligma's settings on and with no Ligma, and compares how much of the page is styled again, the time it's busy and the memory held. A third has `page_hook.js` and `page.js` in as well, with a made-up canvas that sends its frames and asks for its images as Figma does, for what the renderer holds and takes there. It also checks that every script, found in the Rust code, means the same as `lean` in `tabs.rs` gives it to the page (`scripts/lean.mjs`). It takes about a minute. `npm run test:scripts -- main` runs those of a git ref instead, to compare with, and `ALL=1` has the first of them run with the settings that are off at first on too, worth it after a change to frame colors, layer previews, effects or the AI tools' icons. It needs nothing else
 
-Figma's page changes all the time, so a script that looks for something in it as it changes uses `window.__ligmaDom` (`dom.rs`) rather than `document.querySelector` and an observer of its own. It uses `window.__ligmaFigma()` (`plugin_api.rs`) rather than `window.figma` too, as a layer of that stops working once any plugin runs
+Figma's page changes all the time, so a script that looks for something in it as it changes uses `window.__ligmaDom` (`dom.rs`) rather than `document.querySelector` and an observer of its own. It uses `window.__ligmaFigma()` (`plugin_api.rs`) rather than `window.figma` too, as a layer of that stops working once any plugin runs. One that changes what a part of Figma does patches Figma's own module as it loads, through `modules.rs`
 
 ## Testing what the native renderer draws
 
-`npm run test:renderer` draws pages and edits recorded from Figma with Ligma's renderer, in a window that's never shown, and checks every pixel. Run it after any change to the renderer. All of it takes about eight minutes on Windows, at idle priority so the computer stays usable, and part of it seconds:
+`npm run test:renderer` draws pages and edits recorded from Figma with Ligma's renderer, in a window that's never shown, and checks every pixel. All of it takes about eight minutes on Windows, at idle priority so the computer stays usable, and part of it seconds:
 
 ```powershell
 npm run test:renderer                   # everything
@@ -65,6 +78,7 @@ npm run test:renderer -- --waits dense  # how long a frame waits for the GPU whi
 npm run test:renderer -- --steady photos  # how even frames are while a file opens and after, and what held them up
 npm run test:renderer -- --software     # without a GPU
 npm run test:renderer -- --checks       # with D3D12 checking what it's asked, as for memory freed too soon, failing a test on what it finds
+npm run test:renderer -- --no-build     # with the last build
 ```
 
 The app comes with its shaders compiled already, in `src-tauri/src/native_renderer/programs/`, so neither its first start nor what's first drawn with one waits for that: Vello's, and Skia's as the scenes need them. After a change to a shader, `src-tauri/vendor/vello*`, Skia or a scene, `programs`, and with `--software` `scenes` and `skia`, fail until they're made anew, which takes minutes and gives the same files each time:
@@ -87,7 +101,17 @@ What's off is listed with why, and `src-tauri/target/visual/report.html` shows e
 | `edits` | Leftovers, flicker and shaders that vanish through edits and drags. After each step, the page has to look just as if it had been opened that way |
 | `overlays` | Selections, handles, guides, labels and everything else Figma draws over the canvas |
 | `settings` | Page backgrounds, pixel grid and preview, and screen scales |
+| `resized` | Anything missing while the window, or a panel beside the canvas, is dragged to another size |
+| `resting` | A view at rest between whole pixels that isn't sharp |
+| `shuffled` | Leftovers of edits nobody thought of: recorded scenes changed at random, over and over, each time as if opened that way |
+| `editing` | An edit of a very big page that goes through or draws more than what it changed |
+| `others` | A file others work in, which changes in view and out of it, that's held up or ends up coarse |
+| `bursts` | Much at once: hundreds of photos pasted while panning, big edits undone over and over, pages switched as they load |
+| `memory` | Images, tiles, shaders and the rest kept once they're of no more use, and shaders run twice for the same picture |
+| `lost` | A GPU that's removed or reset, or Vello stopping, that leaves the canvas empty |
 | `skia` | The fallback for when there's no Vello drawing something else than Vello does |
+
+Others only run when asked, as they take minutes or only say how long something takes, each with how to run it at the top of its file: `soak`, a day's work over and over, finds what goes on growing
 
 When a change is meant to look different, look through the report, then accept. Approved pictures are in `src-tauri/tests/visual/approved/`, so the pull request shows them before and after. `--accept` never takes a picture that's further from Figma's than before, or a Skia one further from Vello's. If that's meant too, first take its line out of `figma.json` or `skia.json` in `src-tauri/tests/visual/`. Seams, flicker and leftovers can't be accepted.
 
@@ -141,9 +165,12 @@ python scripts/feel/t_suite.py native   # pans, zooms, selects, drags, types, pa
 python scripts/feel/t_more.py native    # color picker drags, resizes, drawing, zooming
 python scripts/feel/t_open.py           # pans while the file's images come slowly
 python scripts/feel/t_fill.py native    # shader fills picked from the fill picker
+python scripts/feel/t_fillscrub.py native # a slider of a shader fill's open settings scrubbed
 python scripts/feel/t_shader.py native  # shader effects applied, scrubbed and switched
 python scripts/feel/t_pop.py native     # how long the view keeps changing once a pan or zoom stops
 python scripts/feel/t_rest.py native    # whether the renderer goes quiet at rest, its GPU use and memory at a few zooms
+python scripts/feel/t_drag.py native    # how steadily a dragged layer keeps up with the cursor
+python scripts/feel/t_page.py native    # pages switched from the pages list
 python scripts/feel/t_glue.py native    # whether the selection outline stays on what's dragged
 python scripts/feel/t_look.py native    # the canvas at rest at a few zooms, saved as images
 python scripts/feel/t_image.py native   # photos pasted, up to a camera's
@@ -158,13 +185,16 @@ python scripts/feel/t_worker.py native  # Figma keeps its canvas worker, and nev
 python scripts/feel/t_layers.py         # what Figma's page costs Chrome each frame of a pan, on the page as it is
 python scripts/feel/t_restyle.py        # whether the browser restyles the whole page for one element added
 python scripts/feel/t_names.py          # which of Figma's class names that Ligma looks for its page has no style for any more
+python scripts/feel/t_patches.py        # which of Ligma's changes to Figma's modules found nothing to change, as after an update of Figma's
 python scripts/feel/t_writes.py <key> <tab's name> # whether what Ligma writes to a file is what it means to, in a file only for testing
 scripts/feel/restart.ps1 -NoBuild -Figma
 python scripts/feel/ready.py
 python scripts/feel/t_suite.py figma    # the same with Figma's renderer, to compare
 ```
 
-Results go to `scripts/feel/out/results/`, in milliseconds from input to the first frame that shows it, or for drags and pans how far behind the input the screen is. `python scripts/feel/look_diff.py native figma` shows where two renderers' `t_look.py` and `t_overlays.py` images differ. Figma changes how it sends what it draws over the canvas without notice, so `t_overlays.py` is the one to run when something there is gone or wrong. With several files open, set `LIGMA_FILE` to the key of the one to test in, from its URL. `t_suite.py` takes the sections to run after the label, as in `t_suite.py native heavy,light`. `restart.ps1 -Exe <path>` starts another build, for comparing two. With `-Trace`, the renderer writes what it does each frame to `%TEMP%\ligma-trace.txt`. Setting `LIGMA_NATIVE_VERIFY=1` before `restart.ps1` checks tiles drawn in part against the whole drawn again
+Results go to `scripts/feel/out/results/`, in milliseconds from input to the first frame that shows it, or for drags and pans how far behind the input the screen is. `python scripts/feel/look_diff.py native figma` shows where two renderers' `t_look.py` and `t_overlays.py` images differ. Figma changes how it sends what it draws over the canvas without notice, so `t_overlays.py` is the one to run when something there is gone or wrong. With several files open, set `LIGMA_FILE` to the key of the one to test in, from its URL. `t_suite.py` takes the sections to run after the label, as in `t_suite.py native heavy,light`. `restart.ps1 -Exe <path>` starts another build, for comparing two, which has to be in a `target` folder, as anywhere else Ligma updates itself. With `-Trace`, the renderer writes what it does each frame to `%TEMP%\ligma-trace.txt`. Setting `LIGMA_NATIVE_VERIFY=1` before `restart.ps1` checks tiles drawn in part against the whole drawn again
+
+`scripts/native-audit.mjs` compares the two renderers view by view in the file that's open, layer by layer if asked, and `scripts/native-bench.mjs` jumps, pans and zooms through a file `scripts/native-bench-file.mjs` fills with images, effects and tens of thousands of layers, and sums how smooth and sharp that was and the GPU memory it took. Each says at its top what it needs and takes
 
 ## Cleaning up branches and worktrees
 
