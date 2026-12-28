@@ -52,6 +52,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::super::shader_cache::MISSING;
 use picture::{Allow, Picture};
 use stage::{Fixture, Look, Stage};
 
@@ -227,6 +228,19 @@ fn check(test: &str, shown: &Picture, what: &str, expected: &Picture, allow: &Al
     if !apart.within(allow) {
         fail(test, &[("shown", shown), (what, expected), ("differences", &shown.differences(expected))], &format!("{apart}, against {what}"));
     }
+}
+
+/// What `draws` gives, which fails where it asks Skia for programs that don't
+/// come with the app, compiled already. Not with a GPU, as one of another make
+/// may have other text for each
+fn all_packed<T>(draws: impl FnOnce() -> T) -> T {
+    MISSING.lock().unwrap().clear();
+    let drawn = draws();
+    let missing = std::mem::take(&mut *MISSING.lock().unwrap());
+    if std::env::var_os("LIGMA_VISUAL_SOFTWARE").is_some() {
+        assert!(missing.is_empty(), "{} of Skia's programs don't come with the app, which `npm run programs` has them do: {missing:?}", missing.len());
+    }
+    drawn
 }
 
 fn fail(test: &str, pictures: &[(&str, &Picture)], why: &str) -> ! {

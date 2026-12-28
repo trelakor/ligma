@@ -1,17 +1,17 @@
 //! Where Skia draws all of it, as it does where Vello can't start, no
 //! further from how Vello does than it's been
 
-use super::{data, no_further, open, picture::Picture, scenes, view};
+use super::{all_packed, data, no_further, open, picture::Picture, scenes, view};
 
 fn like_vello(scene: &str) {
     let views = scenes::TESTED.iter().find(|(name, _)| *name == scene).unwrap().1;
-    open(&format!("scenes/{scene}"), false, |open| {
+    all_packed(|| open(&format!("scenes/{scene}"), false, |open| {
         for at in views {
             let name = format!("{scene}-{at}");
             let vello = Picture::read(&data().join(format!("approved/{name}.png"))).unwrap_or_else(|| panic!("no picture of {name} is approved yet"));
             no_further(&format!("skia::{scene}::{at}"), "skia", &name, &open.fresh(view(scene, at)), "Vello", &vello);
         }
-    });
+    }));
 }
 
 macro_rules! scenes {

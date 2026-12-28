@@ -4,7 +4,8 @@
 //! D3DCompile is pointed here, which keeps what it compiles on disk, so a
 //! program is compiled once ever, then read back in well under a millisecond.
 //! Custom effects' programs, compiled by wgpu, which finds D3DCompile by name,
-//! go through the cache too
+//! go through the cache too. Those of Skia's the scenes of the tests need come
+//! with the app, compiled already
 
 use std::ffi::{c_char, c_void, CStr};
 use std::hash::{Hash, Hasher};
@@ -106,7 +107,7 @@ pub fn install() {
                 fallback
             }
         };
-        if original as *const () != fallback as *const () && !unsafe { patch_export(b"D3DCompile\0", original as *const c_void, cached as *const c_void) } {
+        if original as *const () != fallback as *const () && !unsafe { patch_export(b"D3DCompile\0", original as *const c_void, cached_by_name as *const c_void) } {
             log::warn!("native renderer: couldn't keep effects' programs");
         }
         Cache { original, dir }
@@ -246,6 +247,7 @@ fn blob(bytes: &[u8]) -> Option<*mut c_void> {
 pub static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static ASKED_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// What Skia calls, by Ligma's import
 unsafe extern "system" fn cached(
     source: *const c_void,
     size: usize,
@@ -259,10 +261,45 @@ unsafe extern "system" fn cached(
     code: *mut *mut c_void,
     errors: *mut *mut c_void,
 ) -> HRESULT {
+    asked(source, size, name, defines, include, entry, target, flags1, flags2, code, errors, true)
+}
+
+/// What's called by who looks it up by name, as wgpu does for effects
+unsafe extern "system" fn cached_by_name(
+    source: *const c_void,
+    size: usize,
+    name: *const c_char,
+    defines: *const [*const c_char; 2],
+    include: *mut c_void,
+    entry: *const c_char,
+    target: *const c_char,
+    flags1: u32,
+    flags2: u32,
+    code: *mut *mut c_void,
+    errors: *mut *mut c_void,
+) -> HRESULT {
+    asked(source, size, name, defines, include, entry, target, flags1, flags2, code, errors, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn asked(
+    source: *const c_void,
+    size: usize,
+    name: *const c_char,
+    defines: *const [*const c_char; 2],
+    include: *mut c_void,
+    entry: *const c_char,
+    target: *const c_char,
+    flags1: u32,
+    flags2: u32,
+    code: *mut *mut c_void,
+    errors: *mut *mut c_void,
+    skias: bool,
+) -> HRESULT {
     let _span = super::span::span("compile a program");
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let started = Instant::now();
-    let result = cached_inner(source, size, name, defines, include, entry, target, flags1, flags2, code, errors);
+    let result = cached_inner(source, size, name, defines, include, entry, target, flags1, flags2, code, errors, skias);
     ASKED_NS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     result
 }
@@ -294,7 +331,13 @@ pub static MADE: std::sync::Mutex<Option<Vec<Made>>> = std::sync::Mutex::new(Non
 pub const SLOWEST: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(test)]
 pub const BEFOREHAND: std::time::Duration = std::time::Duration::from_secs(10);
-/// Those that took longer in any test, see `made`
+/// What programs of Skia's are called in `Made`
+#[cfg(test)]
+pub const SKIAS: &str = "a program";
+/// Those asked for that didn't come with the app
+#[cfg(test)]
+pub static MISSING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Those that took too long to compile in any test, see `made`
 #[cfg(test)]
 pub static SLOW: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -341,6 +384,7 @@ unsafe fn cached_inner(
     flags2: u32,
     code: *mut *mut c_void,
     errors: *mut *mut c_void,
+    skias: bool,
 ) -> HRESULT {
     // Reached once the import's patched, maybe a moment before the cache is
     // set, which it's then waited on for
@@ -363,11 +407,26 @@ unsafe fn cached_inner(
     let key = key(text, string(entry), string(target), (flags1, flags2), &macros);
     let file = cache.dir.as_ref().map(|dir| dir.join(format!("{key:032x}.dxbc")));
     #[cfg(test)]
-    let file = file.filter(|_| MADE.lock().unwrap().is_none());
-    if let Some(made) = file.as_ref().and_then(|file| blob(&kept(file)?)) {
+    if skias && super::packed::skia(key).is_none() {
+        MISSING.lock().unwrap().push(format!("one of {size} bytes"));
+    }
+    #[cfg(test)]
+    let watched = MADE.lock().unwrap().is_some();
+    #[cfg(not(test))]
+    let watched = false;
+    let file = file.filter(|_| !watched);
+    let packed = if skias && !watched { super::packed::skia(key) } else { None };
+    #[cfg(test)]
+    let packed = packed.or_else(|| made_before(key));
+    let packed = packed.and_then(|bytes| blob(&bytes));
+    let from = packed.is_none() as usize;
+    if let Some(made) = packed.or_else(|| file.as_ref().and_then(|file| blob(&kept(file)?))) {
         *code = made;
         if !errors.is_null() {
             *errors = std::ptr::null_mut();
+        }
+        if skias {
+            super::packed::SKIAS[from].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         return HRESULT(0);
     }
@@ -377,7 +436,20 @@ unsafe fn cached_inner(
     let result = compile();
     let took = start.elapsed();
     #[cfg(test)]
-    let file = Some(made("a program", (key, Vec::new()), text.len(), had, SLOWEST)).filter(|quick| *quick).and(file);
+    let file = {
+        let program = ID3DBlob::from_raw_borrowed(&*code).filter(|_| result.is_ok());
+        let program = program.map_or(Vec::new(), |program| std::slice::from_raw_parts(program.GetBufferPointer() as *const u8, program.GetBufferSize()).to_vec());
+        Some(made(if skias { SKIAS } else { "an effect" }, (key, program), text.len(), had, SLOWEST)).filter(|quick| *quick).and(file)
+    };
+    if skias {
+        let [packed, kept, compiled] = super::packed::SKIAS.each_ref().map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
+        super::packed::SKIAS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // The first few tell whether it's all of them, as on a card with
+        // other text for each
+        if compiled < 20 {
+            log::info!("native renderer: one of Skia's programs compiled in {:.0}ms, after {packed} from the app, {kept} from disk and {compiled} compiled", took.as_secs_f64() * 1000.0);
+        }
+    }
     if result.is_ok() && !(*code).is_null() {
         let made = ID3DBlob::from_raw_borrowed(&*code).unwrap();
         let bytes = std::slice::from_raw_parts(made.GetBufferPointer() as *const u8, made.GetBufferSize());

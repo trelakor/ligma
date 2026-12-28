@@ -5,15 +5,23 @@
 
 use std::sync::atomic::AtomicU32;
 
-/// How many programs were in a pack, kept on disk and compiled since the start
+/// How many of Vello's programs were in a pack, kept on disk and compiled
+/// since the start, and how many of Skia's
 pub static FROM: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+pub static SKIAS: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 /// Vello's and those of blurs and glass
 const VELLO: &[u8] = include_bytes!("programs/vello.pack");
+const SKIA: &[u8] = include_bytes!("programs/skia.pack");
 
 /// Program `key` of Vello's
 pub fn vello(key: u128) -> Option<Vec<u8>> {
     find(VELLO, key).filter(|program| super::shader_cache::whole(program))
+}
+
+/// Program `key` of Skia's, in well under a millisecond
+pub fn skia(key: u128) -> Option<Vec<u8>> {
+    find(SKIA, key).filter(|program| super::shader_cache::whole(program))
 }
 
 // A pack is how many programs it has, then the key of each, the block it's in,
@@ -22,7 +30,7 @@ pub fn vello(key: u128) -> Option<Vec<u8>> {
 const ENTRY: usize = 28;
 
 /// None where it isn't in `pack`, or that can't be read
-fn find(pack: &[u8], key: u128) -> Option<Vec<u8>> {
+pub(super) fn find(pack: &[u8], key: u128) -> Option<Vec<u8>> {
     let read = |at: usize| Some(u32::from_le_bytes(pack.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize);
     let count = read(0)?;
     let entries = pack.get(4..4 + count.checked_mul(ENTRY)?)?;

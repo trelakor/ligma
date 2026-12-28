@@ -12,7 +12,7 @@ use super::super::super::present::Device;
 use super::super::super::shader_cache::{Made, MADE};
 use super::super::super::vello::start;
 use super::super::Gpu;
-use super::{open, scenes, view};
+use super::{all_packed, open, scenes, view};
 
 /// One at a time, as what's compiled is counted for all
 static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -23,10 +23,21 @@ fn watch() -> MutexGuard<'static, ()> {
     one
 }
 
+/// Leaves what's compiled to be packed, for `npm run programs`
+fn leave(made: &[Made]) {
+    let Some(to) = std::env::var_os("LIGMA_PROGRAMS").map(PathBuf::from) else { return };
+    for made in made.iter().filter(|made| !made.program.is_empty()) {
+        let to = to.join(if made.what.starts_with("Vello's") { "vello" } else { "skia" });
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join(format!("{:032x}", made.key)), &made.program).unwrap();
+    }
+}
+
 /// Prints the slowest of what's compiled since `watch`, and fails where one's
 /// slower than any may be
 fn told(what: &str) -> Vec<Made> {
     let mut made: Vec<Made> = MADE.lock().unwrap().take().unwrap();
+    leave(&made);
     made.sort_by_key(|made| std::cmp::Reverse(made.cpu));
     println!("programs::{what}: {} compiled, {:.1} s in all, {} over 100 ms", made.len(), made.iter().map(|made| made.cpu.as_secs_f64()).sum::<f64>(), made.iter().filter(|made| made.cpu.as_millis() > 100).count());
     for made in made.iter().take(10) {
@@ -39,9 +50,14 @@ fn told(what: &str) -> Vec<Made> {
 }
 
 /// Each of Ligma's own shaders and blends that Skia draws with, on the page
-/// and in perspective, and each blend mode
+/// and in perspective, and each blend mode. The app has them compiled already,
+/// though another graphics card than those that's done with may ask for others
 #[test]
 fn of_skia() {
+    all_packed(skias);
+}
+
+fn skias() {
     let _one = watch();
     let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
     let kit = Kit::new();
@@ -116,31 +132,41 @@ fn of_vello() {
     assert!(missing.is_empty(), "{} of {} aren't in the app as they're compiled now, which `npm run programs` puts there: {missing:?}", missing.len(), made.len());
 }
 
-/// Leaves what Vello starts with here to be packed, for `npm run programs`,
-/// which has one with a GPU and one without do it
+/// All that's to be packed, for `npm run programs`, which has it done with a
+/// GPU and without one
 #[test]
 #[ignore = "makes what's in the app"]
 fn left_to_pack() {
-    let to = PathBuf::from(std::env::var_os("LIGMA_PROGRAMS").expect("where to"));
-    for made in vello_starts() {
-        std::fs::write(to.join(format!("{:032x}", made.key)), &made.program).unwrap();
-    }
+    vello_starts();
+    skias();
+    met();
 }
 
 #[test]
 #[ignore = "makes what's in the app"]
 fn packs() {
-    let from = PathBuf::from(std::env::var_os("LIGMA_PROGRAMS").expect("where from"));
+    // Each of Vello's on its own, as the threads that start it each unpack theirs
+    for (name, block) in [("vello", 0), ("skia", 64 << 10)] {
+        let from = PathBuf::from(std::env::var_os("LIGMA_PROGRAMS").expect("where from")).join(name);
+        pack(name, from, block);
+    }
+}
+
+fn pack(name: &str, from: PathBuf, block: usize) {
     let programs: std::collections::BTreeMap<u128, Vec<u8>> = std::fs::read_dir(from)
         .unwrap()
         .map(|file| file.unwrap().path())
         .map(|file| (u128::from_str_radix(file.file_name().unwrap().to_str().unwrap(), 16).unwrap(), std::fs::read(&file).unwrap()))
         .collect();
     assert!(!programs.is_empty());
-    // Each on its own, as the threads that start Vello each unpack theirs
-    let pack = packed::pack(&programs, 0);
-    println!("{} programs, {} KB in {} KB", programs.len(), programs.values().map(Vec::len).sum::<usize>() >> 10, pack.len() >> 10);
-    std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/src/native_renderer/programs/vello.pack"), pack).unwrap();
+    let pack = packed::pack(&programs, block);
+    let longest = programs.keys().map(|key| {
+        let at = std::time::Instant::now();
+        assert!(packed::find(&pack, *key).as_ref() == programs.get(key));
+        at.elapsed()
+    });
+    println!("{name}: {} programs, {} KB in {} KB, {:?} to find one at most", programs.len(), programs.values().map(Vec::len).sum::<usize>() >> 10, pack.len() >> 10, longest.max().unwrap());
+    std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/src/native_renderer/programs/").to_string() + name + ".pack", pack).unwrap();
 }
 
 /// Every one met as every scene's drawn, by Skia alone and by Vello: the ones
@@ -148,6 +174,10 @@ fn packs() {
 #[test]
 #[ignore = "takes minutes, and other tests fail where one's too slow"]
 fn of_scenes() {
+    met();
+}
+
+fn met() {
     let _one = watch();
     let only = std::env::var("LIGMA_VISUAL_SCENES").ok();
     for vello in [false, true] {

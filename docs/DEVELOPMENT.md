@@ -67,7 +67,7 @@ npm run test:renderer -- --software     # without a GPU
 npm run test:renderer -- --checks       # with D3D12 checking what it's asked, as for memory freed too soon, failing a test on what it finds
 ```
 
-The app comes with Vello's shaders compiled already, in `src-tauri/src/native_renderer/programs/`, so its first start needn't wait for that. After a change to them or to `src-tauri/vendor/vello*`, `programs::of_vello` fails until they're made anew, which gives the same file each time:
+The app comes with its shaders compiled already, in `src-tauri/src/native_renderer/programs/`, so neither its first start nor what's first drawn with one waits for that: Vello's, and Skia's as the scenes need them. After a change to a shader, `src-tauri/vendor/vello*`, Skia or a scene, `programs`, and with `--software` `scenes` and `skia`, fail until they're made anew, which takes minutes and gives the same files each time:
 
 ```powershell
 npm run programs

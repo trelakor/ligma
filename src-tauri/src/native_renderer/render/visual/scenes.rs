@@ -3,11 +3,11 @@
 use std::time::{Duration, Instant};
 
 use super::stage::DECODED;
-use super::{approved, check, near, open, view, views, Look};
+use super::{all_packed, approved, check, near, open, view, views, Look};
 
 /// As approved
 fn looks_right(scene: &str, at: &str) {
-    let shown = open(&format!("scenes/{scene}"), true, |open| open.fresh(view(scene, at)));
+    let shown = all_packed(|| open(&format!("scenes/{scene}"), true, |open| open.fresh(view(scene, at))));
     approved(&format!("scenes::{scene}::{at}::looks_right"), &format!("{scene}-{at}"), &shown);
 }
 
