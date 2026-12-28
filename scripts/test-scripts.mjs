@@ -1928,6 +1928,18 @@ const FILE_CHECKS = async (half) => {
       for (const node of [...page.children]) node.remove();
     }
   });
+  await check("a ring Figma can't cut leaves none of its parts", async () => {
+    const [page] = file.pages;
+    const source = file.layer("source", page, { width: 60 });
+    const before = tree(page);
+    page.selection = [source];
+    await press("Add a Ligma effect");
+    await say("Outline Stack");
+    await until(() => source.parent !== page && document.querySelector("[data-ligma-effects-ui]"), "not open");
+    await wait(200);
+    await say("Cancel");
+    is(tree(page), before, "cancelled");
+  });
   await check("what another tab has open is left alone, and what one that's gone read from is taken out", async () => {
     const [page] = file.pages;
     const source = file.layer("source");

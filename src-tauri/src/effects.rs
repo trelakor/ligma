@@ -13107,6 +13107,9 @@ const PAGE_JS: &str = r##"(() => {
       const { figma, template, source } = current;
       if (!template || template.removed) return [];
       const parent = source.parent;
+      // What each ring's cut from, for any left where Figma can't cut it
+      const parts = [];
+      const part = (node) => (parts.push(node), node);
       // The shape grown by `r`, or for rings inside, everything outside it
       // grown into it by `r`, a vector placed as the layer
       const size = Math.max(1, current.unit);
@@ -13116,7 +13119,7 @@ const PAGE_JS: &str = r##"(() => {
         const paths = s.side === "inside" ? outsideGrown(current.outline, r, tol, pad) : offsetRegion(current.outline, r, tol);
         const b = pathsBounds(paths);
         if (!Number.isFinite(b.x0)) return null;
-        const node = figma.createVector();
+        const node = part(figma.createVector());
         parent.appendChild(node);
         node.relativeTransform = relativeFor(parent, multiply(current.base, moved(b.x0, b.y0)));
         node.vectorPaths = [{ windingRule: "NONZERO", data: pathData(paths, -b.x0, -b.y0) }];
@@ -13124,7 +13127,7 @@ const PAGE_JS: &str = r##"(() => {
         return node;
       };
       const shape = () => {
-        const node = cloneInPlace(template);
+        const node = part(cloneInPlace(template));
         node.visible = true;
         return node;
       };
@@ -13137,12 +13140,13 @@ const PAGE_JS: &str = r##"(() => {
           if (s.side === "inside") {
             // What's within the far distance of the outside, kept to the
             // shape, less what's within the near one
-            const within = figma.intersect([grown(to), shape()], parent);
-            ring = figma.flatten([from > 0 ? figma.subtract([within, grown(from)], parent) : within], parent);
-          } else ring = figma.flatten([figma.subtract([grown(to), from > 0 ? grown(from) : shape()], parent)], parent);
+            const within = part(figma.intersect([grown(to), shape()], parent));
+            ring = figma.flatten([from > 0 ? part(figma.subtract([within, grown(from)], parent)) : within], parent);
+          } else ring = figma.flatten([part(figma.subtract([grown(to), from > 0 ? grown(from) : shape()], parent))], parent);
         } catch {
           ring = null;
         }
+        for (const node of parts.splice(0)) if (!node.removed && node !== ring) node.remove();
         if (!ring || ring.removed) continue;
         const [r, g, b] = hexRgb(s.alternate && i % 2 ? s.color2 : s.color);
         ring.fills = [{ type: "SOLID", color: { r, g, b } }];
