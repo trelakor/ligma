@@ -4715,23 +4715,26 @@ pub(super) fn image_layout(paint: &rt::Paint, w: f32, h: f32, img: &Img) -> Opti
     Some((to_node, tile))
 }
 
-/// Whether `id` draws one paint over one path, and nothing else
-pub(super) fn single_draw(tree: &Tree, id: u32) -> bool {
-    let mut id = id;
+/// What `id` is within transforms and groups of one, up to eight deep
+pub(super) fn alone(tree: &Tree, mut id: u32) -> Option<&Node> {
     for _ in 0..8 {
-        let Some(node) = tree.node(id) else { return false };
+        let node = tree.node(id)?;
         match node.op {
-            Op::StaticTransformBinding => match node.child {
-                Some(child) => id = child,
-                None => return false,
-            },
+            Op::StaticTransformBinding => id = node.child?,
             Op::Group if node.children.len() == 1 => id = node.children[0],
-            Op::Fill => return node.geometry.as_ref().is_some_and(|g| g.path.is_some() && g.paints.len() == 1),
-            Op::FillGlyphs => return node.ext().painted_glyph_geometry.as_ref().is_some_and(|g| g.paints.len() == 1),
-            _ => return false,
+            _ => return Some(node),
         }
     }
-    false
+    None
+}
+
+/// Whether `id` draws one paint over one path, and nothing else
+pub(super) fn single_draw(tree: &Tree, id: u32) -> bool {
+    alone(tree, id).is_some_and(|node| match node.op {
+        Op::Fill => node.geometry.as_ref().is_some_and(|g| g.path.is_some() && g.paints.len() == 1),
+        Op::FillGlyphs => node.ext().painted_glyph_geometry.as_ref().is_some_and(|g| g.paints.len() == 1),
+        _ => false,
+    })
 }
 
 #[cfg(test)]

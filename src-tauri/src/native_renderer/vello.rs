@@ -1665,28 +1665,18 @@ fn fades(tree: &Tree, id: u32) -> bool {
     fn one(paints: &[Arc<rt::Paint>]) -> bool {
         matches!(paints, [paint] if matches!(paint.kind.unwrap_or(PaintType::Solid), PaintType::Solid | PaintType::GradientLinear | PaintType::GradientRadial | PaintType::GradientAngular) && !tree::blends(paint.blend_mode))
     }
-    let mut id = id;
-    for _ in 0..8 {
-        let Some(node) = tree.node(id) else { return false };
-        match node.op {
-            Op::StaticTransformBinding => match node.child {
-                Some(child) => id = child,
-                None => return false,
-            },
-            Op::Group if node.children.len() == 1 => id = node.children[0],
-            Op::Fill => return node.geometry.as_ref().is_some_and(|g| g.path.is_some() && one(&g.paints)),
-            Op::FillGlyphs => return node.ext().painted_glyph_geometry.as_ref().is_some_and(|g| one(&g.paints)),
-            Op::FillStroke if node.ext().instance_transforms.is_empty() => {
-                let mut painted = node.fill_geometries.iter().chain(&node.stroke_geometries).filter(|g| g.path.is_some() && !g.paints.is_empty());
-                return match (painted.next(), painted.next()) {
-                    (Some(g), None) => one(&g.paints),
-                    _ => false,
-                };
+    tree::alone(tree, id).is_some_and(|node| match node.op {
+        Op::Fill => node.geometry.as_ref().is_some_and(|g| g.path.is_some() && one(&g.paints)),
+        Op::FillGlyphs => node.ext().painted_glyph_geometry.as_ref().is_some_and(|g| one(&g.paints)),
+        Op::FillStroke if node.ext().instance_transforms.is_empty() => {
+            let mut painted = node.fill_geometries.iter().chain(&node.stroke_geometries).filter(|g| g.path.is_some() && !g.paints.is_empty());
+            match (painted.next(), painted.next()) {
+                (Some(g), None) => one(&g.paints),
+                _ => false,
             }
-            _ => return false,
         }
-    }
-    false
+        _ => false,
+    })
 }
 
 /// What a node covers, as paths in device pixels
