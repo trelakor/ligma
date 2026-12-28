@@ -158,6 +158,7 @@ python scripts/feel/t_worker.py native  # Figma keeps its canvas worker, and nev
 python scripts/feel/t_layers.py         # what Figma's page costs Chrome each frame of a pan, on the page as it is
 python scripts/feel/t_restyle.py        # whether the browser restyles the whole page for one element added
 python scripts/feel/t_names.py          # which of Figma's class names that Ligma looks for its page has no style for any more
+python scripts/feel/t_writes.py <key> <tab's name> # whether what Ligma writes to a file is what it means to, in a file only for testing
 scripts/feel/restart.ps1 -NoBuild -Figma
 python scripts/feel/ready.py
 python scripts/feel/t_suite.py figma    # the same with Figma's renderer, to compare
