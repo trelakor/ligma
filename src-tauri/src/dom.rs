@@ -14,4 +14,5 @@
 /// - `<body>` has `data-ligma-editor` while there's a canvas to edit on
 /// - `moving()` is whether the view's on the move, when what can wait should:
 ///   a few milliseconds is a frame of a fast screen
+/// - `canvas()` is the canvas Figma draws the file on
 pub const PAGE_JS: &str = include_str!("dom.js");

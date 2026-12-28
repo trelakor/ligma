@@ -168,12 +168,7 @@ const PAGE_JS: &str = r##"(() => {
   // For Color Lookup (color_adjustments.rs), to ask for Photoshop's tables
   window.__ligmaHandOff = handOff;
 
-  // Figma's canvas, the largest
-  const mainCanvas = () =>
-    [...document.querySelectorAll("canvas")].reduce(
-      (best, canvas) => (canvas.offsetWidth * canvas.offsetHeight > (best ? best.offsetWidth * best.offsetHeight : 0) ? canvas : best),
-      null,
-    );
+  const mainCanvas = window.__ligmaDom.canvas;
 
   // A shimmer over each of `nodes` on the canvas, as Figma shows while its
   // own AI actions work, white for Remove background and blue for

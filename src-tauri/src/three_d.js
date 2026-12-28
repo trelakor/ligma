@@ -16,11 +16,7 @@
       return null;
     }
   };
-  const mainCanvas = () =>
-    [...document.querySelectorAll("canvas")].reduce(
-      (best, canvas) => (canvas.offsetWidth * canvas.offsetHeight > (best ? best.offsetWidth * best.offsetHeight : 0) ? canvas : best),
-      null,
-    );
+  const mainCanvas = window.__ligmaDom.canvas;
 
   // ---------- Files ----------
 

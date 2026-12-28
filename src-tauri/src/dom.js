@@ -123,5 +123,12 @@
   for (const type of ["wheel", "pointermove", "gesturechange"]) addEventListener(type, onCanvas, { capture: true, passive: true });
   const moving = () => !!window.__ligmaHook?.moving?.() || performance.now() - moved < STILL;
 
-  Object.defineProperty(window, "__ligmaDom", { value: { find, changed, moving } });
+  // Figma's canvas, the largest
+  const canvas = () =>
+    [...document.querySelectorAll("canvas")].reduce(
+      (best, canvas) => (canvas.offsetWidth * canvas.offsetHeight > (best ? best.offsetWidth * best.offsetHeight : 0) ? canvas : best),
+      null,
+    );
+
+  Object.defineProperty(window, "__ligmaDom", { value: { find, changed, moving, canvas } });
 })();

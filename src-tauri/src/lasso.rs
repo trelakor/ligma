@@ -286,12 +286,7 @@ const PAGE_JS: &str = r##"(() => {
   addEventListener("keyup", (event) => event.key === " " && (space = false), true);
   addEventListener("blur", () => (space = false));
 
-  // Figma's canvas, the largest
-  const mainCanvas = () =>
-    [...document.querySelectorAll("canvas")].reduce(
-      (best, canvas) => (canvas.offsetWidth * canvas.offsetHeight > (best ? best.offsetWidth * best.offsetHeight : 0) ? canvas : best),
-      null,
-    );
+  const mainCanvas = window.__ligmaDom.canvas;
 
   // The fill and stroke: the paints in the panel on the right, which are
   // Pencil's strokes while Pencil is on. Ligma keeps which of them are
