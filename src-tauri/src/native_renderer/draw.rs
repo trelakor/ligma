@@ -909,6 +909,25 @@ impl Kit {
         self.seen[smooth as usize][within].get_or_init(make).as_ref()
     }
 
+    /// Every shader drawn with on the GPU, by name
+    #[cfg(test)]
+    pub fn every(&self) -> Vec<(&'static str, RuntimeEffect)> {
+        let all = [
+            ("a diamond", self.diamond.as_ref()), ("a blur along", self.tent.as_ref()), ("noise", self.noise.as_ref()), ("noise in 3D", self.noise_seen()), ("texture", self.texture.as_ref()),
+            ("glass, a box", self.glass(Some(true))), ("glass, a box of any corners", self.glass(Some(false))), ("glass, a shape", self.glass(None)),
+            ("an image", self.nearest[0].as_ref()), ("an image in a sample", self.nearest[1].as_ref()), ("an image in its place", self.placed[0].as_ref()), ("an image, halved, in its place", self.placed[1].as_ref()),
+            ("a pattern", self.smoothed[0].as_ref()), ("a pattern in a sample", self.smoothed[1].as_ref()),
+            ("an image in 3D", self.seen(false, true)), ("an image in a sample in 3D", self.seen(false, false)), ("a pattern in 3D", self.seen(true, true)), ("a pattern in a sample in 3D", self.seen(true, false)),
+        ];
+        all.into_iter().map(|(name, effect)| (name, effect.unwrap_or_else(|| panic!("no {name}")).clone())).collect()
+    }
+
+    /// Every blend of its own, by name
+    #[cfg(test)]
+    pub fn every_blend(&self) -> Vec<(&'static str, Blender)> {
+        self.blenders.iter().map(|(name, blender)| (*name, blender.clone())).chain([("divide", self.divide.clone().unwrap()), ("noise over", self.noise_over.clone().unwrap())]).collect()
+    }
+
     /// Forgets pattern tiles drawn without image `key`, or all of them
     pub fn forget_patterns(&self, key: Option<&str>) {
         let mut patterns = self.patterns.borrow_mut();

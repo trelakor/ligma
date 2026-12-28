@@ -77,13 +77,26 @@ unsafe extern "system" fn cached(this: *mut c_void, source: *const DxcBuffer, ar
     let text = std::slice::from_raw_parts((*source).Ptr as *const u8, (*source).Size);
     let args: Vec<&[u16]> = (0..count as usize).map(|index| (*args.add(index)).as_wide()).collect();
     let file = cache.dir.join(format!("{:032x}.dxil", key(text, &args)));
-    if let Some(kept) = super::shader_cache::kept(&file).and_then(|bytes| Kept::new(&bytes).ok()) {
+    #[cfg(test)]
+    let watched = super::shader_cache::MADE.lock().unwrap().is_some();
+    #[cfg(not(test))]
+    let watched = false;
+    if let Some(kept) = super::shader_cache::kept(&file).filter(|_| !watched).and_then(|bytes| Kept::new(&bytes).ok()) {
         *result = IDxcResult::from(kept).into_raw();
         return HRESULT(0);
     }
     let start = std::time::Instant::now();
+    #[cfg(test)]
+    let had = super::shader_cache::thread_time();
     let status = compile();
-    if status.is_ok() {
+    #[cfg(test)]
+    let keeps = {
+        let entry = args.iter().position(|arg| String::from_utf16_lossy(arg) == "-E").and_then(|at| args.get(at + 1)).map(|entry| String::from_utf16_lossy(entry)).unwrap_or_default();
+        super::shader_cache::made(&format!("Vello's {entry}"), text.len(), had, super::shader_cache::BEFOREHAND) && !watched
+    };
+    #[cfg(not(test))]
+    let keeps = true;
+    if status.is_ok() && keeps {
         if let Some(program) = IDxcResult::from_raw_borrowed(&*result).and_then(|result| program(result)) {
             super::shader_cache::keep(&file, std::slice::from_raw_parts(program.GetBufferPointer() as *const u8, program.GetBufferSize()));
         }

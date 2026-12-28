@@ -17,6 +17,7 @@ use super::super::super::overlay::Overlay;
 use super::super::super::present::{cover, Canvas, Device, Hub, Output, Presented, Screen};
 use super::super::super::rt::Schema;
 use super::super::super::run;
+use super::super::super::shader_cache::SLOW;
 use super::super::super::tree::{self, Frame};
 use super::super::View;
 use super::super::{Gpu, Msg, Painter, Requests, EFFECT, EFFECTS_RUN};
@@ -865,6 +866,8 @@ impl Stage {
     /// What it shows once there's nothing left to draw
     pub fn still(&self) -> Picture {
         self.rest(Till::Still);
+        let slow = SLOW.lock().unwrap().clone();
+        assert!(slow.is_empty(), "what's first drawn with it waits for each: {slow:?}");
         self.shown()
     }
 

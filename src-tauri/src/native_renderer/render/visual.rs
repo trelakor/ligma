@@ -28,6 +28,7 @@ mod overlays;
 mod page;
 mod picture;
 mod pieces;
+mod programs;
 mod resting;
 mod rounds;
 mod scenes;
