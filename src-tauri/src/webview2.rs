@@ -170,11 +170,40 @@ pub fn make_webview<T: Send>(app: &AppHandle, make: impl FnOnce() -> tauri::Resu
     receive.recv().unwrap_or_else(|_| Err(tauri::Error::WebviewNotFound))
 }
 
+thread_local! {
+    static ENVIRONMENT: RefCell<Option<ICoreWebView2Environment>> = const { RefCell::new(None) };
+}
+
+/// What another webview there was made from, for the next to be made from it
+/// too: one of its own takes a while to be had. None once the WebView2 it's
+/// of has ended, or on another thread than the main one
+fn environment(app: &AppHandle) -> Option<ICoreWebView2Environment> {
+    for webview in app.webviews().into_values() {
+        let _ = webview.with_webview(|platform| unsafe {
+            let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else { return };
+            let mut browser = 0;
+            let Ok(()) = platform.controller().CoreWebView2().and_then(|core| core.BrowserProcessId(&mut browser)) else { return };
+            let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, browser).map(|process| Owned::new(process)) else { return };
+            if !ended(&process) {
+                ENVIRONMENT.set(Some(platform.environment()));
+            }
+        });
+        let found = ENVIRONMENT.take();
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
 /// `window.add_child` with `make_webview`'s limit. A webview that couldn't be
 /// made leaves the empty window it was to be in, over the tab that's shown,
 /// so that goes too
-pub fn add_child(window: &Window, builder: WebviewBuilder<tauri::DynRuntime>) -> tauri::Result<Webview> {
+pub fn add_child(window: &Window, mut builder: WebviewBuilder<tauri::DynRuntime>) -> tauri::Result<Webview> {
     make_webview(window.app_handle(), || {
+        if let Some(attributes) = builder.runtime_specific_attributes_mut().get_or_default::<tauri_runtime_wry::WryWebviewAttributes>() {
+            attributes.environment = environment(window.app_handle());
+        }
         let parent = window.hwnd()?;
         let holders = || {
             let next = |after: Option<HWND>| unsafe { FindWindowExW(Some(parent), after, w!("WRY_WEBVIEW"), None) }.ok();
