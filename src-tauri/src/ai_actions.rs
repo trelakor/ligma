@@ -686,7 +686,7 @@ const PAGE_JS: &str = r##"(() => {
       slider.value = state.count;
       for (const button of modes.children) button.setAttribute("aria-checked", String(button.dataset.mode === state.mode));
       if (commit) {
-        apply();
+        apply(true);
         try {
           figma.commitUndo();
         } catch {}
@@ -699,7 +699,9 @@ const PAGE_JS: &str = r##"(() => {
         apply();
       });
     };
-    const apply = () => {
+    // What each shows is as it was left, but for `afresh`, as it may have
+    // been undone since
+    const apply = (afresh = false) => {
       state.maps ??= reductions(state.palette);
       const map = state.maps[state.count];
       for (const entry of paints) {
@@ -709,13 +711,13 @@ const PAGE_JS: &str = r##"(() => {
           color = { r: gray, g: gray, b: gray };
         }
         const key = colorKey(color);
-        if (key === entry.shown || entry.node.removed) continue;
+        if ((key === entry.shown && !afresh) || entry.node.removed) continue;
         try {
           // Left alone once it's been colored by hand
           const fills = fillsOf(entry.node);
           if (fills.length !== 1 || fills[0].type !== "SOLID" || !entry.given.has(colorKey(fills[0].color))) continue;
           entry.given.add(key);
-          entry.node.fills = [{ ...fills[0], color }];
+          if (colorKey(fills[0].color) !== key) entry.node.fills = [{ ...fills[0], color }];
           entry.shown = key;
         } catch {}
       }

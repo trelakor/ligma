@@ -2332,6 +2332,20 @@ const FILE_CHECKS = async (part, parts) => {
     await wait(100);
     is([page.selection.map(({ name }) => name), !!document.querySelector("[data-ligma-recolor]")], [["two [Vectorized]"], true], "what's selected, and its bar");
   });
+  await check("Vectorize's colors, undone, can be picked again", async () => {
+    const node = file.layer("photo", undefined, { fills: [own("photo")] });
+    figma.currentPage.selection = [node];
+    answer = (kind, job) => window.__ligmaJob.done(job, JSON.stringify({ svg: '<svg width="1" height="1"></svg>', areas: {} }));
+    await tool("data-ligma-vectorize");
+    const gray = await barButton((each) => each.dataset.mode === "GRAYSCALE", "grays");
+    const vector = figma.currentPage.children.find((each) => each !== node).findAll((each) => each.type === "VECTOR")[0];
+    const was = vector.fills;
+    gray.click();
+    const now = vector.fills[0].color;
+    vector.fills = was;
+    gray.click();
+    is(vector.fills[0].color, now, "in grays again");
+  });
   await check("vectorizing with another page shown leaves Ligma's tools working", async () => {
     const [page, other] = file.pages;
     const node = file.layer("photo", page, { fills: [own("photo")] });
