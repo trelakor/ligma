@@ -192,10 +192,40 @@ const PAGE_JS: &str = r##"(() => {
     }
   };
 
+  // For each layer `node` is in, its color, or null if it isn't a frame, from
+  // the nearest out. Rows next to each other are mostly in the same one
+  const around = new Map();
+  const framesAround = (node) => {
+    const parent = node.parent;
+    if (!parent || parent.type === "PAGE" || parent.type === "DOCUMENT") return [];
+    const { id } = parent;
+    if (!around.has(id)) around.set(id, [FRAMES.has(parent.type) ? colorOf(parent) : null, ...framesAround(parent)]);
+    return around.get(id);
+  };
+
+  // What each row was last drawn for: `{ node, caret, key }`, `key` all
+  // that how it looks comes from but for where its parts are
+  const drawn = new WeakMap();
+  // The rows changed since the last paint, whether rows came, went or are
+  // another layer's now, and whether all of them are to be done over
+  let changed = new Set();
+  let moved = false;
+  let all = true;
+  // When all rows were last looked at. A second on, any change has them all
+  // looked at again, as `counts` are read again
+  let looked = -Infinity;
+
   // Each row: its icon in its frame's color, or the color of the frame
   // it's in, a guide down the column of each frame it's in, in that frame's
-  // color, and below an open frame's arrow, the start of its own
+  // color, and below an open frame's arrow, the start of its own. Those that
+  // haven't changed and would look the same are left as they are, as the
+  // panel changes with each layer pointed at, letter typed and row scrolled to
   const paintRows = async () => {
+    const dirty = changed;
+    let everything = all;
+    let some = !moved && performance.now() - looked < 1000;
+    changed = new Set();
+    moved = all = false;
     const figma = window.figma;
     if (!state.on || !figma || !panel) {
       for (const row of document.querySelectorAll(`:is(${ROW})[${MARKED}]`)) clear(row);
@@ -207,46 +237,70 @@ const PAGE_JS: &str = r##"(() => {
       if (where !== shown) {
         shown = where;
         counts.clear();
+        everything = true;
       }
-      nodes = await Promise.all([...panel.querySelectorAll(ROW)].map(async (row) => [row, await nodeOf(figma, row)]));
+      some &&= !everything;
+      if (!some) looked = performance.now();
+      nodes = await Promise.all(
+        (some ? [...dirty] : [...panel.querySelectorAll(ROW)]).map(async (row) => {
+          const known = !everything && !dirty.has(row) && drawn.get(row);
+          return known?.node ? [row, known.node, known] : [row, await nodeOf(figma, row)];
+        }),
+      );
     } catch {
+      all = true;
       return;
     }
     if (!state.on) return;
     shades.clear();
+    around.clear();
     // Everything is measured before anything is written, so the rows lay
     // out once rather than once each
     const rows = nodes.filter(([row]) => row.isConnected);
     // Light text on the panel means a dark theme
-    const text = rows[0] && getComputedStyle(rows[0][0]).color.match(/[\d.]+/g)?.map(Number);
+    const text = !some && rows[0] && getComputedStyle(rows[0][0]).color.match(/[\d.]+/g)?.map(Number);
     if (text) dark = 0.299 * text[0] + 0.587 * text[1] + 0.114 * text[2] > 128;
-    const measured = rows.map(([row, node]) => {
+    const measured = [];
+    const measure = (row, node, around, expanded, caret) => {
       const newer = node && row.matches(NEWER_ROW);
       const strip = node && row.querySelector(newer ? ID : INDENTS);
       if (!strip) return { row, node };
       const box = strip.getBoundingClientRect();
-      const caret = row.querySelector(CARET);
       const arrowBox = (caret?.querySelector("svg") ?? caret)?.getBoundingClientRect();
       const top = arrowBox && Math.round(arrowBox.bottom - box.top - 2);
       if (!newer) {
         const indents = [...strip.querySelectorAll(INDENT)].map((indent) => indent.getBoundingClientRect().left - box.left);
-        return { row, node, strip, indents, top, arrow: ARROW, expanded: /object_row--expanded--/.test(row.className) };
+        return { row, node, strip, indents, top, arrow: ARROW, around, expanded };
       }
       // A level for each layer it's in, the last its own arrow, told from
       // its icon, as the row says neither its level nor whether it's open
       const icon = iconOf(row)?.getBoundingClientRect();
       if (!icon) return { row, node };
-      let depth = 0;
-      for (let at = node.parent; at && at.type !== "PAGE" && at.type !== "DOCUMENT"; at = at.parent) depth++;
+      const depth = around.length;
       const own = icon.left - box.left - NEWER_ARROW;
       const indents = Array.from({ length: depth + 1 }, (_, i) => own - (depth - i) * LEVEL);
-      let expanded = false;
+      return { row, node, strip, indents, top, arrow: 0, around, expanded, newer };
+    };
+    for (const [row, found, known] of rows) {
+      let node = found;
+      let [frames, own, expanded] = [[], null, false];
+      const caret = known ? known.caret : row.querySelector(CARET);
       try {
-        expanded = !!caret && !!node.expanded;
-      } catch {}
-      return { row, node, strip, indents, top, arrow: 0, expanded, newer };
-    });
-    for (const { row, node, strip, indents, top, arrow, expanded, newer } of measured) {
+        if (node) {
+          frames = framesAround(node);
+          own = FRAMES.has(node.type) ? colorOf(node) : null;
+          expanded = row.matches(NEWER_ROW) ? !!caret && !!node.expanded : /object_row--expanded--/.test(row.className);
+        }
+      } catch {
+        // Deleted since
+        node = null;
+      }
+      const key = node && [dark, state.tint, expanded, own, ...frames].join();
+      if (known && known.key === key) continue;
+      drawn.set(row, { node, caret, key });
+      measured.push({ own, ...measure(row, node, frames, expanded, caret) });
+    }
+    for (const { row, node, strip, indents, top, arrow, around, own, expanded, newer } of measured) {
       if (!node) {
         if (row.hasAttribute(MARKED)) clear(row);
         continue;
@@ -255,18 +309,14 @@ const PAGE_JS: &str = r##"(() => {
       const layers = [];
       // The nearest frame it's in, for its icon
       let within = null;
-      // The frames it's in, `steps` levels up
-      let steps = 1;
-      for (let at = node.parent; at && at.type !== "PAGE" && at.type !== "DOCUMENT"; at = at.parent, steps++) {
-        const column = indents.length - steps - 1;
+      for (const [i, color] of around.entries()) {
+        const column = indents.length - i - 2;
         if (column < 0) break;
-        if (!FRAMES.has(at.type)) continue;
+        if (!color) continue;
         const x = Math.round(indents[column] + arrow - GUIDE / 2);
-        const color = colorOf(at);
         within ??= color;
         layers.push({ color, position: `${x}px 0`, size: `${GUIDE}px 100%` });
       }
-      const own = FRAMES.has(node.type) ? colorOf(node) : null;
       const tint = own ?? within;
       if (own && top != null && expanded && indents.length) {
         const x = Math.round(indents.at(-1) + arrow - GUIDE / 2);
@@ -352,6 +402,7 @@ const PAGE_JS: &str = r##"(() => {
       } else if (state.on && !late) {
         late = setTimeout(() => {
           late = -1;
+          all = true;
           queue();
         }, 1100);
       }
@@ -370,7 +421,17 @@ const PAGE_JS: &str = r##"(() => {
       paint();
     });
   };
-  const observer = new MutationObserver(queue);
+  const observer = new MutationObserver((records) => {
+    for (const { type, target, attributeName } of records) {
+      const row = target.closest(ROW);
+      if (row && !all) changed.add(row);
+      if (!row || (type === "attributes" && attributeName !== "class")) moved = true;
+    }
+    // A hidden tab isn't painted, and holds on to none that go meanwhile
+    if (changed.size > 500) all = true;
+    if (all) changed.clear();
+    queue();
+  });
   const watch = () => {
     const found = state.on ? window.__ligmaDom.find('[data-testid="objects-panel"]') : null;
     if (found === panel) return;
@@ -378,6 +439,7 @@ const PAGE_JS: &str = r##"(() => {
     panel = found;
     if (panel) {
       observer.observe(panel, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-testid", "class", "aria-level", "aria-expanded"] });
+      all = true;
       queue();
     }
   };
@@ -393,6 +455,7 @@ const PAGE_JS: &str = r##"(() => {
       watching = 0;
     }
     watch();
+    all = true;
     paint();
     if (!state.on) style.remove();
   };
