@@ -3,7 +3,7 @@
 //! apart, which the scenes are too small to be, so they're split here as
 //! small as they can be
 
-use super::{super::{SCENES_GREW, SLICE_IN_TEST}, check, near, open, open_split, picture::Allow, scenes, view};
+use super::{super::{SCENES_GREW, SLICE_IN_TEST, VELLO_PACE}, check, near, open, open_split, picture::Allow, scenes, view};
 use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
@@ -102,5 +102,35 @@ fn scenes_kept_between_passes() {
         assert!(grew.iter().all(|(_, stopped)| *stopped > 1), "{test}: passes weren't stopped: {grew:?}");
         let later: usize = grew[1..].iter().map(|(bytes, _)| bytes).sum();
         assert!(later <= grew[0].0 / 2, "{test}: room made over and over: {grew:?}");
+    });
+}
+
+/// A tile that took longer to draw than the renderer keeps what it draws with
+/// once idle had it all given back partway, and made again, over and over
+#[test]
+fn slow_drawing_isnt_idle() {
+    let test = "pieces::slow_drawing_isnt_idle";
+    let scene = "dense";
+    let look = view(scene, scenes::TESTED.iter().find(|(name, _)| *name == scene).unwrap().1[0]);
+    let [most, stopped] = &SLICE_IN_TEST;
+    open_split(&format!("scenes/{scene}"), true, Some(0), |open| {
+        open.start(look).still();
+        open.stage.forget();
+        let before = [&SCENES_GREW, stopped].map(|count| count.load(Ordering::Relaxed));
+        most.store(20, Ordering::Relaxed);
+        // A pass that stops partway takes half this
+        VELLO_PACE.store(2000, Ordering::Relaxed);
+        let stage = open.start(look);
+        let begun = Instant::now();
+        while stopped.load(Ordering::Relaxed) < before[1] + 6 && begun.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        VELLO_PACE.store(0, Ordering::Relaxed);
+        stage.still();
+        most.store(usize::MAX, Ordering::Relaxed);
+        let [grew, stopped] = [SCENES_GREW.load(Ordering::Relaxed) - before[0], stopped.load(Ordering::Relaxed) - before[1]];
+        println!("{test}: {grew} bytes of room made in {stopped} passes that stopped, over {:.1?}", begun.elapsed());
+        assert!(stopped >= 6, "{test}: only {stopped} passes were stopped");
+        assert_eq!(grew, 0, "{test}: bytes of room made again");
     });
 }

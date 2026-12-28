@@ -3492,6 +3492,10 @@ impl Painter {
                 }
             } else if self.smaller_left() {
                 self.make_smaller_later();
+            } else if next == Some(Duration::ZERO) || !self.drawn_tiles.is_empty() || self.unchecked.is_some() {
+                // What a tile's drawn with isn't given back before it's drawn,
+                // which can take a slow computer longer than any of these wait,
+                // and it'd be made again each time
             } else if !self.released && self.drawn.elapsed() > IDLE {
                 // Layers and scratch from drawing tiles stay with the GPU
                 // driver for reuse until given back
