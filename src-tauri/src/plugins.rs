@@ -654,8 +654,7 @@ const PAGE_JS: &str = r##"(() => {
   };
   // The Actions panel's list in `root`, which holds its sections of plugins
   // (saved, suggested, from Community) and, first, Ligma's
-  const actionsList = (root) =>
-    root?.querySelector('[data-testid$="-extensions-section"]')?.parentElement ?? root?.querySelector('[class*="list--list"]') ?? null;
+  const actionsList = (root) => root?.querySelector('[data-testid$="-extensions-section"]')?.parentElement ?? null;
   // The list of results of a search on All, its rows Figma's menu items
   const allResults = (root) => root?.querySelector('[data-testid^="fullscreen-menu-item-"]')?.parentElement?.parentElement ?? null;
   // Plugins & widgets, there while the panel's open
