@@ -1714,6 +1714,28 @@ const FILE_CHECKS = async (part, parts) => {
       Object.assign(figma, { commitUndo, triggerUndo });
     }
   });
+  await check("an effect's row and the section's +, clicked just as another page's shown, open what they can", async () => {
+    const [page, other] = file.pages;
+    const wrong = [];
+    const hear = (event) => wrong.push(String(event.reason ?? event.message));
+    for (const type of ["error", "unhandledrejection"]) addEventListener(type, hear);
+    try {
+      const { group } = effect("repeater", "Repeater", { copies: 1 }, ["copy", "source"]);
+      for (const label of ["Edit Repeater", "Add a Ligma effect"]) {
+        figma.currentPage = page;
+        page.selection = [group];
+        document.querySelector("[data-ligma-effects-section]")?.remove();
+        const it = await button((each) => each.closest("[data-ligma-effects-section]") && each.getAttribute("aria-label") === label, label);
+        figma.currentPage = other;
+        it.click();
+        await wait(100);
+        is([label, wrong, !!document.querySelector('[data-ligma-effects-ui="menu"]'), other.selection.length], [label, [], label !== "Edit Repeater", 0], "once clicked");
+      }
+    } finally {
+      for (const type of ["error", "unhandledrejection"]) removeEventListener(type, hear);
+      figma.currentPage = page;
+    }
+  });
   await check("undoing a shadow made for another's change leaves your own steps", async () => {
     const { random } = Math;
     Math.random = () => 0;

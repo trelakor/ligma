@@ -15094,7 +15094,10 @@ const PAGE_JS: &str = r##"(() => {
     add.setAttribute("aria-label", "Add a Ligma effect");
     Object.assign(add.dataset, { tooltip: "Add effect", tooltipType: "text" });
     add.addEventListener("click", () => {
-      if (stack.length && !main) figma.currentPage.selection = [stack[0]];
+      // Not where another page's shown since
+      try {
+        if (stack.length && !main) figma.currentPage.selection = [stack[0]];
+      } catch {}
       openMenu(add);
     });
     if (!stack.length) {
@@ -15118,10 +15121,10 @@ const PAGE_JS: &str = r##"(() => {
       card.addEventListener("click", async () => {
         try {
           if (main) await goTo(figma, layer.group);
+          figma.currentPage.selection = [layer.group];
         } catch {
           return;
         }
-        figma.currentPage.selection = [layer.group];
         layer.effect.open(figma, true);
       });
       // Hiding, removing and reordering are done on the main component
