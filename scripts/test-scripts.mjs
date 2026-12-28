@@ -653,6 +653,30 @@ const CHECKS = async () => {
     await wait(50);
   });
 
+  await check("Ligma's part of the image picker lines up with Figma's sliders, or sits as they do today", async () => {
+    window.figma.currentPage.selection = [{ ...window.__nodes.get("1:3"), fills: [{ type: "IMAGE", imageHash: "a", filters: {} }], width: 10, height: 10 }];
+    const names = ["Exposure", "Contrast", "Saturation", "Temperature", "Tint", "Highlights", "Shadows"];
+    // As Figma's are: a label, and beside it a slider that names it
+    const sliders = (left, column, right, named = true) =>
+      names.map((name, i) => `<div style="display:grid;grid-template-columns:${column}px 1fr;padding:0 ${right}px 0 ${left}px;height:32px"><div id="label-${i}">${name}</div><div style="display:flex"><div style="position:relative;flex:1;margin:0 8px"><div role="slider" ${named ? `aria-labelledby="label-${i}"` : ""} style="position:absolute;inset:0"></div></div></div></div>`).join("");
+    const found = async (...sizes) => {
+      spot.innerHTML = `<div data-testid="paint-panel-color-value-container" class="paintPanelValueSelected--a" data-onboarding-key="paint-1-0"></div>
+        <div data-testid="paint-picker-v2-modal" style="position:fixed;left:40px;top:0;width:240px"><fieldset value="IMAGE"></fieldset><div>${sliders(...sizes)}</div></div>`;
+      await until(() => spot.querySelector('[data-ligma-color="section"]'), "no section");
+      const section = spot.querySelector('[data-ligma-color="section"]');
+      const style = getComputedStyle(section);
+      const drawn = getComputedStyle(section.querySelector(".head")).paddingLeft;
+      return [...["left", "column", "right"].map((name) => parseFloat(style.getPropertyValue(`--${name}`))), parseFloat(drawn)];
+    };
+    is(await found(16, 88, 16), [16, 88, 16, 16], "with today's sizes");
+    is(await found(12, 96, 20), [12, 96, 20, 12], "with others");
+    is(await found(12, 96, 20, false), [16, 88, 16, 16], "with sliders that don't name their labels");
+    is(await found(60, 96, 20), [16, 88, 16, 16], "with sizes that can't be the sliders'");
+    window.figma.currentPage.selection = [];
+    spot.replaceChildren();
+    await wait(50);
+  });
+
   await check("a double click on a 3D layer is kept from Figma, and nothing after it", async () => {
     const canvas = document.querySelector("canvas");
     const box = canvas.getBoundingClientRect();

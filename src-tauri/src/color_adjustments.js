@@ -2155,6 +2155,23 @@
     }
     return null;
   };
+  // Where Figma's first label and its slider sit, so ours line up with
+  // them: `{ left, column, right }` in pixels, or null if unsure. A slider
+  // names its label, and the column it's in is the label's sibling
+  const measure = (box, section) => {
+    const slider = [...box.querySelectorAll(SLIDER)].find(visible);
+    const label = document.getElementById(slider?.getAttribute("aria-labelledby") ?? "");
+    if (!label || !box.contains(label) || label.contains(slider)) return null;
+    let track = slider;
+    while (!track.parentElement.contains(label)) track = track.parentElement;
+    const own = section.getBoundingClientRect();
+    const name = label.getBoundingClientRect();
+    const rect = track.getBoundingClientRect();
+    const sizes = { left: name.left - own.left, column: rect.left - name.left, right: own.right - rect.right };
+    const fits = sizes.left >= 0 && sizes.left <= 32 && sizes.column >= 48 && sizes.column <= 120 && sizes.right >= 0 && sizes.right <= 32;
+    return fits ? sizes : null;
+  };
+
   const S = "[data-ligma-color]";
   const style = document.createElement("style");
   style.textContent = `
@@ -3532,6 +3549,8 @@
     if (moved) box.after(ui.section);
     if (moved || ui.box !== box) {
       ui.box = box;
+      const sizes = measure(box, ui.section);
+      for (const name of ["left", "column", "right"]) ui.section.style.setProperty(`--${name}`, sizes ? `${sizes[name]}px` : "");
       ui.render();
     }
     ui.show();
