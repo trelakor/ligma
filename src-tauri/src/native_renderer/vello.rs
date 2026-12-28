@@ -400,9 +400,7 @@ impl Vello {
         // than asked. A render needing more than this is drawn in tiles
         let limits = device.limits();
         let most = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size as u64) / 5 * 4;
-        // Dev tools: less, to try views too big for it
-        let most_buffer = std::env::var("LIGMA_NATIVE_VELLO_MOST_MB").ok().and_then(|mb| mb.parse::<u64>().ok()).map_or(MOST_BUFFER, |mb| mb << 20);
-        vello::low_level::vello_encoding::MOST_BYTES.store(most.min(most_buffer) as u32, std::sync::atomic::Ordering::Relaxed);
+        vello::low_level::vello_encoding::MOST_BYTES.store(most.min(MOST_BUFFER) as u32, std::sync::atomic::Ordering::Relaxed);
         // Started again after an error, not with the room that led to it
         vello::reset_room();
         let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
