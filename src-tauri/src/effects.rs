@@ -1660,6 +1660,9 @@ const PAGE_JS: &str = r##"(() => {
   // can't be changed, but its main component can (see `mainOf`)
   const HOLDERS = ["GROUP", "FRAME", "COMPONENT"];
   const holds = (node) => HOLDERS.includes(node?.type) && !node.id.startsWith("I");
+  // What Ligma made in an effect's group. Anything else in it but the
+  // original was put there by someone, and is left as it is
+  const madeIn = (group, source) => group.children.filter((child) => child !== source && !["", "source"].includes(child.getSharedPluginData(PLUGIN, ROLE)));
   // A component or frame doesn't fit itself to what's in it as a group
   // does, so it's fitted once an effect's changed. Not in auto layout,
   // which sizes it itself
@@ -14405,7 +14408,7 @@ const PAGE_JS: &str = r##"(() => {
     try {
       current.items = shapesOf(source, spec.shadows);
       spec.read?.(current);
-      const old = group.children.filter((child) => child !== source);
+      const old = madeIn(group, source);
       syncMade(current, spec.make(current) ?? []);
       for (const node of old) if (!node.removed) node.remove();
       fitHolder(group);
@@ -14422,9 +14425,9 @@ const PAGE_JS: &str = r##"(() => {
     const add = (text) => {
       for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
     };
-    for (const child of group.children) {
+    for (const child of madeIn(group, source)) {
       yield;
-      if (child === source || child.removed) continue;
+      if (child.removed) continue;
       add(child.id);
       if (child.type === "VECTOR") for (const path of child.vectorPaths) add(path.data);
       // Where it is in the group, so the group moved or turned is no change
@@ -14489,10 +14492,9 @@ const PAGE_JS: &str = r##"(() => {
     // What was made for the original as it is now has been undone,
     // in however many steps undo takes it: what the original's change
     // was is undone too, so undo takes back both. Never more than a few
-    // Its layers themselves, not moved or changed by hand, as undo
-    // swaps them back for those made before
-    const ids = group.children.filter((child) => child !== source).map((child) => child.id).join();
-    if (known.built === sig && ids !== known.ids) {
+    // Only as undo swaps its layers back for those made before, as one
+    // taken out, or made by another's Ligma, would undo something else
+    if (known.built === sig && madeIn(group, source).some((child) => known.before.has(child.id))) {
       if (known.undos++ >= 8) return false;
       try {
         figma.triggerUndo();
@@ -14509,12 +14511,12 @@ const PAGE_JS: &str = r##"(() => {
     // Once it's stopped changing for a moment
     if (now - known.changed <= 450) return true;
     known.changed = 0;
+    known.before = new Set(madeIn(group, source).map((child) => child.id));
     refreshVector(figma, group, effect, settings);
     // As it is now, the group fitted to what's made again
     const after = shapeSignature(source, group);
     known.made.set(sig, madeSignature(group, source));
     known.made.set(after, madeSignature(group, source));
-    known.ids = group.children.filter((child) => child !== source).map((child) => child.id).join();
     known.sig = after;
     known.built = after;
     known.undos = 0;

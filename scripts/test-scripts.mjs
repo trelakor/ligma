@@ -226,6 +226,144 @@ const BEFORE = () => {
   };
 };
 
+// A file to edit, in place of the stand-in `BEFORE` has, for what's done to
+// the layers in it: as Figma's plugin API has them, a group goes once it's
+// empty, a removed layer can't be used, and only a page's own can be its
+// selection. `window.__file` makes layers as the user or someone else does
+const FILE = () => {
+  const times = ([[a, c, e], [b, d, f]], [[g, i, k], [h, j, l]]) => [[a * g + c * h, a * i + c * j, a * k + c * l + e], [b * g + d * h, b * i + d * j, b * k + d * l + f]];
+  const nodes = new Map();
+  const steps = [];
+  let made = 0;
+  const { figma } = window;
+  class Layer {
+    constructor(type, more) {
+      Object.assign(this, { id: `7:${made++}`, type, name: type, removed: false, parent: null, visible: true, opacity: 1, width: 40, height: 30, relativeTransform: [[1, 0, 0], [0, 1, 0]], data: {} }, more);
+      nodes.set(this.id, this);
+    }
+    get x() { return this.relativeTransform[0][2]; }
+    get y() { return this.relativeTransform[1][2]; }
+    get absoluteTransform() {
+      let holder = this.parent;
+      while (holder?.type === "GROUP") holder = holder.parent;
+      return holder && holder.type !== "PAGE" ? times(holder.absoluteTransform, this.relativeTransform) : this.relativeTransform;
+    }
+    get absoluteBoundingBox() { const [[, , x], [, , y]] = this.absoluteTransform; return { x, y, width: this.width, height: this.height }; }
+    get absoluteRenderBounds() { return this.absoluteBoundingBox; }
+    use() { if (this.removed) throw new Error(`The node with id "${this.id}" does not exist`); }
+    take() {
+      const { parent } = this;
+      if (!parent) return;
+      parent.children = parent.children.filter((each) => each !== this);
+      this.parent = null;
+      if (parent.type === "GROUP" && !parent.children.length) parent.remove();
+    }
+    remove() {
+      this.use();
+      const { currentPage } = figma;
+      currentPage.selection = currentPage.selection.filter((each) => each !== this);
+      this.take();
+      this.gone();
+    }
+    gone() { this.removed = true; for (const child of this.children ?? []) child.gone(); }
+    insertChild(at, child) {
+      this.use();
+      child.use();
+      if (child.parent === this && this.children.indexOf(child) < at) at--;
+      if (child.parent !== this) child.take();
+      else this.children = this.children.filter((each) => each !== child);
+      this.children = [...this.children.slice(0, at), child, ...this.children.slice(at)];
+      child.parent = this;
+    }
+    appendChild(child) { this.insertChild(this.children.length, child); }
+    clone() {
+      this.use();
+      const { id, parent, children, data, ...rest } = this;
+      const copy = new Layer(this.type, { ...rest, data: { ...data }, ...(children && { children: [] }) });
+      for (const child of children ?? []) copy.appendChild(child.clone());
+      figma.currentPage.appendChild(copy);
+      return copy;
+    }
+    resizeWithoutConstraints(width, height) { this.use(); Object.assign(this, { width, height }); }
+    resize(width, height) { this.resizeWithoutConstraints(width, height); }
+    rescale(by) { this.resize(this.width * by, this.height * by); }
+    findAll(test) { return (this.children ?? []).flatMap((child) => [...(test(child) ? [child] : []), ...child.findAll(test)]); }
+    findAllWithCriteria({ sharedPluginData: { keys } = {} }) { return this.findAll((each) => !keys || keys.some((key) => each.data[key])); }
+    getSharedPluginData(_, key) { return this.data[key] ?? ""; }
+    getPluginData() { return ""; }
+    getSharedPluginDataKeys() { return Object.keys(this.data); }
+    setSharedPluginData(_, key, value) { this.use(); if (value) this.data[key] = value; else delete this.data[key]; }
+    async exportAsync() {
+      const canvas = Object.assign(document.createElement("canvas"), { width: Math.ceil(this.width), height: Math.ceil(this.height) });
+      canvas.getContext("2d").fillRect(0, 0, canvas.width, canvas.height);
+      return new Uint8Array(await (await new Promise((done) => canvas.toBlob(done))).arrayBuffer());
+    }
+  }
+  const solid = [{ type: "SOLID", color: { r: 1, g: 0, b: 0 }, opacity: 1, visible: true }];
+  // Its outline as it is now
+  const shape = (type, more) => Object.defineProperties(new Layer(type, { fills: solid, strokes: [], strokeGeometry: [], effects: [], vectorPaths: [], ...more }), {
+    fillGeometry: { get() { return this.type === "VECTOR" ? this.vectorPaths : [{ windingRule: "NONZERO", data: `M 0 0 L ${this.width} 0 L ${this.width} ${this.height} L 0 ${this.height} Z` }]; } },
+  });
+  const { clone } = Layer.prototype;
+  Layer.prototype.clone = function () {
+    const copy = clone.call(this);
+    if (!this.children) Object.defineProperty(copy, "fillGeometry", Object.getOwnPropertyDescriptor(this, "fillGeometry"));
+    return copy;
+  };
+  const pageOf = (id) => {
+    let selection = [];
+    const page = new Layer("PAGE", { id, children: [] });
+    nodes.set(id, page);
+    return Object.defineProperty(page, "selection", {
+      get: () => selection,
+      set: (now) => {
+        for (const node of now) {
+          let at = node;
+          while (at.parent) at = at.parent;
+          if (at !== page) throw new Error("The selection of a page can only include nodes in that page");
+        }
+        selection = now;
+      },
+    });
+  };
+  const pages = [pageOf("0:1"), pageOf("0:2")];
+  let page = pages[0];
+  const add = (node, parent = page) => (parent.appendChild(node), node);
+  Object.assign(figma, {
+    mixed: Symbol("mixed"),
+    root: { children: pages },
+    notify() {},
+    commitUndo() {},
+    // Takes back the user's own last step, whatever it was
+    triggerUndo: () => steps.pop()?.(),
+    getNodeById: (id) => (nodes.get(id)?.removed === false ? nodes.get(id) : null),
+    getNodeByIdAsync: async (id) => figma.getNodeById(id),
+    createRectangle: () => add(shape("RECTANGLE")),
+    createVector: () => add(shape("VECTOR")),
+    createImage: () => ({ hash: "image" }),
+    group(each, parent, at = parent.children.length) {
+      const group = new Layer("GROUP", { children: [] });
+      parent.insertChild(at, group);
+      for (const node of each) group.appendChild(node);
+      return group;
+    },
+    ungroup(group) {
+      const { parent, children } = group;
+      const at = parent.children.indexOf(group);
+      children.forEach((child, i) => parent.insertChild(at + i, child));
+      return children;
+    },
+  });
+  Object.defineProperty(figma, "currentPage", { get: () => page, set: (now) => (page = now) });
+  Object.defineProperty(figma.viewport, "center", { value: { x: 0, y: 0 } });
+  window.__file = {
+    pages,
+    steps,
+    layer: (name, parent, more) => add(shape("RECTANGLE", { name, ...more }), parent),
+    holder: (type, name, parent, data = {}) => add(new Layer(type, { name, data, children: [] }), parent),
+  };
+};
+
 // A page about as large as Figma's with a big file open
 const row = (i) =>
   `<div data-testid="layer-row" class="object_row--row--a"><div data-testid="1:${i}-layers-panel-row"><span role="img" aria-label="Image" data-tooltip="Image"></span><span data-testid="tree-grid-row-content"><span>Layer ${i}</span></span></div></div>`;
@@ -1292,6 +1430,98 @@ const launch = async (html, sources) => {
   return { send, evaluate, errors, timed, traced };
 };
 
+// What's written to the file while others edit it too, each check by name
+const FILE_CHECKS = async () => {
+  const checks = [];
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const is = (value, expected, what) => {
+    if (JSON.stringify(value) !== JSON.stringify(expected)) throw new Error(`${what}: ${JSON.stringify(value)}, not ${JSON.stringify(expected)}`);
+  };
+  const until = async (test, what, ms = 5000) => {
+    for (const start = performance.now(); performance.now() - start < ms; await wait(20)) if (test()) return;
+    throw new Error(what);
+  };
+  const { figma, __file: file } = window;
+  const check = async (name, run) => {
+    try {
+      await run();
+      checks.push([name, null]);
+    } catch (error) {
+      checks.push([name, String(error?.message ?? error)]);
+    }
+    for (const cancel of document.querySelectorAll("[data-ligma-effects-ui] button")) if (cancel.textContent === "Cancel") cancel.click();
+    for (const page of file.pages) for (const node of [...page.children]) if (!node.removed) node.remove();
+    figma.currentPage = file.pages[0];
+    file.steps.length = 0;
+  };
+  document.getElementById("spot").innerHTML = '<div class="cachedSubtree"><div id="effects-panel"></div></div>';
+  const button = async (test, what) => {
+    let found;
+    await until(() => (found = [...document.querySelectorAll("[data-ligma-effects-section] button, [data-ligma-effects-ui] button")].find(test)), `no ${what}`);
+    return found;
+  };
+  // In the section, once it's of what's selected now
+  const press = async (label) => {
+    document.querySelector("[data-ligma-effects-section]")?.remove();
+    (await button((each) => each.getAttribute("aria-label") === label, label)).click();
+  };
+  const say = async (text) => (await button((each) => each.textContent.startsWith(text), text)).click();
+  const apply = async () => (await button((each) => each.matches(".button.primary") && !each.disabled, "way to apply it")).click();
+  // An effect's group as Ligma leaves it, `made` in it by role
+  const effect = (id, name, settings, roles, parent, type = "GROUP") => {
+    const group = file.holder(type, name, parent, { [id]: JSON.stringify(settings) });
+    const layers = roles.map((role, i) => file.layer(`${role} ${i}`, group, { data: { "repeater-role": role } }));
+    return { group, layers, source: layers.find((each) => each.data["repeater-role"] === "source") };
+  };
+  const names = (group) => group.children.map((each) => each.name.split(" ")[0]).join(" ");
+  const settled = async () => {
+    dispatchEvent(new Event("pointerdown"));
+    await wait(1500);
+  };
+
+  await check("a shadow following its original leaves what's put beside it, and only takes back what it made", async () => {
+    const { group, source, layers } = effect("longShadow", "Shadow", { length: 40 }, ["made", "source"]);
+    const other = file.layer("theirs", group);
+    figma.currentPage.selection = [source];
+    await settled();
+    let undone = 0;
+    const widen = (width) => {
+      const before = source.width;
+      source.width = width;
+      file.steps.push(() => (undone++, (source.width = before)));
+    };
+    for (let i = 0; i < 9; i++) file.steps.push(() => undone++);
+    widen(90);
+    dispatchEvent(new Event("pointerdown"));
+    await until(() => layers[0].removed, "it's not made again");
+    is([other.removed, other.visible, group.children.length, undone], [false, true, 3, 0], "once it's made again");
+    const [made] = group.children;
+    // Another's layer beside it, the shadow taken out, then another's shadow
+    // in its place, as their own Ligma follows it too
+    file.layer("theirs", group);
+    await settled();
+    is(undone, 0, "steps undone for a layer put beside it");
+    made.remove();
+    await settled();
+    is(undone, 0, "steps undone for the shadow taken out");
+    file.layer("made", group, { data: { "repeater-role": "made" } });
+    await settled();
+    is(undone, 0, "steps undone for one another's made");
+    // Undoing what's made takes back what it was made for too
+    for (const each of group.children.filter((each) => each.data["repeater-role"] === "made")) each.remove();
+    layers[0].removed = false;
+    group.insertChild(0, layers[0]);
+    await settled();
+    is([undone, source.width], [1, 40], "steps undone once what's made is undone");
+  });
+  return checks;
+};
+const fileChecks = async () => {
+  const { evaluate, errors } = await launch(PAGE, [`(${BEFORE})()`, `(${FILE})()`, ...scriptsOf(true)]);
+  const checks = await evaluate(`(${FILE_CHECKS})()`);
+  return [...checks, ["no script failed while the file's edited", errors.size ? [...errors].join("\n        ") : null]];
+};
+
 // What each action costs the page with `sources` in it: what's counted by
 // script, how many elements are styled again, and the time the page's main
 // thread is busy, by script too. And its memory, once opened, after switching
@@ -1331,9 +1561,12 @@ const acted = async (sources, [hook, page] = []) => {
 let failed = 0;
 try {
   const costs = Promise.all([acted([]), acted(scriptsOf(true)), acted(scriptsOf(true), rendererOf())]);
+  const written = fileChecks();
   costs.catch(() => {});
+  written.catch(() => {});
   const { send, evaluate, errors, timed } = await launch(PAGE, [`(${BEFORE})()`, `window.__row = ${JSON.stringify(row(0))}`, ...scriptsOf(!!process.env.ALL)]);
   const { checks, did } = await evaluate(`(${CHECKS})()`);
+  checks.push(...(await written));
   checks.push(["no script failed", errors.size ? [...errors].join("\n        ") : null]);
 
   const times = {};
