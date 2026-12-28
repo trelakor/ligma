@@ -2346,6 +2346,36 @@ const FILE_CHECKS = async (part, parts) => {
     gray.click();
     is(vector.fills[0].color, now, "in grays again");
   });
+  await check("an object erased leaves a layer whose fills change meanwhile as it is", async () => {
+    const node = file.layer("photo", undefined, { fills: [own("photo")] });
+    figma.currentPage.selection = [node];
+    const { notify } = figma;
+    const said = [];
+    figma.notify = (text) => said.push(text);
+    try {
+      answer = (kind, job) => window.__ligmaJob.done(job, JSON.stringify({ session: 1, width: 40, height: 30, d: "M0 0L9 9" }));
+      await tool("data-ligma-select-object");
+      await until(() => document.querySelector('[data-ligma-objects="overlay"] svg[viewBox]'), "it's not read");
+      const canvas = document.querySelector("canvas");
+      const box = canvas.getBoundingClientRect();
+      for (const type of ["pointerdown", "pointerup"]) canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, clientX: box.left + 20, clientY: box.top + 15 }));
+      const erase = await barButton((each) => each.textContent === "Erase", "Erase");
+      // Once what's picked is outlined
+      await wait(100);
+      answer = (kind, job) => {
+        answer = () => {};
+        node.fills = [own("photo"), theirs];
+        window.__ligmaJob.done(job, JSON.stringify({ png: btoa("png") }));
+      };
+      erase.click();
+      await until(() => node.fills.length > 1, "it's not erased");
+      await wait(200);
+      is([node.fills, said.filter((text) => /eras/.test(text))], [[own("photo"), theirs], ["The image changed while erasing, erase it again"]], "its fills, and what's said");
+    } finally {
+      figma.notify = notify;
+      figma.currentPage.selection = [];
+    }
+  });
   await check("vectorizing with another page shown leaves Ligma's tools working", async () => {
     const [page, other] = file.pages;
     const node = file.layer("photo", page, { fills: [own("photo")] });

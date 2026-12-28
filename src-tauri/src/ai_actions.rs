@@ -1278,15 +1278,17 @@ const PAGE_JS: &str = r##"(() => {
     let layer = null;
     try {
       const { full } = current.scales;
+      const was = JSON.stringify(fillsOf(node));
       const bytes = await drawn(figma, node, full, erase);
       const result = JSON.parse(await handOff("object", request({ op, session, picks, edge: edgeAt(full) }, bytes)));
       if (node.removed) throw "failed";
+      if (erase && JSON.stringify(fillsOf(node)) !== was) throw "changed";
       layer = erase ? placeErased(figma, node, result) : placeIsolated(figma, node, result);
       try {
         figma.commitUndo();
       } catch {}
     } catch (reason) {
-      const message = reason === "empty" ? `Nothing picked to ${op}` : erase ? "Couldn't erase the object" : "Couldn't isolate the object";
+      const message = reason === "empty" ? `Nothing picked to ${op}` : reason === "changed" ? "The image changed while erasing, erase it again" : erase ? "Couldn't erase the object" : "Couldn't isolate the object";
       figma.notify(message, { timeout: 3000 });
     }
     stopShimmer();
