@@ -878,6 +878,40 @@ const CHECKS = async () => {
       window.figma.currentPage = had;
     }
   });
+  await check("the canvas takes each of two themes picked shortly after each other", async () => {
+    const { body } = document;
+    const had = ["data-preferred-theme", "data-enhanced-contrast"].map((name) => [name, body.getAttribute(name)]);
+    body.setAttribute("data-preferred-theme", "dark");
+    // As Figma's canvas does
+    let colors = 0;
+    const watch = new MutationObserver(function updateColorsInFullscreen() {
+      getComputedStyle(body);
+      colors++;
+    });
+    watch.observe(body, { attributes: true, attributeFilter: ["data-preferred-theme", "data-enhanced-contrast"] });
+    // A hidden tab's timers wait
+    const { setTimeout: real } = window;
+    const waiting = [];
+    window.setTimeout = (run, ...more) => (waiting.push(run), 0);
+    try {
+      for (const [rev, dark] of [[2, "a"], [3, "b"]]) {
+        colors = 0;
+        window.__ligmaAppearance({ rev, scheme: "system", light: "", dark, font: null });
+        await new Promise((done) => {
+          const { port1, port2 } = new MessageChannel();
+          port1.onmessage = done;
+          port2.postMessage(null);
+        });
+        is(colors > 0, true, `theme ${dark}`);
+      }
+    } finally {
+      window.setTimeout = real;
+      waiting.forEach((run) => run());
+      watch.disconnect();
+      for (const [name, value] of had) value === null ? body.removeAttribute(name) : body.setAttribute(name, value);
+      localStorage.removeItem("ligma-appearance");
+    }
+  });
   await check("Pencil's panel has the lasso's looks while that's picked, and no longer", async () => {
     const item = (name) => `<div role="menuitemradio" tabindex="0"><span><svg data-fpl-icon-size="24"></svg></span><div>${name}</div></div>`;
     spot.innerHTML = `<div><div role="group"><button data-testid="Pencil-tool" aria-pressed="false"><svg></svg></button><button data-testid="PenTools-chevron" id="creation"></button></div></div>

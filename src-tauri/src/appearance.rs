@@ -539,10 +539,10 @@ const PAGE_JS: &str = r##"(() => {
     // After Figma's observer has seen it
     queueMicrotask(() => {
       toggle(contrast);
-      setTimeout(() => {
-        contrast = null;
-        repaintCanvas();
-      });
+      // Not in the timer, late in a hidden tab, or a theme picked by then
+      // would be left out
+      contrast = null;
+      setTimeout(repaintCanvas);
     });
   };
   // The canvas then has the new colors but draws its rulers again only when
