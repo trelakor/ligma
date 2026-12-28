@@ -875,10 +875,8 @@ fn release_tab(ctx: &Ctx, label: &str, loaded: bool) {
         if shown(ctx, label) {
             super::mark(|| format!("{label} handed back to Figma's renderer"));
             let _ = webview.eval("window.__ligmaHook?.push(null)");
-            let mut replaced = ctx.replaced.lock().unwrap();
-            if let Some(at) = replaced.iter().position(|replaced| replaced.label() == label) {
-                give_back(&replaced.remove(at));
-            }
+            let replaced: Vec<Webview> = ctx.replaced.lock().unwrap().extract_if(.., |replaced| replaced.label() == label).collect();
+            replaced.iter().for_each(give_back);
         } else {
             ctx.replaced.lock().unwrap().retain(|replaced| replaced.label() != label);
             rest(&webview);
@@ -1069,12 +1067,18 @@ pub fn stop(app: &AppHandle) {
     // main thread, which may be waiting on the lock
     let taken = CTX.lock().unwrap().take();
     if let Some(ctx) = taken {
-        for webview in std::mem::take(&mut *ctx.replaced.lock().unwrap()) {
-            give_back(&webview);
+        // Before the tabs are handed back, for `take_over` to give up on one
+        // it's waiting for
+        ctx.stop.store(true, Ordering::SeqCst);
+        // On a GPU that's gone nothing's shown that Figma's canvas has to be
+        // there before, and the next can't start till all have let go of it
+        if ctx.hub.lost.load(Ordering::SeqCst) {
+            let _ = ctx.messages.send(Msg::Quit);
         }
+        let replaced = std::mem::take(&mut *ctx.replaced.lock().unwrap());
+        replaced.iter().for_each(give_back);
         // After it's marked stopped, which `open` looks at after asking for
         // them, so they're never left on
-        ctx.stop.store(true, Ordering::SeqCst);
         TICKS.lock().unwrap().run(false);
         ctx.hub.stop.store(true, Ordering::Relaxed);
         ctx.hub.poke();
@@ -1686,35 +1690,32 @@ fn sync(ctx: Arc<Ctx>) {
 /// has drawn it, and hands the tab drawn before back to Figma's
 fn take_over(ctx: &Ctx, webview: &Webview) {
     let label = webview.label().to_string();
-    let mut replaced = ctx.replaced.lock().unwrap();
-    if replaced.iter().any(|replaced| replaced.label() == label) {
+    if ctx.replaced.lock().unwrap().iter().any(|replaced| replaced.label() == label) {
         return;
     }
     // Figma's canvas shows the tab till Ligma's drawn it whole
     if ctx.hub.whole_tab.lock().unwrap().as_deref() != Some(label.as_str()) {
         return;
     }
-    match eval_value(webview, "window.__ligmaHook ? window.__ligmaHook.replace(true) : null") {
+    let ask = || {
+        let answer = eval_while(webview, "window.__ligmaHook ? window.__ligmaHook.replace(true) : null", Duration::from_secs(30), || !ctx.stop.load(Ordering::SeqCst));
+        serde_json::from_str(&answer?).ok()
+    };
+    let (answer, kept) = ask_as_listed(&ctx.replaced, webview.clone(), |tab| tab.label() == label, ask);
+    // Handed back while the page was asked, which it may only do after
+    let mut gone = if kept { Vec::new() } else { vec![webview.clone()] };
+    match answer {
+        _ if !kept => {}
         Some(Value::Bool(true)) => {
             super::mark(|| format!("drawing {label}'s canvas in place of Figma's renderer"));
             // Tabs neither parked nor shown draw their canvas themselves,
             // and those hidden rest
             let parked = ctx.parked.lock().unwrap().clone();
-            replaced.retain(|before| {
-                let keep = parked.iter().any(|tab| tab == before.label());
-                if !keep {
-                    if shown(ctx, before.label()) {
-                        give_back(before);
-                    } else {
-                        rest(before);
-                    }
-                }
-                keep
-            });
-            replaced.push(webview.clone());
+            gone.extend(ctx.replaced.lock().unwrap().extract_if(.., |before| before.label() != label && !parked.iter().any(|tab| tab == before.label())));
         }
         // Opened before the renderer was on
         Some(Value::Null) => {
+            ctx.replaced.lock().unwrap().retain(|replaced| replaced.label() != label);
             if ctx.hooked.lock().unwrap().insert(label) {
                 set_status("Loading the tab again for the native renderer");
                 hook(webview);
@@ -1722,8 +1723,25 @@ fn take_over(ctx: &Ctx, webview: &Webview) {
         }
         // Figma's threaded renderer isn't running in it yet, or its frames
         // aren't as expected, so Figma's renderer keeps drawing
-        _ => {}
+        _ => ctx.replaced.lock().unwrap().retain(|replaced| replaced.label() != label),
     }
+    for before in gone {
+        if ctx.stop.load(Ordering::SeqCst) || shown(ctx, before.label()) {
+            give_back(&before);
+        } else {
+            rest(&before);
+        }
+    }
+}
+
+/// What `ask` answers with `tab` in `list` meanwhile, and whether it's in it
+/// still. The list isn't held as it asks, as a page can take long to answer
+/// and the renderer stopping goes through the list
+fn ask_as_listed<T, R>(list: &Mutex<Vec<T>>, tab: T, is: impl Fn(&T) -> bool, ask: impl FnOnce() -> R) -> (R, bool) {
+    list.lock().unwrap().push(tab);
+    let answer = ask();
+    let kept = list.lock().unwrap().iter().any(is);
+    (answer, kept)
 }
 
 /// Webviews whose pages all start with Ligma's hook. WebView2 keeps a script
@@ -3998,6 +4016,17 @@ mod other_tabs {
         assert_eq!(left(Some("drawn"), None, &["home"]), none);
         // Parked and about to be drawn again
         assert_eq!(left(Some("drawn"), Some("parked"), &["parked"]), none);
+    }
+
+    /// The renderer stopping isn't held up by a page that's busy, and its
+    /// tab's known to have been handed back by then
+    #[test]
+    fn stopped_while_a_page_is_asked() {
+        let list = Mutex::new(vec!["before"]);
+        let is = |tab: &&str| *tab == "asked";
+        assert_eq!(ask_as_listed(&list, "asked", is, || list.try_lock().is_ok()), (true, true));
+        let (handed_back, kept) = ask_as_listed(&list, "asked", is, || list.try_lock().map(|mut list| std::mem::take(&mut *list).len()).ok());
+        assert_eq!((handed_back, kept), (Some(3), false));
     }
 
     /// A page that's busy isn't waited for once another tab's shown
