@@ -93,7 +93,7 @@ const scriptsOf = (all, states = statesOf(all)) => [
     if (hasty === source && !ref) throw new Error("LOOK_AGAIN isn't where it was in three_d.js");
     // An image can be given in place of the one it draws, as a browser without
     // a GPU has none
-    source = hasty.replace("await renderer.png(scene, settings, ...imageSize(width", "window.__modelImage ?? $&")
+    source = hasty.replace("const scenes = new Map();", "const scenes = (window.__scenes = new Map());").replace("const LET_GO = 60000;", "const LET_GO = 1500;").replace("await renderer.png(scene, settings, ...imageSize(width", "window.__modelImage ?? $&")
       .replace("renderer.draw(current.scene, current.settings, width, height, 1, { quick: moving })", "window.__modelImage ? new ImageData(width, height) : $&");
   }
   if (module === "effects") source = source.replace("const LOOK_AT_ALL = 4000;", "const LOOK_AT_ALL = 1000;");
@@ -3139,6 +3139,16 @@ const FILE_CHECKS = async (part, parts) => {
     dispatchEvent(new PointerEvent("pointerup"));
     await until(() => copy.fills[0].visible, "a copy's image stays hidden");
     is(copy.data["3d-hidden"], undefined, "a copy's mark");
+    // Opened again once what was read is let go of
+    await turn(model([own("a")]));
+    if (!window.__scenes.size) throw new Error("no model's kept for the next time");
+    const read = [...window.__scenes.values()].map((scene) => new WeakRef(scene));
+    await until(() => !window.__scenes.size, "models are kept with nothing open");
+    for (let i = 0; i < 20 && read.some((ref) => ref.deref()); i++) await wait(50), gc();
+    is(read.filter((ref) => ref.deref()).length, 0, "models something else holds");
+    const again = model([own("a")]);
+    await turn(again);
+    is(hashes(again), [["image", true]], "turned after");
     delete window.__modelImage;
   });
   await check("a copy a turned layer's read from is taken out if the tab's closed meanwhile", async () => {

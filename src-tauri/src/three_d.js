@@ -1846,7 +1846,22 @@
   const release = (scene) => {
     if (scene && edit?.scene !== scene && ![...scenes.values()].includes(scene)) renderer.forget(scene);
   };
+  // Models kept for the next time and what draws them, up to hundreds of
+  // megabytes, are let go of a while after the last was used
+  const LET_GO = 60000;
+  let letGoTimer = 0;
+  const letGoLater = () => {
+    clearTimeout(letGoTimer);
+    letGoTimer = setTimeout(() => {
+      if (edit || opening || closing || resizing) return letGoLater();
+      const kept = [...scenes.values()];
+      scenes.clear();
+      for (const scene of kept) release(scene);
+      renderer.stop();
+    }, LET_GO);
+  };
   const remember = (key, scene) => {
+    letGoLater();
     const before = scenes.get(key);
     scenes.delete(key);
     scenes.set(key, scene);
@@ -1867,7 +1882,10 @@
         const file = settings.textures[key];
         return cached.picked.has(key) ? cached.picked.get(key).name === file : !!cached.unread?.has(file);
       });
-      if (same) return cached;
+      if (same) {
+        letGoLater();
+        return cached;
+      }
       scenes.delete(key);
       release(cached);
     }
@@ -3656,7 +3674,18 @@
       return new Uint8Array(await blob.arrayBuffer());
     };
 
-    return { draw, png, forget };
+    // Its context goes with all it has on the GPU, and the next one drawn
+    // starts another
+    const stop = () => {
+      gl?.getExtension("WEBGL_lose_context")?.loseContext();
+      canvas = gl = null;
+      atlas = samplers = blank = empty = null;
+      gpu = new WeakMap();
+      uploaded.clear();
+      frames.clear();
+    };
+
+    return { draw, png, forget, stop };
   })();
 
   // The image's size for a layer: `resolution` times the layer's, as
