@@ -14717,8 +14717,18 @@ const PAGE_JS: &str = r##"(() => {
     figma.viewport.scrollAndZoomIntoView([node]);
   };
 
+  // What's been set on an effect's group, for the one made in its place. Its
+  // name only where it's been renamed
+  const dress = (made, group) => {
+    if (!group || group.removed || group.type !== "GROUP") return;
+    const renamed = plainName(group.name) === group.name;
+    for (const key of ["opacity", "blendMode", "effects", "exportSettings", "locked", ...(renamed ? ["name"] : [])])
+      try {
+        if (JSON.stringify(made[key]) !== JSON.stringify(group[key])) made[key] = group[key];
+      } catch {}
+  };
   // Makes `outer` again from `base` with `layers`, outermost first, each
-  // { effect, settings, off }, and gives what's made. `base` is copied, so
+  // { group, effect, settings, off }, and gives what's made. `base` is copied, so
   // the old one shows until the new one's made
   const remake = async (figma, outer, base, layers) => {
     const parent = outer.parent;
@@ -14736,13 +14746,14 @@ const PAGE_JS: &str = r##"(() => {
       top.relativeTransform = relativeFor(top.parent, base.absoluteTransform);
       if (top.getSharedPluginData(PLUGIN, ROLE) === "source") top.setSharedPluginData(PLUGIN, ROLE, "");
       top.visible = true;
-      for (const { effect, settings, off } of [...layers].reverse()) {
+      for (const { group, effect, settings, off } of [...layers].reverse()) {
         figma.currentPage.selection = [top];
         await effect.open(figma, false, settings);
         // Made from what was given
         const made = top.parent;
         if (!effectOf(made) || sourceOf(made) !== top) throw new Error("not made");
         top = made;
+        dress(top, group);
         if (off) setOff(top, true);
       }
       // What's been put in the old groups, with what's made in them, goes

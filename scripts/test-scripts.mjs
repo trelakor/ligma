@@ -1574,6 +1574,23 @@ const FILE_CHECKS = async () => {
       for (const node of [...figma.currentPage.children]) if (!node.removed) node.remove();
     }
   });
+  await check("effects made again keep what's been set on their groups", async () => {
+    const top = effect("longShadow", "Long Shadow · source", { length: 40 }, ["made", "source"]);
+    top.source.remove();
+    const under = effect("longShadow", "Long Shadow · source", { length: 20 }, ["made", "source"], top.group);
+    under.group.data["repeater-role"] = "source";
+    Object.assign(top.group, { name: "Logo", opacity: 0.5, locked: true, blendMode: "MULTIPLY", effects: [{ type: "LAYER_BLUR", radius: 2 }] });
+    const next = effect("repeater", "Repeater", { copies: 1 }, ["copy", "source"], under.group);
+    next.group.data["repeater-role"] = "source";
+    under.source.remove();
+    figma.currentPage.selection = [top.group];
+    await press("Remove Repeater");
+    await until(() => top.group.removed, "not made again");
+    await wait(100);
+    const [now] = figma.currentPage.children;
+    const inner = now.children.find((each) => each.data["repeater-role"] === "source");
+    is([now, inner].map(({ name, opacity, locked, blendMode, effects }) => [name, opacity, !!locked, blendMode, effects?.length]), [["Logo", 0.5, true, "MULTIPLY", 1], ["Long Shadow · source 1", 1, false, undefined, undefined]], "their groups");
+  });
   await check("an effect applied with another page shown still lands", async () => {
     for (const [id, name, settings, role] of [["repeater", "Repeater", { copies: 2 }, "copy"], ["longShadow", "Long Shadow", { length: 40 }, "made"]]) {
       const [page, other] = file.pages;
