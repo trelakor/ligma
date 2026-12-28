@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
 use tauri_plugin_opener::OpenerExt;
-use tauri_plugin_updater::{Update, UpdaterExt};
+use tauri_plugin_updater::{Update, UpdaterBuilder, UpdaterExt};
 
 const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 
@@ -171,6 +171,15 @@ pub fn check_now(app: &AppHandle) {
     });
 }
 
+/// The longest nothing comes while checking or downloading, however long
+/// it takes in all. Without one, a check cut off as the computer slept would
+/// never end, nor any after it
+const SILENT_FOR: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
+fn builder(app: &AppHandle) -> UpdaterBuilder {
+    app.updater_builder().configure_client(|client| client.connect_timeout(SILENT_FOR).read_timeout(SILENT_FOR))
+}
+
 /// Downloads a newer version, if there is one. True once one is pending
 async fn check(app: &AppHandle) -> tauri_plugin_updater::Result<bool> {
     let _checking = CHECKING.lock().unwrap();
@@ -180,7 +189,7 @@ async fn check(app: &AppHandle) -> tauri_plugin_updater::Result<bool> {
     // On Windows the installer quits Ligma without the usual exit, so this
     // does its cleanup first
     let handle = app.clone();
-    let mut updater = app.updater_builder().on_before_exit(move || {
+    let mut updater = builder(app).on_before_exit(move || {
         WOUND_DOWN.store(true, Ordering::SeqCst);
         crate::shut_down(&handle);
         handle.cleanup_before_exit();
@@ -370,4 +379,22 @@ fn take_failure(app: &AppHandle) -> Option<String> {
     let version = app.package_info().version.to_string();
     let this_version = [" ", ":"].iter().any(|end| error.contains(&format!("Ligma {version}{end}")));
     (!this_version).then_some(error)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// As after the computer slept or the network changed: nothing more
+    /// comes, and nothing says so. Every check after waits on `CHECKING`
+    #[test]
+    fn a_check_that_gets_no_answer_ends() {
+        let app = crate::test_app::build(|_| {});
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/latest.json", silent.local_addr().unwrap()).parse().unwrap();
+        let updater = builder(app.handle()).endpoints(vec![url]).unwrap().build().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(tauri::async_runtime::block_on(updater.check()).is_err()));
+        assert_eq!(receive.recv_timeout(Duration::from_secs(10)), Ok(true));
+    }
 }

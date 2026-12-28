@@ -271,6 +271,38 @@ pub fn thread(name: &str, work: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new().name(name.into()).spawn(work).expect("a thread can't be started");
 }
 
+fn context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
+/// Ligma without its windows, under a name of its own so it has a data folder
+/// of its own
+#[cfg(all(test, windows))]
+mod test_app {
+    use tauri::Manager;
+
+    /// `asked` hears each command a page of Ligma's runs
+    pub fn build(asked: impl Fn(&str) + Send + Sync + 'static) -> tauri::App {
+        let mut context = crate::context();
+        context.config_mut().identifier = "dev.ligma.tests".into();
+        let app = tauri::Builder::default()
+            .runtime(crate::engine())
+            .any_thread()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .invoke_handler(move |invoke| {
+                asked(invoke.message.command());
+                false
+            })
+            .build(context)
+            .unwrap();
+        let settings = crate::settings::Settings::default();
+        crate::appearance::init(app.handle(), &settings);
+        app.manage(crate::tabs::Tabs::new(&settings));
+        app.manage(crate::updater::Pending::default());
+        app
+    }
+}
+
 fn main() {
     let builder = tauri::Builder::default().runtime(engine());
     #[cfg(target_os = "macos")]
@@ -490,7 +522,7 @@ fn main() {
             });
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("error while building Ligma")
         .run(|app, event| match event {
             RunEvent::Exit => {
