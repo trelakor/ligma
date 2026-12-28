@@ -1135,6 +1135,28 @@ const PARKING = async () => {
     ok(writes > 1, "it wasn't copied again");
     await alike(pair, "what's written");
   });
+  await check("nothing's looked over once all are given back or stay, till one's used again", async () => {
+    const back = texture({ size: [256, 256] });
+    const stays = texture({ size: [256, 256] });
+    wash(back.createView(), "clear");
+    fill(stays, dense(256, 256, 4, 3), 256, 256, 4);
+    await allParked(1);
+    for (let i = 0; i < 400 && !parked.dense; i++) await wait(20);
+    await wait(300);
+    const later = window.setTimeout;
+    let looks = 0;
+    // As often as `sweep` runs here
+    window.setTimeout = (run, ms, ...rest) => (ms === 80 && looks++, later(run, ms, ...rest));
+    try {
+      await wait(1000);
+      is(looks, 0, "looks in a second");
+      wash(back.createView());
+      is(parked.back > 0 && looks > 0, true, "looked over again");
+    } finally {
+      window.setTimeout = later;
+    }
+    await allParked(1);
+  });
   await check("one in steady use is never parked", async () => {
     const before = parked.parked;
     const from = texture({ size: [512, 512] });

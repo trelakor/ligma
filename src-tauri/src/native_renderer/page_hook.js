@@ -1621,6 +1621,13 @@ onmessage = async (event) => {
     const groups = new WeakMap();
     const tracked = new Set();
     let clock = 0;
+    // Looked over now and then for those not used for a while, till there's
+    // none that may yet be parked
+    let sweeping = false;
+    const sweepSoon = () => {
+      sweeping = true;
+      setTimeout(sweep, PARK_AFTER / 5);
+    };
 
     // Whether each device is lost, and all it had with it
     const devices = new WeakMap();
@@ -1664,8 +1671,8 @@ onmessage = async (event) => {
       const now = ++clock;
       const state = { ...of, device: this, on: deviceOf(this), descriptor: own, levels, size, real: texture, version: 0, pieces: null, last: now, by: null, others: new Set(), seen: 0, since: 0, wait: PARK_AFTER, pinned: size < PARK_FROM, dense: false, dead: false };
       states.set(texture, state);
-      if (!tracked.size) setTimeout(sweep, PARK_AFTER / 5);
       tracked.add(new WeakRef(state));
+      sweeping || sweepSoon();
       return texture;
     };
 
@@ -1677,6 +1684,7 @@ onmessage = async (event) => {
       const descriptor = { ...state.descriptor, size: [width, height] };
       state.real = createTexture.call(state.device, descriptor);
       Object.assign(state, { descriptor, width, height, size: width * height * state.bytes, pieces: null, pinned: false, dense: false, last: ++clock });
+      sweeping || sweepSoon();
       state.version++;
       Object.defineProperties(texture, { width: { value: width, configurable: true }, height: { value: height, configurable: true } });
       if (old && !unsubmitted(state)) destroy.call(old);
@@ -1705,6 +1713,7 @@ onmessage = async (event) => {
     // may change it (`writes`), as anything may that takes one for storage
     const use = (state, by, writes) => {
       state.last = ++clock;
+      sweeping || sweepSoon();
       if (writes || state.descriptor.usage & GPUTextureUsage.STORAGE_BINDING) state.dense = false;
       if (by && by !== state.by) {
         if (state.by && !state.by.submitted) state.others.add(state.by);
@@ -1748,6 +1757,7 @@ onmessage = async (event) => {
       if (state && !state.dead) {
         state.dead = true;
         state.last = ++clock;
+        sweeping || sweepSoon();
         state.pieces = null;
         if (state.real && state.real !== this) destroy.call(state.real);
       }
@@ -2065,7 +2075,11 @@ onmessage = async (event) => {
         }
       }
       Object.assign(hook.parked, all, { kinds });
-      if (tracked.size) setTimeout(sweep, PARK_AFTER / 5);
+      sweeping = false;
+      for (const ref of tracked) {
+        const state = ref.deref();
+        if (state && (state.dead || (state.real && !state.pinned && !state.dense && !state.on.lost))) return sweepSoon();
+      }
     };
   } catch {}
 
