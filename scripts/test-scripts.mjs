@@ -1629,6 +1629,31 @@ const FILE_CHECKS = async (part, parts) => {
       Object.assign(figma, { commitUndo, triggerUndo });
     }
   });
+  await check("an effect undone while it's open is made all the same once it's applied", async () => {
+    const [page] = file.pages;
+    const { commitUndo, triggerUndo } = figma;
+    try {
+      for (const name of ["Repeater", "Long Shadow", "Scatter Brush"]) {
+        const source = file.layer("source", page, { width: 60 });
+        const seed = file.layer("seed", page, { width: 4, height: 4 });
+        const steps = history();
+        page.selection = name === "Scatter Brush" ? [source, seed] : [source];
+        await press("Add a Ligma effect");
+        await say(name);
+        await until(() => source.parent !== page && source.parent.children.length > 1, `${name}: no preview`);
+        const made = source.parent.children.length;
+        await wait(100);
+        steps.undo();
+        is(names(page), "source seed", `${name}, undone`);
+        await apply();
+        await until(() => !document.querySelector("[data-ligma-effects-ui]"), `${name}: still open`);
+        is([source.parent.type, source.parent.children?.length], ["GROUP", made], name);
+        for (const node of [...page.children]) node.remove();
+      }
+    } finally {
+      Object.assign(figma, { commitUndo, triggerUndo });
+    }
+  });
   await check("undoing a shadow made for another's change leaves your own steps", async () => {
     const { random } = Math;
     Math.random = () => 0;

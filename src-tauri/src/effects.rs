@@ -2034,7 +2034,8 @@ const PAGE_JS: &str = r##"(() => {
     const width = source.width;
     const height = source.height;
     const placed = layout(settings, width, height);
-    if (fresh) {
+    // Undone since, all of them are made again
+    if (fresh || current.clones.some((clone) => clone.removed)) {
       for (const clone of current.clones) if (!clone.removed) clone.remove();
       current.clones = [];
       current.scales = [];
@@ -2113,7 +2114,7 @@ const PAGE_JS: &str = r##"(() => {
       // A change still waiting for the next frame, as a typed value that
       // clicking Apply commits, is laid out first, so the copies placed
       // are the ones the saved settings describe
-      if (current.queued) {
+      if (current.queued || current.clones.some((clone) => clone.removed)) {
         rebuild(current, current.fresh);
         current.fresh = false;
         if (repeating !== current) return;
@@ -11484,7 +11485,7 @@ const PAGE_JS: &str = r##"(() => {
     const { figma, source, settings, spec } = current;
     if (current.busy) return;
     current.busy = true;
-    if (current.queued || current.entriesAt !== current.version || !current.made.length) {
+    if (current.queued || current.entriesAt !== current.version || !current.made.length || current.made.some((node) => node.removed)) {
       current.queued = false;
       buildVector(current);
     }
