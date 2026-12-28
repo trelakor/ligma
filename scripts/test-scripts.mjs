@@ -1514,6 +1514,29 @@ const FILE_CHECKS = async () => {
     await settled();
     is([undone, source.width], [1, 40], "steps undone once what's made is undone");
   });
+  for (const [id, name, settings, role] of [["repeater", "Repeater", { copies: 2 }, "copy"], ["longShadow", "Long Shadow", { length: 40 }, "made"]]) {
+    await check(`changing ${name} leaves what's been put in its group`, async () => {
+      for (const how of ["Update", "Cancel"]) {
+        const { group, layers } = effect(id, name, settings, [role, "source"]);
+        const theirs = [file.layer("theirs", group), file.layer("hidden", group, { visible: false })];
+        figma.currentPage.selection = [group];
+        await press(`Edit ${name}`);
+        await until(() => group.children.length > 4, "no preview");
+        is(theirs.map((each) => each.visible), [true, false], "shown while it's open");
+        await (how === "Cancel" ? say(how) : apply());
+        is([layers[0].removed, theirs.map((each) => [each.removed, each.parent === group, each.visible])], [how === "Update", [[false, true, true], [false, true, false]]], how);
+      }
+    });
+  }
+  await check("hiding an effect leaves what's been put in its group", async () => {
+    const { group, layers } = effect("longShadow", "Long Shadow", { length: 40 }, ["made", "source"]);
+    const theirs = [file.layer("theirs", group), file.layer("hidden", group, { visible: false })];
+    figma.currentPage.selection = [group];
+    for (const on of [false, true]) {
+      await press("Toggle visibility");
+      is([layers[0].visible, theirs.map((each) => each.visible)], [on, [true, false]], on ? "shown again" : "hidden");
+    }
+  });
   return checks;
 };
 const fileChecks = async () => {

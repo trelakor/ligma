@@ -1870,7 +1870,7 @@ const PAGE_JS: &str = r##"(() => {
       settings,
       before: group ? JSON.stringify(settings) : null,
       // What's kept for an existing Repeater, to put back on Cancel
-      kept: group ? group.children.filter((child) => child !== source) : [],
+      kept: group ? madeIn(group, source) : [],
       clones: [],
       scales: [],
       queued: false,
@@ -10123,7 +10123,7 @@ const PAGE_JS: &str = r##"(() => {
     const known = new Map(seedNodes.map((node) => [node.id, 1]));
     for (const seed of settings.seeds) if (!known.has(seed.id)) known.set(seed.id, seed.weight);
     settings.seeds = [...known].map(([id, weight]) => ({ id, weight }));
-    const current = { figma, group, container, source: container, settings, seeds: [], placed: [], kept: group ? group.children.filter((child) => child !== container) : [], wasVisible: container.visible };
+    const current = { figma, group, container, source: container, settings, seeds: [], placed: [], kept: group ? madeIn(group, container) : [], wasVisible: container.visible };
     filling = current;
     commitUndo(figma);
     try {
@@ -11293,7 +11293,7 @@ const PAGE_JS: &str = r##"(() => {
       for (const id of settings.seeds) known.add(id);
       settings.seeds = [...known];
     }
-    const current = { spec, figma, group, source, settings, kept: group ? group.children.filter((child) => child !== source) : [], made: [], meta: new WeakMap(), wasVisible: group ? true : source.visible, sourceWas: source.visible, seeds: [] };
+    const current = { spec, figma, group, source, settings, kept: group ? madeIn(group, source) : [], made: [], meta: new WeakMap(), wasVisible: group ? true : source.visible, sourceWas: source.visible, seeds: [] };
     vectoring = current;
     commitUndo(figma);
     try {
@@ -14655,7 +14655,8 @@ const PAGE_JS: &str = r##"(() => {
     try {
       keeps = Boolean(effect?.keepsSource?.(effect.saved(group)));
     } catch {}
-    for (const child of group.children) child.visible = child === source ? off || keeps : !off;
+    if (source) source.visible = off || keeps;
+    for (const child of madeIn(group, source)) child.visible = !off;
     fitHolder(group);
   };
 
