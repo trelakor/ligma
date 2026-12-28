@@ -718,9 +718,19 @@ const bundled = () => {
       modules: window.__ligmaModules,
       require,
       looked: () => looked,
-      // The bundler's own push, once a first chunk has come
-      start: () => { rspackChunk_figma_web_bundler.push = ([, modules, then]) => { Object.assign(require.m, modules); then?.(require); }; },
-      chunk: (code) => { const chunk = [["a chunk"], eval("(" + code + ")")]; rspackChunk_figma_web_bundler.push(chunk); rspackChunk_figma_web_bundler[rspackChunk_figma_web_bundler.length] = chunk; return chunk[1]; },
+      // The bundler's own push, once a first chunk has come: it takes the
+      // chunk's modules, runs what's to run with it and only then passes it
+      // on to the push there was before
+      start: () => {
+        const before = rspackChunk_figma_web_bundler.push.bind(rspackChunk_figma_web_bundler);
+        rspackChunk_figma_web_bundler.push = (chunk) => {
+          const [, modules, then] = chunk;
+          Object.assign(require.m, modules);
+          then?.(require);
+          before(chunk);
+        };
+      },
+      chunk: (code, then) => { const chunk = [["a chunk"], eval("(" + code + ")"), then]; rspackChunk_figma_web_bundler.push(chunk); return chunk[1]; },
     };
   })()`, page);
 };
@@ -795,6 +805,15 @@ await check("nothing of Ligma's is kept around a module that's run, however it c
   is([modules.sourceOf(require.m[2]), modules.sourceOf(require.m[4])], ['2(e,t,n){t.text="plain"}', '4(e,t,n){t.text="never run"}'], "sources");
   modules.patch([{ match: ["never run"], source: (source) => source.replace("never", "now") }]);
   is(require(4).text, "now run", "patched as another was asked for after the rest were done");
+});
+await check("a module that's run as its chunk comes is known to have, and nothing's put around it again", () => {
+  const { modules, require, start, chunk } = bundled();
+  modules.patch([{ match: ["a needle"], source: (source) => source.replace("a needle", "a pin") }]);
+  start();
+  const own = chunk(`{1(e,t,n){t.text="the page's own"},2(e,t,n){t.text="a needle"},3(e,t,n){t.text="never run"}}`, (require) => [require(1), require(2)]);
+  is([require(1).text, require(2).text], ["the page's own", "a pin"], "run");
+  is([1, 2, 3].map((id) => modules.arrived([["the page's own"], ["a pin"], ["never run"]][id - 1])), [true, true, false], "too late for a patch");
+  is([1, 2, 3].map((id) => "__ligmaFactory" in own[id]), [false, false, true], "still wrapped in their chunk");
 });
 await check("each of page_hook.js's patches has a text to look for its module by", () => {
   const without = patches.filter(({ match }) => !match.some((part) => typeof part === "string" && part.length > 5));

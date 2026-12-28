@@ -175,9 +175,14 @@ pub const PAGE_JS: &str = r##"(() => {
     return run;
   };
 
+  // The bundler passes each chunk on to the push there was before its own,
+  // Ligma's as well, once it's run what's to run with it: by then what ran
+  // has nothing around it, and isn't to be waited for again
+  const patchedChunks = new WeakSet();
   const patchChunk = (chunk) => {
     const modules = Array.isArray(chunk) ? chunk[1] : null;
-    if (!modules || typeof modules !== "object") return;
+    if (!modules || typeof modules !== "object" || patchedChunks.has(modules)) return;
+    patchedChunks.add(modules);
     for (const id of Object.keys(modules)) {
       const factory = modules[id];
       if (typeof factory === "function" && !factory.__ligmaFactory) modules[id] = lazily(factory, id, modules);
