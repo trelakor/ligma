@@ -1372,6 +1372,8 @@ once! {
     scaled_as_it_is_sized: "zoom 2; + size 3 365 12";
     /// Its other half slept on, and it was over all of the window
     a_half_selected_after_both_slept: "open 0; open 1; split 0 1; rest; select 1";
+    /// It ended before it was known to be told of, and its tab bar was dead
+    webview2_ended_as_a_window_was_made: "open 0; open 1; + webview2 300; + out 1";
     /// It was left blank
     crashed_again: "open 0; crash 0; crash 0";
 }

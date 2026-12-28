@@ -2,7 +2,8 @@
 //! preview images, a fix for Figma's plugin downloads, and the downloads
 //! Figma tabs hand Ligma their images with (Windows only)
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -125,6 +126,13 @@ fn ended(process: &Owned<HANDLE>) -> bool {
     unsafe { WaitForSingleObject(**process, 0) == WAIT_OBJECT_0 }
 }
 
+/// WebView2's process `id`, if it hasn't ended. One that has can still be
+/// opened while anything else has it open
+fn living(id: u32) -> Option<Owned<HANDLE>> {
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, id) }.ok()?;
+    Some(unsafe { Owned::new(process) }).filter(|process| !ended(process))
+}
+
 /// Ends the wait for the webview being made once that's taken too long. wry
 /// handles messages till WebView2 answers, and stops with an error at the
 /// one to quit
@@ -148,9 +156,7 @@ pub fn make_webview<T: Send>(app: &AppHandle, make: impl FnOnce() -> tauri::Resu
     let (send, receive) = std::sync::mpsc::channel();
     let run: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
         let known = BROWSER.load(Ordering::Relaxed);
-        let browser = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, known) };
-        // One that's ended can still be opened while anything else has it open
-        let browser = browser.ok().map(|browser| unsafe { Owned::new(browser) }).filter(|browser| !ended(browser));
+        let browser = living(known);
         let most = if known != 0 && browser.is_none() { MAKING_AGAIN } else { MAKING };
         BEING_MADE.set(Some(Making { since: Instant::now(), most, browser, ended: None, given_up: false }));
         let timer = unsafe { SetTimer(None, 0, 500, Some(check_making)) };
@@ -183,8 +189,7 @@ fn environment(app: &AppHandle) -> Option<ICoreWebView2Environment> {
             let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else { return };
             let mut browser = 0;
             let Ok(()) = platform.controller().CoreWebView2().and_then(|core| core.BrowserProcessId(&mut browser)) else { return };
-            let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, browser).map(|process| Owned::new(process)) else { return };
-            if !ended(&process) {
+            if living(browser).is_some() {
                 ENVIRONMENT.set(Some(platform.environment()));
             }
         });
@@ -229,23 +234,28 @@ pub fn on_process_failed(webview: &Webview, on_gone: impl Fn() + Send + 'static)
         let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
             return;
         };
-        let Ok(core) = platform.controller().CoreWebView2() else {
-            return;
-        };
+        let on_gone = Rc::new(on_gone);
+        let (gone, tell) = (Cell::new(false), on_gone.clone());
+        let ended = Rc::new(move || {
+            if !gone.replace(true) {
+                log::warn!("WebView2 ended under a tab");
+                tell();
+            }
+        });
         let mut browser = 0;
-        if core.BrowserProcessId(&mut browser).is_ok() {
-            BROWSER.store(browser, Ordering::Relaxed);
-        }
+        let core = platform.controller().CoreWebView2().and_then(|core| core.BrowserProcessId(&mut browser).map(|()| core));
+        let Ok(core) = core else { return ended() };
+        BROWSER.store(browser, Ordering::Relaxed);
         // Not again within a while, as a page that ends as it loads would
         // otherwise load over and over, which `on_gone` keeps count of
         let mut reloaded: Option<std::time::Instant> = None;
+        let told = ended.clone();
         let handler = ProcessFailedEventHandler::create(Box::new(move |sender, args| {
             let Some(args) = args else { return Ok(()) };
             let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
             args.ProcessFailedKind(&mut kind)?;
             if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
-                log::warn!("WebView2 ended under a tab");
-                on_gone();
+                told();
             } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
                 if reloaded.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30)) {
                     log::warn!("a tab's page process ended again");
@@ -262,6 +272,10 @@ pub fn on_process_failed(webview: &Webview, on_gone: impl Fn() + Send + 'static)
         }));
         let mut token = 0;
         let _ = core.add_ProcessFailed(&handler, &mut token);
+        // Ended since the webview was made, which it doesn't tell of
+        if living(browser).is_none() {
+            ended();
+        }
     });
 }
 
