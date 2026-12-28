@@ -415,6 +415,60 @@ impl<'a> Reader<'a> {
         self.p += end + 1;
         Ok(&rest[..end])
     }
+
+    /// One of `ty`, or `array` of them
+    fn value(&mut self, s: &Schema, ty: Type, array: bool) -> R<Value> {
+        if array {
+            let n = self.uint()? as usize;
+            if ty == Type::Byte {
+                return Ok(Value::Bytes(self.take(n)?.to_vec()));
+            }
+            let mut v = Vec::with_capacity(reserve::<Value>(n, self.remaining()));
+            for _ in 0..n {
+                v.push(self.value(s, ty, false)?);
+            }
+            return Ok(Value::Array(v));
+        }
+        Ok(match ty {
+            Type::Bool => Value::Bool(self.byte()? != 0),
+            Type::Byte => Value::Byte(self.byte()?),
+            Type::Int => Value::Int(self.int()?),
+            Type::Uint => Value::Uint(self.uint()?),
+            Type::Float => Value::Float(self.float()?),
+            Type::String => Value::String(String::from_utf8_lossy(self.string_bytes()?).into_owned()),
+            Type::Int64 => Value::Int64(self.int64()?),
+            Type::Uint64 => Value::Uint64(self.uint64()?),
+            Type::Def(d) => {
+                let def = s.defs.get(d as usize).ok_or("no such definition")?;
+                match def.kind {
+                    DefKind::Enum => {
+                        let value = self.uint()?;
+                        Value::Enum { value, name: def.field(value).map(|f| f.name.clone()) }
+                    }
+                    DefKind::Struct => {
+                        let mut fields = Vec::with_capacity(def.fields.len());
+                        for f in &def.fields {
+                            fields.push((f.name.clone(), self.value(s, f.ty, f.array)?));
+                        }
+                        Value::Record(fields)
+                    }
+                    DefKind::Message => {
+                        let mut fields = Vec::new();
+                        loop {
+                            let at = self.p;
+                            let id = self.uint()?;
+                            if id == 0 {
+                                break;
+                            }
+                            let f = def.field(id).ok_or_else(|| unknown_field(def, id, at))?;
+                            fields.push((f.name.clone(), self.value(s, f.ty, f.array)?));
+                        }
+                        Value::Record(fields)
+                    }
+                }
+            }
+        })
+    }
 }
 
 /// A value of a field no type here takes, kept as decoded
@@ -2181,57 +2235,7 @@ impl<'a> Frame<'a> {
     }
 
     fn value(&mut self, ty: Type, array: bool) -> R<Value> {
-        if array {
-            let n = self.rd.uint()? as usize;
-            if ty == Type::Byte {
-                return Ok(Value::Bytes(self.rd.take(n)?.to_vec()));
-            }
-            let mut v = Vec::with_capacity(reserve::<Value>(n, self.rd.remaining()));
-            for _ in 0..n {
-                v.push(self.value(ty, false)?);
-            }
-            return Ok(Value::Array(v));
-        }
-        Ok(match ty {
-            Type::Bool => Value::Bool(self.rd.byte()? != 0),
-            Type::Byte => Value::Byte(self.rd.byte()?),
-            Type::Int => Value::Int(self.rd.int()?),
-            Type::Uint => Value::Uint(self.rd.uint()?),
-            Type::Float => Value::Float(self.rd.float()?),
-            Type::String => Value::String(String::from_utf8_lossy(self.rd.string_bytes()?).into_owned()),
-            Type::Int64 => Value::Int64(self.rd.int64()?),
-            Type::Uint64 => Value::Uint64(self.rd.uint64()?),
-            Type::Def(d) => {
-                let s = self.s;
-                let def = &s.defs[d as usize];
-                match def.kind {
-                    DefKind::Enum => {
-                        let value = self.rd.uint()?;
-                        Value::Enum { value, name: def.field(value).map(|f| f.name.clone()) }
-                    }
-                    DefKind::Struct => {
-                        let mut fields = Vec::with_capacity(def.fields.len());
-                        for f in &def.fields {
-                            fields.push((f.name.clone(), self.value(f.ty, f.array)?));
-                        }
-                        Value::Record(fields)
-                    }
-                    DefKind::Message => {
-                        let mut fields = Vec::new();
-                        loop {
-                            let at = self.rd.p;
-                            let id = self.rd.uint()?;
-                            if id == 0 {
-                                break;
-                            }
-                            let f = def.field(id).ok_or_else(|| unknown_field(def, id, at))?;
-                            fields.push((f.name.clone(), self.value(f.ty, f.array)?));
-                        }
-                        Value::Record(fields)
-                    }
-                }
-            }
-        })
+        self.rd.value(self.s, ty, array)
     }
 
     /// Calls `f` for each field of a struct or message, with its binding
@@ -3016,61 +3020,7 @@ impl<'a> Raw<'a> {
 
     /// One value of definition `def`
     pub fn value(&mut self, def: u32) -> R<Value> {
-        self.any(Type::Def(def), false)
-    }
-
-    fn any(&mut self, ty: Type, array: bool) -> R<Value> {
-        if array {
-            let n = self.rd.uint()? as usize;
-            if ty == Type::Byte {
-                return Ok(Value::Bytes(self.rd.take(n)?.to_vec()));
-            }
-            let mut v = Vec::with_capacity(reserve::<Value>(n, self.rd.remaining()));
-            for _ in 0..n {
-                v.push(self.any(ty, false)?);
-            }
-            return Ok(Value::Array(v));
-        }
-        Ok(match ty {
-            Type::Bool => Value::Bool(self.rd.byte()? != 0),
-            Type::Byte => Value::Byte(self.rd.byte()?),
-            Type::Int => Value::Int(self.rd.int()?),
-            Type::Uint => Value::Uint(self.rd.uint()?),
-            Type::Float => Value::Float(self.rd.float()?),
-            Type::String => Value::String(String::from_utf8_lossy(self.rd.string_bytes()?).into_owned()),
-            Type::Int64 => Value::Int64(self.rd.int64()?),
-            Type::Uint64 => Value::Uint64(self.rd.uint64()?),
-            Type::Def(d) => {
-                let s = self.s;
-                let def = s.defs.get(d as usize).ok_or("no such definition")?;
-                match def.kind {
-                    DefKind::Enum => {
-                        let value = self.rd.uint()?;
-                        Value::Enum { value, name: def.field(value).map(|f| f.name.clone()) }
-                    }
-                    DefKind::Struct => {
-                        let mut fields = Vec::with_capacity(def.fields.len());
-                        for f in &def.fields {
-                            fields.push((f.name.clone(), self.any(f.ty, f.array)?));
-                        }
-                        Value::Record(fields)
-                    }
-                    DefKind::Message => {
-                        let mut fields = Vec::new();
-                        loop {
-                            let at = self.rd.p;
-                            let id = self.rd.uint()?;
-                            if id == 0 {
-                                break;
-                            }
-                            let f = def.field(id).ok_or_else(|| unknown_field(def, id, at))?;
-                            fields.push((f.name.clone(), self.any(f.ty, f.array)?));
-                        }
-                        Value::Record(fields)
-                    }
-                }
-            }
-        })
+        self.rd.value(self.s, Type::Def(def), false)
     }
 }
 
