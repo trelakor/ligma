@@ -45,6 +45,9 @@ class Element {
   querySelector() {
     return null;
   }
+  closest() {
+    return null;
+  }
   getBoundingClientRect() {
     count("layouts");
     return { left: 40, top: 40, width: 1600, height: 1000, right: 1640, bottom: 1040 };
@@ -118,6 +121,11 @@ Object.assign(page, {
     dispatchEvent(event) {
       this.answers = [...(this.answers ?? []), event.data];
     }
+  },
+  // A task for each message, where node goes through all there are in one
+  MessageChannel: class {
+    port1 = {};
+    port2 = { postMessage: (data) => setImmediate(() => this.port1.onmessage?.({ data })) };
   },
   MessageEvent: class {
     constructor(type, { data }) {
@@ -699,7 +707,7 @@ const edit = (bytes) => ({ ...still, renderTreeForest: [new Uint8Array(bytes)] }
 const pan = await cost("pan", COUNT, { each: moves });
 await cost("zoom", COUNT, { each: (i) => ({ canvasToPixels: { scale: 0.5 + (i % 100) / 1000, offset: { x: 0, y: 0 } } }) });
 await cost("drag of a layer", COUNT, { selected: 1, dragging: true, each: () => edit(400) });
-await cost("drag of 500", COUNT, { selected: 500, dragging: true, each: () => edit(40_000) });
+const lot = await cost("drag of 500", COUNT, { selected: 500, dragging: true, each: () => edit(40_000) });
 await cost("typing", COUNT, { selected: 1, each: () => edit(3000) });
 await cost("a frame of what's as it was", COUNT, { each: () => still });
 await check("nothing's asked of the plugin API as only the view moves, but for guides of a page shown since", async () => {
@@ -726,6 +734,28 @@ await check("nothing's asked of the plugin API as only the view moves, but for g
   const second = told({});
   shown.guides = false;
   is([first, second].map((guides) => guides?.map(({ grids }) => grids[0].size)), [[20], [30]], "sizes of those shown");
+});
+await check("a drag of 500 doesn't have Figma make them all each frame, and copies' guides are in the frame they come with", async () => {
+  ok(lot.made < 60, `${lot.made} made a frame`);
+  const at = (x, id, layoutGrids) => ({ id, type: "FRAME", visible: true, width: 10, height: 10, absoluteTransform: [[1, 0, x], [0, 1, 0]], layoutGrids, children: [] });
+  const grid = { pattern: "GRID", visible: true, sectionSize: 7, color: { r: 1, g: 0, b: 0, a: 0.1 } };
+  let selection = Array.from({ length: 30 }, (_, i) => at(i * 20, `22:${i + 1}`, []));
+  scene.set("22:0", { type: "PAGE", reversedChildrenGuids: [] });
+  let asked = 0;
+  page.figma = { currentPage: { id: "22:0", children: [], get selection() { return asked++, selection; } }, viewport: { zoom: 0.5 }, getNodeById: () => null };
+  shown.guides = true;
+  const move = () => (send(frame(edit(4000))), taken().header.guides);
+  tell("pointerdown", { button: 0, target: page.document.body });
+  for (let i = 0; i < 20; i++) move();
+  ok(asked <= 3, `asked ${asked} times in 20 frames`);
+  // Alt pressed as they're dragged has Figma drag copies of them instead
+  selection = Array.from({ length: 30 }, (_, i) => at(i * 20, `23:${i + 1}`, i ? [] : [grid]));
+  tell("keydown", { key: "Alt" });
+  const copies = move();
+  shown.guides = false;
+  send(frame());
+  taken();
+  is(copies?.map(({ grids }) => grids[0].size), [7], "sizes of the copies'");
 });
 await check("no frames are handed over once Ligma's given up, by what it has every tab run", async () => {
   const [, script] = /eval\("(window\.__ligmaHook[^"]*push\(null\))"\)/.exec(read(path.join(from, "run.rs")));

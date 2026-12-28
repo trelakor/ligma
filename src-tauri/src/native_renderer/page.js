@@ -173,6 +173,22 @@
     timer: 0,
     // When Figma was last asked which page is shown
     asked: 0,
+    // What's selected, the first `CHOSEN` of it, on which page and since when
+    chosen: null,
+  };
+  const CHOSEN = 16;
+  const CHOSEN_FOR = 100;
+  // Figma makes a layer of each one selected to say what is, 500 each frame of
+  // a drag of as many. Of a lot, that's asked again once a button or key's gone
+  // down or up, as only those change it, and else a few times a second
+  for (const type of ["pointerdown", "pointerup", "keydown", "keyup"]) addEventListener(type, () => (guides.chosen = null), { capture: true, passive: true });
+  const chosenOn = (page) => {
+    const { chosen } = guides;
+    if (chosen?.page === page.id && performance.now() - chosen.at < CHOSEN_FOR) return chosen.nodes;
+    const all = page.selection;
+    const nodes = all.slice(0, CHOSEN);
+    guides.chosen = all.length > CHOSEN ? { page: page.id, nodes, at: performance.now() } : null;
+    return nodes;
   };
   const ASKED_AGAIN = 1000;
   const guidesShown = () => {
@@ -284,9 +300,13 @@
     const places = new Map();
     // What's selected first, as it's what's dragged
     const order = new Map();
-    for (const node of page.selection.slice(0, 16)) {
-      if (!guides.frames.has(node.id) && gridsOf(node).length) guides.frames.set(node.id, { node, as: null });
-      if (guides.frames.has(node.id)) order.set(node.id, guides.frames.get(node.id));
+    for (const node of chosenOn(page)) {
+      try {
+        if (!guides.frames.has(node.id) && gridsOf(node).length) guides.frames.set(node.id, { node, as: null });
+        if (guides.frames.has(node.id)) order.set(node.id, guides.frames.get(node.id));
+      } catch {
+        // Gone
+      }
     }
     for (const [id, frame] of guides.frames) order.set(id, frame);
     const shown = [];
