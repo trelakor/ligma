@@ -915,7 +915,7 @@ impl Kit {
         let all = [
             ("a diamond", self.diamond.as_ref()), ("a blur along", self.tent.as_ref()), ("noise", self.noise.as_ref()), ("noise in 3D", self.noise_seen()), ("texture", self.texture.as_ref()),
             ("glass, a box", self.glass(Some(true))), ("glass, a box of any corners", self.glass(Some(false))), ("glass, a shape", self.glass(None)),
-            ("an image", self.nearest[0].as_ref()), ("an image in a sample", self.nearest[1].as_ref()), ("an image in its place", self.placed[0].as_ref()), ("an image, halved, in its place", self.placed[1].as_ref()),
+            ("an image", self.nearest[0].as_ref()), ("an image in a sample", self.nearest[1].as_ref()),
             ("a pattern", self.smoothed[0].as_ref()), ("a pattern in a sample", self.smoothed[1].as_ref()),
             ("an image in 3D", self.seen(false, true)), ("an image in a sample in 3D", self.seen(false, false)), ("a pattern in 3D", self.seen(true, true)), ("a pattern in a sample in 3D", self.seen(true, false)),
         ];
