@@ -1455,7 +1455,7 @@ onmessage = async (event) => {
         // Chrome gives each row a layer of its own. Moved in 2D
         // they're drawn in the panel's layer
         many: true,
-        match: ["translate3d(0px, ${", /--selection-height|--object-row-height|objects_panel--|object_row--/],
+        match: ["translate3d(0px, ${", /displayName="Object(?:Row|sPanelView)"/],
         source: (source) => source.replace(/translate3d\(0px, (\$\{[^`]*?\})px, 0\)/g, "translate(0px, $1px)"),
       },
       {
