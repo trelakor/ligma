@@ -1496,12 +1496,7 @@ impl Tree {
                         .iter()
                         .filter_map(|glyph| {
                             let path = glyph.path.as_ref()?;
-                            let [x, y] = glyph.position.unwrap_or([0.0, 0.0]);
-                            let size = glyph.font_size.unwrap_or(1.0);
-                            let mut m = Matrix::translate((x, y));
-                            m.pre_scale((size, -size), None);
-                            m.pre_rotate(glyph.rotation.unwrap_or(0.0).to_degrees(), None);
-                            Some(m.map_rect(*self.skia_path(path).bounds()).0)
+                            Some(glyph.matrix().map_rect(*self.skia_path(path).bounds()).0)
                         })
                         .reduce(Rect::join2)
                 });
@@ -2776,12 +2771,7 @@ impl<'a> Drawer<'a> {
                 let mut outline = skia_safe::PathBuilder::new();
                 for glyph in &glyphs.glyphs {
                     let Some(path) = &glyph.path else { continue };
-                    let [x, y] = glyph.position.unwrap_or([0.0, 0.0]);
-                    let size = glyph.font_size.unwrap_or(1.0);
-                    let mut m = Matrix::translate((x, y));
-                    m.pre_scale((size, -size), None);
-                    m.pre_rotate(glyph.rotation.unwrap_or(0.0).to_degrees(), None);
-                    outline.add_path(&self.tree.skia_path(path).with_transform(&m), None);
+                    outline.add_path(&self.tree.skia_path(path).with_transform(&glyph.matrix()), None);
                 }
                 let outline = outline.detach();
                 self.canvas.save();

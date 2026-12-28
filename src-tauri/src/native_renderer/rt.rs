@@ -1520,6 +1520,18 @@ pub struct Glyph {
     pub extra: Extra,
 }
 
+impl Glyph {
+    /// Where its outline goes in node space
+    pub fn matrix(&self) -> skia_safe::Matrix {
+        let [x, y] = self.position.unwrap_or([0.0, 0.0]);
+        let size = self.font_size.unwrap_or(1.0);
+        let mut m = skia_safe::Matrix::translate((x, y));
+        m.pre_scale((size, -size), None);
+        m.pre_rotate(self.rotation.unwrap_or(0.0).to_degrees(), None);
+        m
+    }
+}
+
 impl Mix for Glyph {
     fn mix(&self, hasher: &mut Mixer) {
         let Glyph { path, position, font_size, rotation, style_id, emoji_paints, preserve_fractional_y, extra } = self;
