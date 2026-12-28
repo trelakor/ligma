@@ -102,7 +102,7 @@ Object.assign(page, {
     addEventListener: listen,
     createElement: () => new Element(),
     getElementById: () => null,
-    querySelector: (selector) => (count("queries"), selector.includes("canvas") ? canvas : null),
+    querySelector: (selector) => (count("queries"), selector.includes("objects_panel") && count("looks for rows"), selector.includes("canvas") ? canvas : null),
     getElementsByTagName: () => (count("element counts"), { length: 12000 }),
   },
   ResizeObserver: class {
@@ -164,7 +164,7 @@ Object.assign(page, {
     },
     onFrame() {},
   },
-  figma: { currentPage: { id: "0:1", selection: [] }, viewport: { zoom: 1 } },
+  figma: { currentPage: { id: "0:1", selection: [] }, viewport: { zoom: 1, bounds: { x: 0, y: 0, width: 100, height: 100 } } },
   __ligmaModules: {
     patch() {},
     // Figma's run all of them already
@@ -257,6 +257,7 @@ const frame = (more = {}) => ({
 });
 const send = (frame) => port.postMessage({ jsonrpc: "2.0", id: revision, method: "sendCanvasFrameToRenderWorker", params: { frame } });
 
+tell("sharedbufferreceived", { additionalData: { ligmaNative: true }, getBuffer: () => new ArrayBuffer(19 * 8) });
 hook.push("/secret/");
 hook.replacing = true;
 await check("a frame reaches Ligma as Figma made it, and is answered as taken", async () => {
@@ -340,12 +341,13 @@ await check("what's worked out from the scene is again as it changes, and each s
 });
 await check("a hidden tab isn't looked through for the layers panel, and is once it's shown", async () => {
   Object.assign(page.document, { hidden: true, visibilityState: "hidden" });
-  const before = counts.queries;
+  const looks = () => counts["looks for rows"] ?? 0;
+  const before = looks();
   for (const run of timers) run();
-  is(counts.queries - before, 0, "looks while hidden");
+  is(looks() - before, 0, "looks while hidden");
   Object.assign(page.document, { hidden: false, visibilityState: "visible" });
   tell("visibilitychange");
-  is(counts.queries - before, 1, "looks as it's shown");
+  is(looks() - before, 1, "looks as it's shown");
 });
 await check("an image's file isn't kept while Figma waits to be told it's come", async () => {
   // The view on the move
@@ -654,7 +656,7 @@ const cost = async (name, count, { selected = 0, dragging = false, each }) => {
   read(current, { children: layers });
   scene.set(`0:${costs.length + 5}`, { type: "PAGE", reversedChildrenGuids: layers.map((_, i) => `9:${i}`).reverse() });
   Object.defineProperty(current, "selection", { get: () => (reads++, (made += selected), layers.slice(0, selected)) });
-  const viewport = read({}, { zoom: 0.5 });
+  const viewport = read({}, { zoom: 0.5, bounds: { x: 0, y: 0, width: 100, height: 100 } });
   page.figma = read({ getNodeById: (id) => (made++, layers[id.split(":")[1]] ?? null) }, { currentPage: current, viewport });
   shown.guides = true;
   const sent = Array.from({ length: count }, (_, i) => frame({ canvasRootNodeId: 7, ...each(i) }));
@@ -721,7 +723,7 @@ await check("nothing's asked of the plugin API as only the view moves, but for g
     return { page: { id, selection: [], children: [node] }, node };
   };
   const [one, other] = [pageOf("20:0", 20), pageOf("21:0", 30)];
-  const show = ({ page: currentPage }) => (page.figma = { currentPage, viewport: { zoom: 0.5 }, getNodeById: (id) => [one, other].find(({ node }) => node.id === id)?.node ?? null });
+  const show = ({ page: currentPage }) => (page.figma = { currentPage, viewport: { zoom: 0.5, bounds: { x: 0, y: 0, width: 100, height: 100 } }, getNodeById: (id) => [one, other].find(({ node }) => node.id === id)?.node ?? null });
   shown.guides = true;
   show(one);
   told({ updateMode: 0 });
@@ -742,7 +744,7 @@ await check("a drag of 500 doesn't have Figma make them all each frame, and copi
   let selection = Array.from({ length: 30 }, (_, i) => at(i * 20, `22:${i + 1}`, []));
   scene.set("22:0", { type: "PAGE", reversedChildrenGuids: [] });
   let asked = 0;
-  page.figma = { currentPage: { id: "22:0", children: [], get selection() { return asked++, selection; } }, viewport: { zoom: 0.5 }, getNodeById: () => null };
+  page.figma = { currentPage: { id: "22:0", children: [], get selection() { return asked++, selection; } }, viewport: { zoom: 0.5, bounds: { x: 0, y: 0, width: 100, height: 100 } }, getNodeById: () => null };
   shown.guides = true;
   const move = () => (send(frame(edit(4000))), taken().header.guides);
   tell("pointerdown", { button: 0, target: page.document.body });
@@ -777,7 +779,7 @@ await check("guides of many frames are read a little at a time between frames, a
   const children = Array.from({ length: 1500 }, (_, i) => slow({ id: `24:${i + 1}`, type: "FRAME", visible: true, width: 1, height: 1, x: i, layoutGrids: [grid], children: [] }));
   for (const { id } of children) scene.set(id, { type: "FRAME", reversedChildrenGuids: [] });
   scene.set("24:0", { type: "PAGE", reversedChildrenGuids: children.map(({ id }) => id).reverse() });
-  page.figma = { currentPage: { id: "24:0", children, selection: [] }, viewport: { zoom: 0.5 }, getNodeById: (id) => children[id.split(":")[1] - 1] ?? null };
+  page.figma = { currentPage: { id: "24:0", children, selection: [] }, viewport: { zoom: 0.5, bounds: { x: 0, y: 0, width: 100, height: 100 } }, getNodeById: (id) => children[id.split(":")[1] - 1] ?? null };
   shown.guides = true;
   const from = () => {
     send(frame(still));
@@ -814,6 +816,16 @@ await check("no frames are handed over once Ligma's given up, by what it has eve
   (0, eval)(script);
   send(frame());
   is([taken().header, counts["passed on"] ?? 0, hook.pushTo], [null, passed + 1, null], "after");
+  // Nor is the page woken each frame, for as long as it's shown
+  page.figma = { currentPage: { id: "0:1", selection: [] }, viewport: { zoom: 1, bounds: { x: 0, y: 0, width: 100, height: 100 } } };
+  let woken = 0;
+  for (let i = 0; i < 20; i++) {
+    const due = page.frames.splice(0);
+    woken += due.length;
+    for (const callback of due) callback((page.document.timeline.currentTime += 8));
+    await wait(2);
+  }
+  ok(woken < 5, `woken for ${woken} of 20 frames`);
   // A tab it never had anything of
   delete window.__ligmaHook;
   (0, eval)(script);

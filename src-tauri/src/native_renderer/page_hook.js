@@ -3184,10 +3184,7 @@ onmessage = async (event) => {
       sendFonts();
       sendSchema();
       handBack = setTimeout(() => !hook.replacing && !hook.toWorker && handBackNow(), HAND_BACK);
-    } else {
-      window.__ligmaNative?.follow?.();
-      dispatchEvent(new Event("resize"));
-    }
+    } else dispatchEvent(new Event("resize"));
     return true;
   };
   // Called by Ligma for a tab left hidden that it lets go of: rather than

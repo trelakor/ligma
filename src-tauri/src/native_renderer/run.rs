@@ -2121,6 +2121,12 @@ fn poll_view(ctx: Arc<Ctx>) {
                 continue;
             }
         }
+        // Frames carry it in place of Figma's canvas, and there's none to
+        // draw without them, so a page with none isn't asked over and over
+        if !separate_window() {
+            told = ctx.views.wait(Duration::from_millis(50));
+            continue;
+        }
         if let Some(webview) = current(&ctx) {
             let view = eval_value(&webview, "window.__ligmaNative?.view() ?? null")
                 .and_then(|value| serde_json::from_value::<View>(value).ok());

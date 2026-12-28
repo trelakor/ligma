@@ -1504,7 +1504,10 @@
     return precise + drift;
   };
   const writeView = () => {
-    const v = shared && window.__ligmaNative.view();
+    let v = null;
+    try {
+      v = shared && window.__ligmaNative.view();
+    } catch {}
     if (!v) return;
     const [a, b] = v.page.split(":").map(Number);
     const values = [v.x, v.y, v.w, v.h, v.zoom, v.cx, v.cy, v.cw, v.ch, v.dpr, v.visible ? 1 : 0, a, b, v.preview, v.grid ? 1 : 0, v.outline];
@@ -1519,13 +1522,14 @@
     shared[0] += 1;
   };
   // Read once Figma has drawn the frame, as it moves the view before. Not
-  // while Figma's frames go to Ligma, as they carry the view, so the page
-  // isn't woken every frame for nothing
+  // once Figma's frames have gone to Ligma, as they carry the view, nor once
+  // they can't, as Ligma leaves the tab to Figma's renderer then, so the page
+  // isn't woken every frame for nothing, for as long as the tab's shown
   const afterFrame = new MessageChannel();
   let following = false;
   afterFrame.port1.onmessage = () => {
     writeView();
-    following = !window.__ligmaHook?.pushTo;
+    following = !window.__ligmaHook?.pushTo && !window.__ligmaHook?.error;
     if (following) requestAnimationFrame(nextFrame);
   };
   const nextFrame = () => afterFrame.port2.postMessage(0);
