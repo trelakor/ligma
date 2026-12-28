@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use super::super::{NO_SLICE, SLICES, TILE};
+use super::super::{pace, NO_SLICE, SEEMS_SLOW, SLICES, TILE};
 use super::bursts::{Cards, ACROSS, APART, GRAY};
 use super::picture::Picture;
 use super::stage::{Look, Stage};
@@ -88,4 +88,27 @@ fn sharp_in_a_window_made_bigger() {
     println!("edges soft: {soft} of {edges}");
     assert!(edges > 60);
     assert_eq!(soft, 0, "of {edges}");
+}
+
+/// However long each picture seems to take, as others drawing have them wait,
+/// a tile's done in so many slices
+#[test]
+fn ends_however_slow() {
+    let whole = Look::new(-20.0, -20.0, SCALE, SIZE).on_pixels();
+    let mut stage = stage(false, whole);
+    let counted = || SLICES[0].load(Ordering::Relaxed);
+    for held in [&NO_SLICE, &SEEMS_SLOW] {
+        held.store(true, Ordering::Relaxed);
+    }
+    let before = counted();
+    stage.look(whole.zoomed(SCALE * 1.31));
+    stage.still();
+    for held in [&NO_SLICE, &SEEMS_SLOW] {
+        held.store(false, Ordering::Relaxed);
+    }
+    let slices = counted() - before;
+    let tiles = (SIZE.0 as usize).div_ceil(TILE as usize) + 1;
+    let tiles = tiles * ((SIZE.1 as usize).div_ceil(TILE as usize) + 1);
+    println!("{slices} slices of {tiles} tiles at most");
+    assert!(slices > 3 && slices <= tiles * (pace::SLICES + 1), "{slices} slices of {tiles} tiles at most");
 }

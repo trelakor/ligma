@@ -1863,6 +1863,10 @@ static SLICES: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic:
 #[cfg(test)]
 static NO_SLICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Has each picture of a slice seem to have taken a second
+#[cfg(test)]
+static SEEMS_SLOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn tile_slice() -> Duration {
     #[cfg(test)]
     if NO_SLICE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -4162,7 +4166,10 @@ impl Painter {
                 }
                 // Else it may have been drawn long before
                 if looked.elapsed() < pace::LONGEST {
-                    self.pace.drew(count, since.elapsed());
+                    let took = since.elapsed();
+                    #[cfg(test)]
+                    let took = if SEEMS_SLOW.load(std::sync::atomic::Ordering::Relaxed) { Duration::from_secs(count as u64) } else { took };
+                    self.pace.drew(count, took);
                 }
                 self.tiles_sent = None;
             }
@@ -11761,7 +11768,9 @@ impl Painter {
         #[cfg(test)]
         SLICES[0].fetch_add(pending.exact as usize, std::sync::atomic::Ordering::Relaxed);
         self.sliced = 0;
-        let most = self.pace.most();
+        // Nor less at once for how long it takes to tell the GPU, or a busy
+        // processor would have it take forever
+        let (least, most) = (pending.pictures.len().div_ceil(pace::SLICES), self.pace.most(pending.pictures.len()));
         while pending.next < pending.pictures.len() {
             if !pending.exact {
                 let at = Instant::now();
@@ -11783,7 +11792,7 @@ impl Painter {
                 self.pending = Some(pending);
                 return None;
             }
-            let end = (pending.next + pending.group.min(most - self.sliced)).min(pending.pictures.len());
+            let end = (pending.next + pending.group.max(least).min(most - self.sliced)).min(pending.pictures.len());
             let at = Instant::now();
             play(pending.scratch.canvas(), &pending.pictures[pending.next..end], pending.offset, scale);
             let flushing = Instant::now();
