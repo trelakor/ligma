@@ -3782,14 +3782,8 @@ fn tear_off_dropped(app: &AppHandle, id: u32, was_active: bool) {
 /// Over a half of a window's canvas, a hint marks where it would go
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn tab_dragged_over(app: &AppHandle, label: &str, at: Option<(String, PhysicalPosition<f64>)>) {
-    let mut drag = TAB_DRAG.lock().unwrap();
-    let Some(drag) = drag.as_mut() else {
-        return;
-    };
-    if at.is_some() && !drag.out {
-        drag.out = true;
-        let (app, serial, id, was_active) = (app.clone(), drag.serial, drag.id, drag.was_active);
-        let zones = drag.zones.clone();
+    let left = |serial, id, was_active, zones: Arc<OnceLock<Vec<Zone>>>| {
+        let app = app.clone();
         std::thread::spawn(move || {
             zones.get_or_init(|| zones_out(&app, id, was_active));
             // It may have stayed where it was meanwhile
@@ -3801,6 +3795,28 @@ pub fn tab_dragged_over(app: &AppHandle, label: &str, at: Option<(String, Physic
                 tab_dragged_over(&app, &from, Some(last));
             }
         });
+    };
+    drag_over(label, at, left, |zone| match zone.and_then(|(window, rect)| Some((rect, app.get_window(window)?))) {
+        Some((rect, owner)) => crate::split::show_hint(app, &owner, rect),
+        None => crate::split::hide_hint(app),
+    });
+}
+
+/// `tab_dragged_over`, which has `left` find the zones once the tab's off its
+/// bar and `mark` the one it's over
+fn drag_over(
+    label: &str,
+    at: Option<(String, PhysicalPosition<f64>)>,
+    left: impl FnOnce(u64, u32, bool, Arc<OnceLock<Vec<Zone>>>),
+    mark: impl FnOnce(Option<(&str, crate::split::Rect)>),
+) {
+    let mut held = TAB_DRAG.lock().unwrap();
+    let Some(drag) = held.as_mut() else {
+        return;
+    };
+    if at.is_some() && !drag.out {
+        drag.out = true;
+        left(drag.serial, drag.id, drag.was_active, drag.zones.clone());
     }
     let now = match at {
         Some((window, at)) => {
@@ -3825,11 +3841,11 @@ pub fn tab_dragged_over(app: &AppHandle, label: &str, at: Option<(String, Physic
         // The hint shows under the pointer, as the zone it marks has it
         drag.from = Some(crate::split::HINT.to_owned());
     }
-    let zone = now.and_then(|index| drag.zones.get()?.get(index));
-    match zone.and_then(|zone| Some((zone.rect, app.get_window(&zone.window)?))) {
-        Some((rect, owner)) => crate::split::show_hint(app, &owner, rect),
-        None => crate::split::hide_hint(app),
-    }
+    let (over, zones) = (drag.over, drag.zones.clone());
+    // Showing the hint waits on the main thread, which hears of the drag
+    drop(held);
+    let zone = over.and_then(|index| zones.get()?.get(index));
+    mark(zone.map(|zone| (zone.window.as_str(), zone.rect)));
 }
 
 /// Dragged tab `id` was dropped on a tab's page in `window` at `at`, in
@@ -3927,6 +3943,22 @@ mod tests {
             .collect();
         STARTS.lock().unwrap().remove(&id);
         assert_eq!(made, [true, true, true, false, false, false]);
+    }
+
+    /// The hint's window waits on the main thread, where the next move over a
+    /// page is heard
+    #[test]
+    fn nothing_waits_on_the_drag_while_the_hint_moves() {
+        let zones: Arc<OnceLock<Vec<Zone>>> = Arc::default();
+        let _ = zones.set(vec![Zone { window: "window-1".into(), partner: 2, rect: [0.0, 0.0, 100.0, 100.0], first: true }]);
+        *TAB_DRAG.lock().unwrap() =
+            Some(TabDrag { serial: 0, id: 1, was_active: true, out: true, zones, last: None, over: None, from: None, moved: Instant::now() });
+        let mut marked = None;
+        drag_over("tab-2", Some(("window-1".into(), PhysicalPosition::new(5.0, 5.0))), |_, _, _, _| {}, |zone| {
+            marked = Some((zone.map(|(window, _)| window.to_owned()), TAB_DRAG.try_lock().is_ok()));
+        });
+        *TAB_DRAG.lock().unwrap() = None;
+        assert_eq!(marked, Some((Some("window-1".into()), true)));
     }
 
     /// As one a click opens while Ligma's quitting, which would be reported as
