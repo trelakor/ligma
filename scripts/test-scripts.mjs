@@ -276,6 +276,7 @@ const FILE = () => {
       this.use();
       child.use();
       if (inInstance(this) || inInstance(child.parent)) throw new Error("Cannot move node. New parent is an instance or is inside of an instance");
+      if (this.type === "COMPONENT_SET" && child.type !== "COMPONENT") throw new Error("A component set can only hold components");
       if (child.parent === this && this.children.indexOf(child) < at) at--;
       if (child.parent !== this) child.take();
       else this.children = this.children.filter((each) => each !== child);
@@ -2098,23 +2099,25 @@ const FILE_CHECKS = async (part, parts) => {
       page.children[0].remove();
     }
   });
-  await check("a layer in an instance takes no effect, and nothing's left on the page", async () => {
+  for (const [what, told] of [["a layer in an instance", "Layers inside an instance can't take effects, select the instance itself"], ["a variant", "Variants can't take effects, select what's in one"]])
+  await check(`${what} takes no effect, and nothing's left on the page`, async () => {
     const [page] = file.pages;
-    const component = file.holder("COMPONENT", "component");
-    file.layer("source", component, { width: 60 });
-    const instance = component.createInstance();
+    const component = file.holder("COMPONENT", "component", what === "a variant" ? file.holder("COMPONENT_SET", "set") : page);
+    const inside = file.layer("source", component, { width: 60 });
+    component.exportAsync = () => inside.exportAsync();
+    const picked = what === "a variant" ? component : component.createInstance().children[0];
     const seed = file.layer("seed", page, { width: 4, height: 4 });
     const before = tree(page);
     const [said, { notify }] = [[], figma];
     figma.notify = (text) => said.push(text);
     try {
       for (const name of ["Repeater", "Long Shadow", "Extrude", "Outline Stack", "Bitcrush", "Disintegrate", "Dither", "Shape Fill", "Scatter Brush"]) {
-        page.selection = ["Shape Fill", "Scatter Brush"].includes(name) ? [instance.children[0], seed] : [instance.children[0]];
+        page.selection = ["Shape Fill", "Scatter Brush"].includes(name) ? [picked, seed] : [picked];
         await press("Add a Ligma effect");
         await say(name);
         await until(() => said.length, `${name}: nothing said`);
         await wait(50);
-        is([said.splice(0), !!document.querySelector("[data-ligma-effects-ui]"), tree(page)], [["Layers inside an instance can't take effects, select the instance itself"], false, before], name);
+        is([said.splice(0), !!document.querySelector("[data-ligma-effects-ui]"), tree(page)], [[told], false, before], name);
       }
       // Nor as the path of a brush, or the shape that's filled
       for (const name of ["Shape Fill", "Scatter Brush"]) {
@@ -2125,7 +2128,7 @@ const FILE_CHECKS = async (part, parts) => {
         await until(() => source.parent !== page && document.querySelector("[data-ligma-effects-ui]"), `${name}: not open`);
         await wait(300);
         const open = tree(source.parent);
-        page.selection = [instance.children[0]];
+        page.selection = [picked];
         await say("Use selected");
         await wait(100);
         is([said.splice(0).length, tree(source.parent)], [1, open], `${name}, with one used`);

@@ -1781,11 +1781,12 @@ const PAGE_JS: &str = r##"(() => {
   let making = null;
   const pickedFor = (figma, run) => (run && making) || figma.currentPage.selection;
   // Figma doesn't let layers be put beside one inside an instance, nor it be
-  // grouped, so what's made from it would be left loose on the page
-  const inInstance = (figma, node) => {
-    if (!node.id.startsWith("I")) return false;
-    figma.notify("Layers inside an instance can't take effects, select the instance itself", { timeout: 2500 });
-    return true;
+  // grouped, so what's made from it would be left loose on the page. Nor
+  // can a variant be, as its set only holds those
+  const takesNone = (figma, node) => {
+    const why = node.id.startsWith("I") ? "Layers inside an instance can't take effects, select the instance itself" : node.parent?.type === "COMPONENT_SET" ? "Variants can't take effects, select what's in one" : null;
+    if (why) figma.notify(why, { timeout: 2500 });
+    return Boolean(why);
   };
   // An effect with others made from it
   const underOthers = (group) => stackOf(group).indexOf(group) > 0;
@@ -1892,7 +1893,7 @@ const PAGE_JS: &str = r##"(() => {
       } catch {}
     } else {
       source = selected[0];
-      if (inInstance(figma, source)) return;
+      if (takesNone(figma, source)) return;
       if (source.type === "SECTION" || !("clone" in source)) {
         figma.notify("Sections can't be repeated", { timeout: 2000 });
         return;
@@ -3398,7 +3399,7 @@ const PAGE_JS: &str = r##"(() => {
       return null;
     }
     const [node] = picked;
-    if (node === current.source || node.type === "SECTION" || !("clone" in node) || inInstance(current.figma, node)) return null;
+    if (node === current.source || node.type === "SECTION" || !("clone" in node) || takesNone(current.figma, node)) return null;
     // Not one inside the group, as what's made
     for (let at = node.parent; at && at.type !== "PAGE"; at = at.parent) if (at === current.source.parent) return null;
     return node;
@@ -3543,7 +3544,7 @@ const PAGE_JS: &str = r##"(() => {
     } else {
       source = selected[0];
     }
-    if (inInstance(figma, source)) return;
+    if (takesNone(figma, source)) return;
     if (source.type === "SECTION" || !("exportAsync" in source)) {
       figma.notify("Sections can't be disintegrated", { timeout: 2000 });
       return;
@@ -4420,7 +4421,7 @@ const PAGE_JS: &str = r##"(() => {
     } else {
       source = selected[0];
     }
-    if (inInstance(figma, source)) return;
+    if (takesNone(figma, source)) return;
     if (source.type === "SECTION" || !("exportAsync" in source)) {
       figma.notify("Sections can't be bitcrushed", { timeout: 2000 });
       return;
@@ -5658,7 +5659,7 @@ const PAGE_JS: &str = r##"(() => {
     } else {
       source = selected[0];
     }
-    if (inInstance(figma, source)) return;
+    if (takesNone(figma, source)) return;
     if (source.type === "SECTION" || !("exportAsync" in source)) {
       figma.notify("Sections can't take effects", { timeout: 2000 });
       return;
@@ -10198,7 +10199,7 @@ const PAGE_JS: &str = r##"(() => {
       seedNodes = selected.filter((node) => node !== container);
     }
     if (run) Object.assign(settings, structuredClone(run), { editable: true });
-    if (inInstance(figma, container)) return;
+    if (takesNone(figma, container)) return;
     if (container.type === "SECTION" || !("exportAsync" in container)) {
       figma.notify("Sections can't be filled", { timeout: 2000 });
       return;
@@ -11362,7 +11363,7 @@ const PAGE_JS: &str = r##"(() => {
       source = selected[0];
     }
     if (run) Object.assign(settings, structuredClone(run), { editable: true });
-    if (inInstance(figma, source)) return;
+    if (takesNone(figma, source)) return;
     if (source.type === "SECTION" || !("clone" in source)) {
       figma.notify(`Sections can't take ${spec.name}`, { timeout: 2000 });
       return;
