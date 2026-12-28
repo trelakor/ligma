@@ -727,6 +727,19 @@ half4 main(float2 p) {
 }
 "#;
 
+/// Where an image is seen in perspective, each pixel has a footprint of its
+/// own, worked out from where in the image it's of. `shown` is from texels to
+/// pixels
+const SEEN: &str = r#"
+uniform float3x3 shown;
+float2x2 seen(float2 p) {
+    float3 d = shown * float3(p, 1.0);
+    float2 x = (shown[0].xy - d.xy / d.z * shown[0].z) / d.z;
+    float2 y = (shown[1].xy - d.xy / d.z * shown[1].z) / d.z;
+    return float2x2(y.y, -x.y, -y.x, x.x) * (1.0 / (x.x * y.y - x.y * y.x));
+}
+"#;
+
 /// An image's texels as they are
 pub(super) const NEAREST: &str = r#"
 uniform shader image;
@@ -775,6 +788,8 @@ pub struct Kit {
     /// smoothed into each other
     pub(super) nearest: [Option<RuntimeEffect>; 2],
     pub(super) smoothed: [Option<RuntimeEffect>; 2],
+    /// The same where they're seen in perspective
+    seen: [[OnceCell<Option<RuntimeEffect>>; 2]; 2],
     /// Recorded pattern tiles, and the images they were waiting for
     patterns: RefCell<HashMap<PatternKey, (skia_safe::Picture, Vec<String>, Vec<(String, bool)>)>>,
 }
@@ -806,7 +821,7 @@ impl Kit {
             .and_then(|effect| effect.make_blender(Data::new_copy(&[]), None));
         let sampled = |at: &str| [IN_A_PIXEL, IN_A_SAMPLE].map(|main| RuntimeEffect::make_for_shader(format!("{at}{main}"), None).map_err(|error| log::warn!("native renderer: sampling: {error}")).ok());
         let (nearest, smoothed) = (sampled(NEAREST), sampled(SMOOTHED));
-        Self { blenders, diamond, luminance, divide, tent, noise, noise_over, texture, glass: Default::default(), noise_between: OnceCell::new(), nearest, smoothed, patterns: RefCell::new(HashMap::new()) }
+        Self { blenders, diamond, luminance, divide, tent, noise, noise_over, texture, glass: Default::default(), noise_between: OnceCell::new(), nearest, smoothed, seen: Default::default(), patterns: RefCell::new(HashMap::new()) }
     }
 
     /// `GLASS`, made once something's drawn with it, as few pages have any.
@@ -1962,7 +1977,7 @@ pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode
             to_device.post_scale((px, px), None);
             to_device.pre_concat(&local);
             if let (Some(effect), Some(back)) = (&kit.nearest[0], to_device.invert()) {
-                return averaged(effect, &img.image, tile, cast, &local, &back);
+                return averaged(effect, &img.image, tile, cast, &local, &back, None);
             }
         }
         sampled(&img.image, FilterMode::Linear, MipmapMode::Linear)
@@ -1980,14 +1995,14 @@ pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode
 
 /// `image`, placed by `local`, its texels as they are, taken by `effect` at 16
 /// places in each pixel or 2 in each sample. `back` is from pixels to its texels
-fn averaged(effect: &RuntimeEffect, image: &Image, tile: TileMode, cast: Option<skia_safe::ColorFilter>, local: &Matrix, back: &Matrix) -> Option<Shader> {
+fn averaged(effect: &RuntimeEffect, image: &Image, tile: TileMode, cast: Option<skia_safe::ColorFilter>, local: &Matrix, back: &Matrix, shown: Option<&Matrix>) -> Option<Shader> {
     let mut child = image.to_shader((tile, tile), SamplingOptions::new(FilterMode::Nearest, MipmapMode::None), None)?;
     if let Some(cast) = cast {
         child = child.with_color_filter(cast);
     }
     // Column major
     let footprint = [back.scale_x(), back.skew_y(), back.skew_x(), back.scale_y()];
-    let uniforms: Vec<u8> = footprint.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let uniforms: Vec<u8> = footprint.iter().chain(&columns(shown)).flat_map(|v| v.to_le_bytes()).collect();
     effect.make_shader(Data::new_copy(&uniforms), &[child.into()], Some(local))
 }
 
@@ -2034,15 +2049,29 @@ pub(super) fn pattern_shader(kit: &Kit, image: &Image, gap: [f32; 2], moved: [bo
     let back = to_device.invert()?;
     let within = !aa as usize;
     let cast = cast.map(|opacity| cut_out(casts_from(opacity)));
-    if !smooth {
-        return averaged(kit.nearest[within].as_ref()?, image, TileMode::Repeat, cast, local, &back);
+    if to_device.has_perspective() {
+        let effect = kit.seen[smooth as usize][within].get_or_init(|| {
+            let main = [IN_A_PIXEL, IN_A_SAMPLE][within].replace("main(float2 p) {", "main(float2 p) {\n    float2x2 footprint = seen(p);");
+            RuntimeEffect::make_for_shader(format!("{}{SEEN}{main}", [NEAREST, SMOOTHED][smooth as usize]), None).map_err(|error| log::warn!("native renderer: sampling in perspective: {error}")).ok()
+        });
+        let shown = Some(&to_device);
+        return if smooth { smoothed(effect.as_ref()?, image, TileMode::Repeat, cast, gap, moved, local, &back, shown) } else { averaged(effect.as_ref()?, image, TileMode::Repeat, cast, local, &back, shown) };
     }
-    smoothed(kit.smoothed[within].as_ref()?, image, TileMode::Repeat, cast, gap, moved, local, &back)
+    if !smooth {
+        return averaged(kit.nearest[within].as_ref()?, image, TileMode::Repeat, cast, local, &back, None);
+    }
+    smoothed(kit.smoothed[within].as_ref()?, image, TileMode::Repeat, cast, gap, moved, local, &back, None)
+}
+
+/// `shown` column by column, as shaders have it, or none of it
+fn columns(shown: Option<&Matrix>) -> Vec<f32> {
+    let mut v = [0.0f32; 9];
+    shown.map(|shown| shown.get_9(&mut v)).map_or(Vec::new(), |_| vec![v[0], v[3], v[6], v[1], v[4], v[7], v[2], v[5], v[8]])
 }
 
 /// `averaged` with each smoothed between its texels
 #[allow(clippy::too_many_arguments)]
-fn smoothed(effect: &RuntimeEffect, image: &Image, tile: TileMode, cast: Option<skia_safe::ColorFilter>, gap: [f32; 2], moved: [bool; 2], local: &Matrix, back: &Matrix) -> Option<Shader> {
+fn smoothed(effect: &RuntimeEffect, image: &Image, tile: TileMode, cast: Option<skia_safe::ColorFilter>, gap: [f32; 2], moved: [bool; 2], local: &Matrix, back: &Matrix, shown: Option<&Matrix>) -> Option<Shader> {
     // Column major
     let footprint = [back.scale_x(), back.skew_y(), back.skew_x(), back.scale_y()];
     let moved = moved.map(|moved| moved as u32 as f32);
@@ -2052,7 +2081,7 @@ fn smoothed(effect: &RuntimeEffect, image: &Image, tile: TileMode, cast: Option<
     if let Some(cast) = cast {
         child = child.with_color_filter(cast);
     }
-    let uniforms: Vec<u8> = footprint.iter().chain(&[image.width() as f32, image.height() as f32]).chain(&gap).chain(&moved).chain(&tiled).flat_map(|v| v.to_le_bytes()).collect();
+    let uniforms: Vec<u8> = footprint.iter().chain(&[image.width() as f32, image.height() as f32]).chain(&gap).chain(&moved).chain(&tiled).chain(&columns(shown)).flat_map(|v| v.to_le_bytes()).collect();
     effect.make_shader(Data::new_copy(&uniforms), &[child.into()], Some(local))
 }
 
@@ -2076,7 +2105,7 @@ pub(super) fn effect_shader(kit: &Kit, image: &Image, at: Rect, ctm: &Matrix, px
     }
     if aa {
         if let (Some(effect), Some(back)) = (&kit.smoothed[0], to_device.invert()) {
-            return smoothed(effect, image, TileMode::Clamp, None, [0.0; 2], [false; 2], &local, &back);
+            return smoothed(effect, image, TileMode::Clamp, None, [0.0; 2], [false; 2], &local, &back, None);
         }
     }
     image.to_shader((TileMode::Clamp, TileMode::Clamp), linear, &local)

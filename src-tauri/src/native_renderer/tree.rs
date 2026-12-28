@@ -3416,7 +3416,10 @@ impl<'a> Drawer<'a> {
         let laid = Pattern::laid(paint, self.tree)?;
         let ctm = self.ctm();
         let px = self.px * ctm.scale_x().hypot(ctm.skew_y()) * laid.factor;
-        let (picture, image) = self.pattern_tile(&laid, px, self.lens.is_none())?;
+        // Seen in perspective Figma's tiles are finer: at twice the texels
+        // what's drawn is as near to Figma's as at any more
+        let (ctm, px) = if self.lens.is_some() { (self.canvas.local_to_device_as_3x3(), px * 2.0) } else { (ctm, px) };
+        let (picture, image) = self.pattern_tile(&laid, px)?;
         let whole = image.is_none();
         let local = laid.local(paint, area);
         if let Some((image, gap)) = image {
@@ -3430,9 +3433,9 @@ impl<'a> Drawer<'a> {
     }
 
     /// Pattern `laid`'s tile, for where it's drawn at `px` pixels a unit of
-    /// its source: as a picture, and with `texels` as an image, see
-    /// `draw::tile_image`, unless that's too big
-    pub(super) fn pattern_tile(&mut self, laid: &Pattern, px: f32, texels: bool) -> Option<(Picture, Option<(skia_safe::Image, [f32; 2])>)> {
+    /// its source: as a picture, and as an image, see `draw::tile_image`,
+    /// unless that's too big
+    pub(super) fn pattern_tile(&mut self, laid: &Pattern, px: f32) -> Option<(Picture, Option<(skia_safe::Image, [f32; 2])>)> {
         if self.patterns >= 3 {
             return None;
         }
@@ -3442,7 +3445,7 @@ impl<'a> Drawer<'a> {
         // each of what's at its middle, with no edge smoothed, which each
         // pixel averages the texels under. As a picture Skia draws it at a
         // pixel a pixel, smoothed out where its size isn't whole
-        let hard = if texels { laid.texels(px) } else { None };
+        let hard = laid.texels(px);
         let fine = hard.and_then(|scale| if laid.past { laid.fine(px).map(|(fine, _)| fine) } else { Some(scale) });
         let scale = hard.unwrap_or_else(|| px.log2().round().clamp(-12.0, 8.0).exp2());
         // Skia has a tiny one as a pixel or few. What's in it's smoothed over

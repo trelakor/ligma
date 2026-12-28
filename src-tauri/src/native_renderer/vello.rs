@@ -6405,7 +6405,7 @@ impl<'a> Encoder<'a> {
                     }
                     let canvas = skia_safe::Canvas::new_null();
                     let mut drawer = Drawer::new(self.tree, self.images, self.kit.ok_or("no Kit")?, &canvas, 1.0);
-                    let (_, image) = drawer.pattern_tile(laid, *px * scale as f32, true).ok_or("pattern")?;
+                    let (_, image) = drawer.pattern_tile(laid, *px * scale as f32).ok_or("pattern")?;
                     let (image, gap) = image.ok_or_else(|| format!("a pattern's tile at {px} by {scale}"))?;
                     // Taken at 16 places, however many texels there are
                     let smooth = laid.past.then(|| laid.fine(*px * scale as f32).is_some_and(|(_, smooth)| smooth));
