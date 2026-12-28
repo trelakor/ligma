@@ -2017,7 +2017,7 @@ const PAGE_JS: &str = r##"(() => {
   // Lays the copies out, making or removing them as the count changes, or
   // all of them again with `fresh`, as when blending changes
   const rebuild = (current, fresh = false) => {
-    const { figma, source, settings } = current;
+    const { source, settings } = current;
     if (source.removed) return closeRepeater(current, false);
     const width = source.width;
     const height = source.height;
@@ -5181,24 +5181,20 @@ const PAGE_JS: &str = r##"(() => {
     drawHandles(current, context);
   };
 
-  const buildFilterPanel = (current) => {
-    const { spec } = current;
+  // What a filter's and a vector effect's panel are made of: the controls
+  // `spec.panel` puts in it, and what shows and closes them. `change` sets
+  // a setting, and Shuffle's row is `shuffled` where a panel doesn't say
+  const panelParts = (current, change, shuffled) => {
     const s = current.settings;
     const rows = [];
     const shows = [];
     const closes = [];
-    const change = (key, value) => {
-      s[key] = value;
-      refreshFilter(current);
-      show();
-    };
-    const slider = makeSlider({ s, unit: current.unit, rows, change, limits: spec.limits ?? {} });
+    const slider = makeSlider({ s, unit: current.unit, rows, change, limits: current.spec.limits ?? {} });
     const labelled = (text, control) => element("div", { className: "row" }, element("span", { className: "label", textContent: text }), control);
     const ui = {
       s,
       unit: current.unit,
       change,
-      element,
       section: (caption, ...parts) => element("section", {}, ...(caption ? [element("div", { className: "caption", textContent: caption })] : []), ...parts.filter(Boolean)),
       sliders: (list) => element("div", { className: "rows" }, ...list.map(slider)),
       segments: (key, label, options, wide = false) => {
@@ -5237,7 +5233,7 @@ const PAGE_JS: &str = r##"(() => {
         });
         return element("div", { className: "row" }, element("span", { className: "label", textContent: label }), element("div", { className: "color-field" }, swatch, hex));
       },
-      shuffle: (key, label = "Random seed") => {
+      shuffle: (key, label = shuffled) => {
         const button = element("button", { type: "button", className: "chip", textContent: "Shuffle" });
         button.addEventListener("click", () => change(key, Math.floor(Math.random() * 65536)));
         button.style.gridColumn = "span 2";
@@ -5249,12 +5245,27 @@ const PAGE_JS: &str = r##"(() => {
         shows.push(() => (node.hidden = !test()));
         return node;
       },
+    };
+    return { ui, rows, shows, closes };
+  };
+
+  const buildFilterPanel = (current) => {
+    const { spec } = current;
+    const s = current.settings;
+    const change = (key, value) => {
+      s[key] = value;
+      refreshFilter(current);
+      show();
+    };
+    const { ui, rows, shows, closes } = panelParts(current, change, "Random seed");
+    Object.assign(ui, {
+      element,
       onShow: (fn) => shows.push(fn),
       // Where the picture is on the preview, and the open effect, for
       // what an effect does by hand, as Liquify's painting
       view: () => current.view,
       current,
-    };
+    });
     const canvas = element("canvas", { className: "preview" });
     canvas.setAttribute("aria-hidden", "true");
     current.preview = canvas;
@@ -11061,10 +11072,6 @@ const PAGE_JS: &str = r##"(() => {
     const a = (paint.opacity ?? 1) * (color.a ?? 1) * opacity;
     return `rgba(${Math.round(color.r * 255)}, ${Math.round(color.g * 255)}, ${Math.round(color.b * 255)}, ${a})`;
   };
-  const solid = (hex, opacity = 1) => {
-    const [r, g, b] = hexRgb(hex);
-    return { type: "SOLID", color: { r, g, b }, opacity };
-  };
   const paintColor = (paints) => {
     const paint = paints?.[0];
     const color = paint?.type === "SOLID" ? paint.color : paint?.gradientStops?.[0]?.color;
@@ -11683,68 +11690,14 @@ const PAGE_JS: &str = r##"(() => {
   const buildVectorPanel = (current) => {
     const { spec } = current;
     const s = current.settings;
-    const rows = [];
-    const shows = [];
-    const closes = [];
     const change = (key, value) => {
       s[key] = value;
       if (key === "showPath") showVectorSource(current);
       scheduleVector(current);
       show();
     };
-    const slider = makeSlider({ s, unit: current.unit, rows, change, limits: spec.limits ?? {} });
-    const labelled = (text, control) => element("div", { className: "row" }, element("span", { className: "label", textContent: text }), control);
-    const ui = {
-      s,
-      unit: current.unit,
-      change,
-      section: (caption, ...parts) => element("section", {}, ...(caption ? [element("div", { className: "caption", textContent: caption })] : []), ...parts.filter(Boolean)),
-      sliders: (list) => element("div", { className: "rows" }, ...list.map(slider)),
-      segments: (key, label, options, wide = false) => {
-        const control = segments(label, options, () => s[key], (value) => change(key, value));
-        shows.push(() => control.show());
-        return wide ? element("div", { className: "row wide" }, control) : labelled(label, control);
-      },
-      select: (key, label, options) => {
-        const control = select(label, options, () => s[key], (value) => change(key, value));
-        shows.push(() => control.show());
-        closes.push(() => control.close());
-        return labelled(label, control);
-      },
-      check: (key, label, title = "") => {
-        const input = element("input", { type: "checkbox" });
-        input.addEventListener("change", () => change(key, input.checked));
-        shows.push(() => (input.checked = Boolean(s[key])));
-        return checkRow(label, input, title);
-      },
-      color: (key, label) => {
-        const { swatch, paint } = colorSwatch(() => s[key], (value) => change(key, value), label);
-        const hex = element("input", { type: "text", spellcheck: false, maxLength: 7 });
-        hex.setAttribute("aria-label", `${label}, hex`);
-        hex.addEventListener("change", () => {
-          const parsed = parseHex(hex.value);
-          if (parsed) change(key, parsed);
-          else hex.value = s[key].slice(1);
-        });
-        hex.addEventListener("keydown", (event) => event.key === "Enter" && hex.blur());
-        hex.addEventListener("focus", () => hex.select());
-        shows.push(() => {
-          paint();
-          if (document.activeElement !== hex) hex.value = s[key].slice(1);
-        });
-        return element("div", { className: "row" }, element("span", { className: "label", textContent: label }), element("div", { className: "color-field" }, swatch, hex));
-      },
-      shuffle: (key, label = "Layout") => {
-        const button = element("button", { type: "button", className: "chip", textContent: "Shuffle" });
-        button.addEventListener("click", () => change(key, Math.floor(Math.random() * 65536)));
-        button.style.gridColumn = "span 2";
-        button.style.justifySelf = "start";
-        return labelled(label, button);
-      },
-      when: (node, test) => {
-        shows.push(() => (node.hidden = !test()));
-        return node;
-      },
+    const { ui, rows, shows, closes } = panelParts(current, change, "Layout");
+    Object.assign(ui, {
       // The layers a brush puts along its path, each with a way to take it
       // off, and a way to add what's selected
       seeds: () => {
@@ -11823,7 +11776,7 @@ const PAGE_JS: &str = r##"(() => {
         return element("section", {}, element("div", { className: "caption", textContent: spec.seedsCaption ?? "Layers" }), ...(path ? [path] : []), adding, list, hint);
       },
       current,
-    };
+    });
     const canvas = element("canvas", { className: "preview" });
     canvas.setAttribute("aria-hidden", "true");
     current.preview = canvas;
@@ -12962,18 +12915,6 @@ const PAGE_JS: &str = r##"(() => {
     // Its start, when it's the first, then the piece
     if (!into.length) into.push(q0);
     into.push(seg);
-  };
-  // Half a turn of circle round (`cx`, `cy`) from angle `from`, as two
-  // quarter curves
-  const halfTurn = (cx, cy, r, from) => {
-    const k = 0.5523 * r;
-    const out = [];
-    for (let i = 0; i < 2; i++) {
-      const a = from + (i * Math.PI) / 2;
-      const b = a + Math.PI / 2;
-      out.push([cx + r * Math.cos(a) - k * Math.sin(a), cy + r * Math.sin(a) + k * Math.cos(a), cx + r * Math.cos(b) + k * Math.sin(b), cy + r * Math.sin(b) - k * Math.cos(b), cx + r * Math.cos(b), cy + r * Math.sin(b)]);
-    }
-    return out;
   };
   // An arc round (`cx`, `cy`) from angle `from`, turning `sweep`, as
   // curves of a quarter turn at most
