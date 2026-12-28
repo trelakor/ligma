@@ -6311,12 +6311,6 @@ impl Painter {
             let _ = self.gpu.context.flush_and_submit();
         }
         lap(&mut steps);
-        // Dev tools: Skia's GPU work for the view done first, to time apart
-        let skia_gpu = super::switched!("LIGMA_NATIVE_VELLO_SYNC").then(|| {
-            let at = Instant::now();
-            let _ = self.gpu.context.flush_submit_and_sync_cpu();
-            at.elapsed().as_secs_f64() * 1000.0
-        });
         let blurs = plan.len();
         self.blur_rows = plan.blur_rows();
         let (paths, clips) = (scene.encoding().n_paths, scene.encoding().n_clips);
@@ -6462,7 +6456,7 @@ impl Painter {
         #[cfg(test)]
         std::thread::sleep(Duration::from_millis(VELLO_PACE.load(std::sync::atomic::Ordering::Relaxed)) / 2);
         let stats = format!(
-            "{w}x{h} units={units} reused={reused} made={made_count} rough={rough} encoding={encoding:.1?} scene={scene_mb:.1}MB paths={} clips={} kinds={:?} sizes={:?} times={:?} blurs={blurs} skia_gpu={skia_gpu:?} inexact={inexact} pages={used_pages} fell_back={}k px encoded={:.1}ms (stamps {:.1} put {:.1} append {:.1}) skia={:.1}ms vello_cpu={:.1}ms (blurs {:.1}ms) vello={:.1}ms steps={steps:?} atlas={}k {}",
+            "{w}x{h} units={units} reused={reused} made={made_count} rough={rough} encoding={encoding:.1?} scene={scene_mb:.1}MB paths={} clips={} kinds={:?} sizes={:?} times={:?} blurs={blurs} inexact={inexact} pages={used_pages} fell_back={}k px encoded={:.1}ms (stamps {:.1} put {:.1} append {:.1}) skia={:.1}ms vello_cpu={:.1}ms (blurs {:.1}ms) vello={:.1}ms steps={steps:?} atlas={}k {}",
             paths,
             clips,
             super::vello::KINDS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect::<Vec<_>>(),

@@ -650,7 +650,6 @@ impl Vello {
         let dropped = vello::low_level::vello_encoding::DROPPED_IMAGES.load(std::sync::atomic::Ordering::Relaxed);
         let unchecked = self.renderer.unchecked();
         self.stages.clear();
-        self.sync("start");
         let blurred = self.blur(plan, params.antialiasing_method);
         self.took_blurs = at.elapsed();
         // Signalled once the render's done, on its own submission, which a
@@ -689,7 +688,6 @@ impl Vello {
         if let Some(blurs) = self.renderer.take_lead() {
             self.queue.submit([blurs.finish()]);
         }
-        self.sync("main");
         self.renders = self.renderer.unchecked() - unchecked;
         for depth in &plan.depths {
             for blur in &depth.blurs {
@@ -838,16 +836,6 @@ impl Vello {
         fits
     }
 
-    /// Dev tools: waits for the GPU, noting how long it took
-    fn sync(&mut self, stage: &str) {
-        if !super::switched!("LIGMA_NATIVE_VELLO_SYNC") {
-            return;
-        }
-        let at = std::time::Instant::now();
-        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
-        self.stages += &format!(" {stage}={:.1}", at.elapsed().as_secs_f64() * 1000.0);
-    }
-
     /// Draws the sources of `plan`'s blurs and blurs them, the deepest in
     /// other blurs first, each standing in as an image where it's drawn
     fn blur(&mut self, plan: &Plan, antialiasing_method: vello::AaConfig) -> Result<(), String> {
@@ -899,7 +887,6 @@ impl Vello {
             let view = texture.create_view(&Default::default());
             let params = vello::RenderParams { base_color: AlphaColor::<Srgb>::new([0.0, 0.0, 0.0, 0.0]), width, height, antialiasing_method, view: IDENTITY, retain: 0, reuse: false, one_off: false, premultiplied: false, parts: [[0; 4]; 8] };
             self.renderer.render_to_texture(&self.device, &self.queue, &depth.scene, &view, &params).map_err(|error| format!("blur's source: {error}"))?;
-            self.sync("sources");
             let blurrer = self.blurrer.get_or_insert_with(|| Blurrer::new(&self.device, &self.queue));
             let mut encoder = self.device.create_command_encoder(&Default::default());
             let jobs: Vec<Job> = depth.blurs.iter().map(|blur| blur.job.clone()).collect();
@@ -919,7 +906,6 @@ impl Vello {
                 }
                 None => self.renderer.lead(encoder),
             }
-            self.sync("blurs");
             self.blurred_keys[index] = key;
         }
         // Textures for blurs no view has needed for a while go
