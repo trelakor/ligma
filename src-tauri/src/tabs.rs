@@ -1031,6 +1031,9 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         })
         .page_script(BEFOREUNLOAD_JS)
         .page_script(crate::dom::PAGE_JS)
+        // Before those that keep a press for themselves, as the lasso does, as
+        // one focuses its half of a split whoever takes it
+        .page_script(crate::split::PAGE_JS)
         .page_script(crate::file_load::PAGE_JS)
         .page_script(crate::figma_flags::page_js())
         .page_script(crate::auth::PAGE_JS)
@@ -1056,7 +1059,6 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .page_script(crate::effects::page_js(id))
         .page_script(crate::page_avatars::PAGE_JS)
         .page_script(crate::mcp_bridge::PANEL_JS)
-        .page_script(crate::split::PAGE_JS)
         .page_script(crate::split::CARRY_JS)
         .page_script(crate::view_state::PAGE_JS);
     if home_page {

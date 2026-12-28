@@ -48,6 +48,12 @@ const statesOf = (all) => ({
   three_d: { ...toggled(), session: 1 },
   toolbar: { hidden: [], rev: 1 },
 });
+// Where `tabs.rs` adds one, as which of them sees a press first is by that
+const placeOf = ([module, name = "(?:page_js|PAGE_JS)"]) => {
+  const at = read("src-tauri/src/tabs.rs").search(new RegExp(`page_script\\((?:crate::${module}::)?${name}\\b`));
+  if (at < 0 && !ref) throw new Error(`${name} of ${module}.rs isn't added in tabs.rs`);
+  return at;
+};
 // As `tabs.rs` adds them
 const scriptsOf = (all, states = statesOf(all)) => [
   ["tabs", "BEFOREUNLOAD_JS"],
@@ -78,7 +84,7 @@ const scriptsOf = (all, states = statesOf(all)) => [
   ["split"],
   ["split", "CARRY_JS"],
   ["view_state"],
-].map(([module, name]) => {
+].sort((a, b) => placeOf(a) - placeOf(b)).map(([module, name]) => {
   let source = constant(module, name).replace("__LIGMA_THEMES__", () => read("dist/themes.js")).replace("__LIGMA_LUTS__", "[]");
   if (module in states && (!name || name === "PAGE_JS")) source = source.replace(/__LIGMA_(?!THEMES|LUTS)[A-Z0-9_]+__/, () => (module === "plugins" ? states[module] : JSON.stringify(states[module])));
   if (module === "three_d") {
@@ -431,6 +437,13 @@ const CHECKS = async () => {
     pencil.setAttribute("aria-pressed", "true");
     await null;
     is(looks(), ["active", "hidden", '"Fill"'], "with the lasso again");
+    // In the half of a split that isn't focused, a press starts the lasso
+    // and focuses it
+    const press = (type, more) => document.querySelector("canvas").dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX: 500, clientY: 300, ...more }));
+    window.__ligmaSplit(true);
+    is([press("pointerdown"), window.__ligmaSplitTake()], [false, "focus"], "a press in the other half of a split");
+    press("pointercancel");
+    window.__ligmaSplit(false);
     [...spot.querySelectorAll("[role=menuitemradio]")].find((item) => item.textContent === "Pen").click();
     is(looks(), [null, "visible", "none"], "with Pen picked");
     spot.replaceChildren();
