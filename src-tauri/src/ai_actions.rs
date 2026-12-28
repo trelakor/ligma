@@ -2299,16 +2299,16 @@ const PAGE_JS: &str = r##"(() => {
       const bytes = await current.bytes;
       const reply = JSON.parse(await handOff("upscale", request({ scale: upscaleOptions.scale, quality: current.quality }, bytes), show, "", controller.signal));
       if (node.removed || upscaling !== current) throw "cancelled";
+      const beforeBytes = await before;
       const fills = fillsOf(node);
       if (fills[index]?.imageHash !== paint.imageHash) throw "failed";
-      const beforeBytes = await before;
       const hash = figma.createImage(Uint8Array.from(atob(reply.png), (char) => char.charCodeAt(0))).hash;
       const original = fills[index];
       const larger = { ...original, imageHash: hash, visible: true };
       // Tiles keep their size on the canvas
       if (original.scaleMode === "TILE") larger.scalingFactor = (original.scalingFactor ?? 1) * (size.width / reply.width);
       node.fills = [...fills.slice(0, index), { ...original, visible: false }, larger, ...fills.slice(index + 1)];
-      openCompare(current, fills, beforeBytes, reply.width, reply.height);
+      openCompare(current, [original, larger], beforeBytes, reply.width, reply.height);
       // Not needed again, as the bar closes after comparing
       current.bytes = null;
       shown = true;
@@ -2325,7 +2325,7 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   // The image as it was over the upscaled one, up to the divider
-  const openCompare = (current, fills, beforeBytes, width, height) => {
+  const openCompare = (current, images, beforeBytes, width, height) => {
     const layer = document.createElement("div");
     layer.setAttribute(UPSCALE, "compare");
     current.canvas.after(layer);
@@ -2339,7 +2339,7 @@ const PAGE_JS: &str = r##"(() => {
     handle.setAttribute("aria-label", "Compare before and after");
     handle.setAttribute("aria-valuemin", "0");
     handle.setAttribute("aria-valuemax", "100");
-    current.comparing = { fills, layer, frame, before, labels, line, handle, url, width, height, split: 1, drag: false, raf: 0 };
+    current.comparing = { images, layer, frame, before, labels, line, handle, url, width, height, split: 1, drag: false, raf: 0 };
     document.documentElement.setAttribute(UPSCALING, "comparing");
     // The divider sweeps in from the right to the middle, so it's seen
     const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -2399,8 +2399,12 @@ const PAGE_JS: &str = r##"(() => {
     if (!compare) return;
     const { figma, node } = current;
     if (!keep && !node.removed) {
+      // Only its image taken out again, as the rest may have changed since
+      const [original, larger] = compare.images;
+      const fills = fillsOf(node);
+      const at = fills.findIndex((fill) => fill.imageHash === larger.imageHash);
       try {
-        node.fills = compare.fills;
+        if (at >= 0) node.fills = fills.map((fill, i) => (i === at - 1 && fill.imageHash === original.imageHash ? { ...fill, visible: true } : fill)).filter((_, i) => i !== at);
       } catch {}
     }
     if (keep) {

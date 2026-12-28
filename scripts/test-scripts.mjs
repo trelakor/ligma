@@ -339,8 +339,14 @@ const FILE = () => {
     getNodeById: (id) => (nodes.get(id)?.removed === false ? nodes.get(id) : null),
     getNodeByIdAsync: async (id) => figma.getNodeById(id),
     createRectangle: () => add(shape("RECTANGLE")),
+    createNodeFromSvg() {
+      const frame = add(new Layer("FRAME", { children: [] }));
+      add(shape("VECTOR"), frame);
+      return frame;
+    },
     createVector: () => add(shape("VECTOR")),
-    createImage: () => ({ hash: "image" }),
+    createImage: () => ({ hash: `image ${made++}` }),
+    getImageByHash: () => ({ getSizeAsync: async () => ({ width: 40, height: 30 }), getBytesAsync: async () => file.layer("image").exportAsync() }),
     group(each, parent, at = parent.children.length) {
       const group = new Layer("GROUP", { children: [] });
       parent.insertChild(at, group);
@@ -356,12 +362,12 @@ const FILE = () => {
   });
   Object.defineProperty(figma, "currentPage", { get: () => page, set: (now) => (page = now) });
   Object.defineProperty(figma.viewport, "center", { value: { x: 0, y: 0 } });
-  window.__file = {
+  const file = (window.__file = {
     pages,
     steps,
     layer: (name, parent, more) => add(shape("RECTANGLE", { name, ...more }), parent),
     holder: (type, name, parent, data = {}) => add(new Layer(type, { name, data, children: [] }), parent),
-  };
+  });
 };
 
 // A page about as large as Figma's with a big file open
@@ -1625,6 +1631,44 @@ const FILE_CHECKS = async () => {
       cancel.click();
       is([layers[0].visible, group.children.length], [true, 2], `${name} cancelled`);
     }
+  });
+  // Figma's bar for an image, for Ligma's tools in it, and what Ligma sends
+  // back for each image handed to it
+  document.getElementById("spot").insertAdjacentHTML("beforeend", '<div data-secondary-toolbelt="true"><div><button><svg><path d="M0 0.5.5V15h6V9"/></svg><span>Crop</span></button></div></div>');
+  window.INITIAL_OPTIONS = { editing_file: { key: "test" }, plan_tier: "starter" };
+  let answer = () => {};
+  addEventListener("click", (event) => {
+    const [, kind, job] = /^ligma-(\w+)-(\d+)/.exec(event.target.download ?? "") ?? [];
+    if (!kind) return;
+    event.preventDefault();
+    setTimeout(() => answer(kind, Number(job)));
+  }, true);
+  const tool = async (attribute) => {
+    let found;
+    await until(() => (found = document.querySelector(`[${attribute}]:not([disabled])`)), `no ${attribute}`);
+    found.click();
+  };
+  const own = (hash, more) => ({ type: "IMAGE", imageHash: hash, scaleMode: "FILL", ...more });
+  const theirs = { type: "SOLID", color: { r: 0, g: 1, b: 0 }, opacity: 1 };
+  await check("an upscale not kept leaves what someone's done to the layer's fills meanwhile", async () => {
+    const node = file.layer("photo", undefined, { fills: [own("before")] });
+    figma.currentPage.selection = [node];
+    answer = (kind, job) => window.__ligmaJob.done(job, JSON.stringify({ png: btoa("png"), width: 80, height: 60 }));
+    await tool("data-ligma-upscale-image");
+    const go = async (text) => {
+      let found;
+      await until(() => (found = [...document.querySelectorAll('[data-ligma-upscale=""] button')].find((each) => !each.hidden && !each.disabled && each.textContent === text)), `no ${text}`);
+      found.click();
+    };
+    // Changed as the layer's read to compare with, and while it's compared
+    const { exportAsync } = node;
+    node.exportAsync = async () => (await wait(400), (node.fills = [...node.fills, theirs]), exportAsync.call(node));
+    await go("Upscale");
+    await until(() => document.querySelector('[data-ligma-upscale="compare"]'), "it's not upscaled");
+    is(node.fills.map(({ type }) => type), ["IMAGE", "IMAGE", "SOLID"], "its fills while compared");
+    node.fills = [...node.fills, theirs];
+    await go("Cancel");
+    is(node.fills, [own("before", { visible: true }), theirs, theirs], "its fills");
   });
   return checks;
 };
