@@ -12,7 +12,10 @@ on:
       - src-tauri/tests/visual/**
       - src-tauri/Cargo.toml
       - src-tauri/Cargo.lock
+      - src-tauri/src/modules.rs
       - scripts/test-renderer.mjs
+      - scripts/test-page.mjs
+      - scripts/test-images.mjs
       - .github/workflows/renderer.yml
   workflow_dispatch:
 
@@ -57,7 +60,8 @@ jobs:
             !src-tauri/target/visual/bin
 
   # The renderer's only on Windows, but shares modules with the rest of
-  # Ligma, which has to go on building for the others
+  # Ligma, which has to go on building for the others. The scripts it runs
+  # in Figma's page are checked on Linux, as there's an hour to spare there
   others:
     strategy:
       fail-fast: false
@@ -90,3 +94,10 @@ jobs:
           cache-on-failure: true
 
       - run: cargo check --manifest-path src-tauri/Cargo.toml --bin ligma
+
+      - if: runner.os == 'Linux' && !cancelled()
+        run: npm run test:page
+
+      # In the machine's Chrome
+      - if: runner.os == 'Linux' && !cancelled()
+        run: npm run test:images
