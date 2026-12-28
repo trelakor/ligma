@@ -2128,7 +2128,6 @@
   // ---------- The section under Figma's sliders ----------
 
   const PICKER = '[data-testid="paint-picker-v2-modal"]';
-  const LABEL = '[class*="image_settings_modal--colorAdjustLabel"]';
   const SLIDER = '[role="slider"], input[type="range"]';
   const LABELS = ["Exposure", "Shadows"];
   const visible = (node) => node.getClientRects().length > 0;
@@ -2141,9 +2140,6 @@
   const ours = (node) => !!node.closest("[data-ligma-color]");
   // Figma's seven sliders, as adjustments.rs finds them
   const figmaSliders = (picker) => {
-    const label = [...picker.querySelectorAll(LABEL)].find(visible);
-    const box = label && around(label, (node) => node.querySelectorAll(LABEL).length >= 7);
-    if (box) return box;
     for (const slider of picker.querySelectorAll(SLIDER)) {
       if (!ours(slider) && visible(slider)) {
         const box = around(slider, (node) => node.querySelectorAll(SLIDER).length >= 7);
@@ -2159,26 +2155,6 @@
     }
     return null;
   };
-  // Where Figma's first label and its slider sit, so ours line up with
-  // them: `{ left, column, right }` in pixels, or null if unsure
-  const measure = (box, section) => {
-    const label = [...box.querySelectorAll(LABEL)].find(visible);
-    if (!label) return null;
-    const row = label.getBoundingClientRect();
-    const middle = row.top + row.height / 2;
-    let track = [...box.querySelectorAll(SLIDER)].find((slider) => {
-      const rect = slider.getBoundingClientRect();
-      return rect.top <= middle && rect.bottom >= middle;
-    });
-    while (track && track !== box && track.getBoundingClientRect().width < 60) track = track.parentElement;
-    if (!track || track === box) return null;
-    const own = section.getBoundingClientRect();
-    const rect = track.getBoundingClientRect();
-    const sizes = { left: row.left - own.left, column: rect.left - row.left, right: own.right - rect.right };
-    const fits = sizes.left >= 0 && sizes.left <= 32 && sizes.column >= 48 && sizes.column <= 120 && sizes.right >= 0 && sizes.right <= 32;
-    return fits ? sizes : null;
-  };
-
   const S = "[data-ligma-color]";
   const style = document.createElement("style");
   style.textContent = `
@@ -3555,8 +3531,6 @@
     if (moved) box.after(ui.section);
     if (moved || ui.box !== box) {
       ui.box = box;
-      const sizes = measure(box, ui.section);
-      for (const name of ["left", "column", "right"]) ui.section.style.setProperty(`--${name}`, sizes ? `${sizes[name]}px` : "");
       ui.render();
     }
     ui.show();
