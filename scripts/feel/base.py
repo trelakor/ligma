@@ -1,6 +1,6 @@
 # Shared setup: the Figma tab over CDP, Ligma's window captured, and the
 # mapping from the tab's CSS px to captured px
-import os, time, json, numpy as np
+import os, time, numpy as np
 import cdp, cap, win
 
 # What the tests write goes to out/, next to them

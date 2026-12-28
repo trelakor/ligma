@@ -1,7 +1,7 @@
 # Lag of a moving canvas behind its input: the displayed shift, from phase
 # correlation of consecutive captured frames, against the input's own
 # cumulative shift, as time behind
-import numpy as np, cv2, bisect
+import numpy as np, cv2
 
 def shifts(frames, name):
     # cumulative (dx, dy) of region `name` per frame, in its sample px

@@ -4,7 +4,7 @@
 # Adds an empty element and takes it out, a few times, fails should that take
 # in much more than the element, and says which rules of Ligma's took longest.
 # Changes nothing in the file
-import collections, json, sys, time
+import collections, sys, time
 import cdp
 
 TIMES = 6

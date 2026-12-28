@@ -18,7 +18,6 @@ def after(t_end, ms=2500):
     if len(fs) < 2: return None
     final = fs[-1][1]
     changes = [t - t_end for (t, a), (_, b) in zip(fs, fs[1:]) if np.abs(b - a).mean() > 0.3]
-    first = fs[0][1]
     # the most any frame after the input ends is off the final one, where
     # what's still drawn shows
     off = max(float(np.abs(a - final).mean()) for _, a in fs)

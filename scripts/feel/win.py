@@ -28,5 +28,3 @@ def main_hwnd():
 def rect(h):
     r = W.RECT(); u.GetWindowRect(h, ctypes.byref(r)); return r.left, r.top, r.right, r.bottom
 
-def foreground_is(h):
-    return u.GetForegroundWindow() == h

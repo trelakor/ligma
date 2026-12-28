@@ -38,9 +38,6 @@ class Page:
             e.wait(30)
             return box
 
-    def fire(self, method, params=None):
-        self.send(method, params, wait=False)
-
     def eval(self, body, wait=True):
         r = self.send("Runtime.evaluate", {"expression": f"(async () => {{{body}}})()", "awaitPromise": True, "returnByValue": True}, wait)
         if not wait: return None

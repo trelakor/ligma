@@ -1051,7 +1051,7 @@ const SCENES = {
   // What shares an edge meets without a line of what's under it, which
   // `seams.rs` looks for at many zooms
   async seams() {
-    const dark = solid(0.12, 0.13, 0.18), p = figma.currentPage;
+    const dark = solid(0.12, 0.13, 0.18);
     await cells({
       "rows that touch": (x, y, p) => { for (let i = 0; i < 12; i++) rect(p, x, y + i * 10, 140, 10, dark); },
       "columns at fractions": (x, y, p) => { for (let i = 0; i < 12; i++) rect(p, x + (i * 140) / 12, y, 140 / 12, 120, dark); },

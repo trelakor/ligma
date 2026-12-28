@@ -1,7 +1,7 @@
 # Shader fills picked from Figma's fill picker, one after another, on the
 # light page's paint rect: how soon each shows on hover and on click, and
 # whether the rect ever shows blank on the way
-import time, json, sys, numpy as np, cv2
+import time, json, sys, cv2
 import base, scene, ui, cap
 label = sys.argv[1]
 names = sys.argv[2].split(",") if len(sys.argv) > 2 else ["Mesh gradient", "Nebula", "Water caustic", "Moving gradient"]

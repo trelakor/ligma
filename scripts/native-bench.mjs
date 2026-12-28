@@ -112,7 +112,6 @@ const presents = (lines) => {
   const long = [];
   let held = 0;
   let late = 0;
-  let notAhead = 0;
   const slow = [];
   let images = 0;
   let imageMb = 0;
@@ -133,7 +132,6 @@ const presents = (lines) => {
     }
     if (line.includes("holes=true") || line.includes("present held")) held++;
     if (line.includes("shown late:")) late++;
-    if (line.includes("present not ahead")) notAhead++;
     const tile = line.match(/ vello tiles px=\S+ at \S+ \S+ exact=\S+ rendered=([\d.]+)ms/);
     if (tile) tiles.push(Number(tile[1]));
     const pass = line.match(/slow render pass (\d+)ms/);
@@ -142,7 +140,7 @@ const presents = (lines) => {
     const mb = line.match(/images (\d+) MB/);
     if (mb) imageMb = Number(mb[1]);
   }
-  return { shown, sent, long, held, late, notAhead, slow, images, imageMb, tiles };
+  return { shown, sent, long, held, late, slow, images, imageMb, tiles };
 };
 
 const percentile = (sorted, p) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))] : 0);
