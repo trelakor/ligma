@@ -2139,6 +2139,11 @@ impl Tree {
                 return;
             }
         }
+        // Past what numbers hold nothing's drawn, and all there is would
+        // have no end, with no level to zoom out to that shows it
+        if !bounds.is_finite() {
+            return;
+        }
         let shared = regrouping.shared.get_or_insert_with(|| Clips::of(clips)).clone();
         out.push(TreeUnit {
             key: self.key_of(id, &at, clips) as usize,
@@ -5132,5 +5137,28 @@ mod tests {
         assert_eq!(new.len(), 1);
         assert!(![moved, clipped].contains(&new[0]));
         assert_eq!(tree.roots, [clipped, new[0]]);
+    }
+
+    /// What's placed nowhere, in groups that are split, is in no unit, and
+    /// the rest is where it was
+    #[test]
+    fn placed_nowhere() {
+        let mut tree = Tree::new(Schema::bundled());
+        SPLIT_AT.set(2);
+        let mut put = |id, node| tree.forest.nodes.insert(id, Arc::new(Node { id, ..node }));
+        for id in [8, 9] {
+            put(id, Node { op: Op::FillGlyphs, paint_size: Some([10.0, 10.0]), ..Node::default() });
+        }
+        put(2, Node { op: Op::Group, children: [8, 9].into(), ..Node::default() });
+        let placed = |child, at| Node { op: Op::StaticTransformBinding, child: Some(child), transform: Some(at), ..Node::default() };
+        put(3, placed(2, [f32::NAN, 0.0, 0.0, 0.0, 1.0, 0.0]));
+        put(4, placed(2, [1.0, 0.0, f32::INFINITY, 0.0, 1.0, 0.0]));
+        put(5, placed(2, [1e30, 0.0, 0.0, 0.0, 1e30, 0.0]));
+        put(6, placed(5, [1e30, 0.0, 0.0, 0.0, 1e30, 0.0]));
+        put(7, placed(2, [1.0, 0.0, 50.0, 0.0, 1.0, 0.0]));
+        tree.roots = vec![3, 4, 6, 7];
+        let units = tree.units();
+        let at: Vec<Rect> = units.iter().map(|unit| unit.bounds).collect();
+        assert_eq!(at, [Rect::from_xywh(40.0, -10.0, 30.0, 30.0); 2]);
     }
 }
