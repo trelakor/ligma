@@ -38,6 +38,8 @@ The Windows installer is one click: it installs over any earlier version and ope
 
 `cargo test --manifest-path src-tauri/Cargo.toml --bin ligma -- --skip visual` runs the unit tests, without the renderer's pictures. What runs in Figma's page and what the renderer draws have tests of their own, below. Run those of what you changed:
 
+On Windows a few of them go through tabs, windows and splits at random, in a hidden window with made-up pages in place of Figma's, and check after each step that everything's where it should be and nothing's left over. After a change to `tabs.rs`, `split.rs` or `run.rs` in `native_renderer/`, go on for a minute with `cargo test --manifest-path src-tauri/Cargo.toml --bin ligma -- tabs::shuffled --include-ignored`. What fails is said with its seed and the shortest steps that still do, and `LIGMA_SHUFFLED` takes either to run again, see `src-tauri/src/tabs/shuffled.rs`
+
 | Changed | Run |
 | --- | --- |
 | `src-tauri/src/native_renderer/`, `src-tauri/vendor/vello*` | `npm run test:renderer` |

@@ -1148,6 +1148,13 @@ fn all(seeds: impl Iterator<Item = u64> + Send, count: usize, jobs: usize, most:
     wrong.into_inner().unwrap()
 }
 
+/// Some of everything, each time the same
+#[test]
+fn a_few() {
+    let wrong = all([3, 16, 18, 21].into_iter(), 12, 3, Duration::from_secs(60), false);
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
 /// Held by those of `once!` that run, three at once
 static THREE: [Mutex<()>; 3] = [const { Mutex::new(()) }; 3];
 
