@@ -203,6 +203,14 @@ const PAGE_JS: &str = r##"(() => {
     return around.get(id);
   };
 
+  const isOpen = (node) => {
+    try {
+      return !!node.expanded;
+    } catch {
+      return false;
+    }
+  };
+
   // What each row was last drawn for: `{ node, caret, key }`, `key` all
   // that how it looks comes from but for where its parts are
   const drawn = new WeakMap();
@@ -292,7 +300,7 @@ const PAGE_JS: &str = r##"(() => {
         if (node) {
           frames = framesAround(node);
           own = FRAMES.has(node.type) ? colorOf(node) : null;
-          expanded = row.matches(NEWER_ROW) ? !!caret && !!node.expanded : /object_row--expanded--/.test(row.className);
+          expanded = row.matches(NEWER_ROW) ? !!caret && isOpen(node) : /object_row--expanded--/.test(row.className);
         }
       } catch {
         // Deleted since

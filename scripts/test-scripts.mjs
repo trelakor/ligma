@@ -843,6 +843,14 @@ const ACTIONS = () => {
         panel.style.display = "";
         panel.children[2].firstElementChild.className = "layer_row--box--a";
       },
+      // Returns whether the row's still colored
+      "whether a frame's open can't be read": () => {
+        const row = panel.querySelector('[data-testid="layer-row-with-children"]');
+        const id = row.querySelector("[data-testid$=-layers-panel-row]").dataset.testid.replace("-layers-panel-row", "");
+        Object.defineProperty(window.__nodes.get(id), "expanded", { get() { throw new Error("not now"); } });
+        row.querySelector("button").className = "again";
+        return () => row.hasAttribute("data-ligma-frame-color");
+      },
       "a frame's added": () => {
         const [id, depth] = ["99:1", 0];
         new Layer(id, "FRAME", figma.currentPage);
@@ -853,12 +861,12 @@ const ACTIONS = () => {
     for (const [name, change] of Object.entries(changes)) {
       // Past the second for which how many frames there are is kept
       await new Promise((resolve) => setTimeout(resolve, 1300));
-      await change();
+      const colored = await change();
       await settle();
       const now = looks();
       window.__ligmaFrameColors(JSON.parse(localStorage.getItem("ligma-frame-colors")) ?? { on: true, tint: true, palette: "rainbow", rev: 2 });
       await settle();
-      if (now !== looks() || !now.includes("oklch")) wrong.push(name);
+      if (now !== looks() || !now.includes("oklch") || (typeof colored === "function" && !colored())) wrong.push(name);
     }
     return wrong;
   };
