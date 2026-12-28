@@ -2751,11 +2751,6 @@ pub struct Kept {
 impl Kept {
     /// Neither kept nor drawn again
     pub const NOT: Kept = Kept { id: 0, again: false, view: IDENTITY, one_off: false, parts: [[0; 4]; 8] };
-
-    /// Kept as `id`, its corner put at (`x`, `y`) in the target
-    pub fn at(id: u64, again: bool, x: f32, y: f32) -> Kept {
-        Kept { id, again, view: [1.0, 0.0, 0.0, 1.0, x, y], one_off: false, parts: [[0; 4]; 8] }
-    }
 }
 
 /// Dev tools: layers and clips encoded, by the line that made them

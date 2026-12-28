@@ -1370,21 +1370,6 @@ struct Chunked {
     blurry: bool,
 }
 
-/// A scene Vello keeps on the GPU
-struct KeptScene {
-    id: u64,
-    /// The zoom, as bits, and its corner and size in device pixels
-    px: u32,
-    left: i32,
-    top: i32,
-    width: i32,
-    height: i32,
-    /// When it was built
-    built: Instant,
-    /// The page's color, if it's drawn over that
-    under: Option<Color4f>,
-}
-
 /// Longest an image that couldn't be had waits to be asked for again
 const FAILED_MOST: Duration = Duration::from_secs(30);
 
@@ -1413,15 +1398,6 @@ const UNSEEN_MOST: Duration = Duration::from_secs(10);
 /// How long what comes out of view can be more of a page that's opening,
 /// which others' edits may keep from ever being still
 const OPENING_MOST: Duration = Duration::from_secs(30);
-
-/// What changes in a kept scene other than edits, images coming in and the
-/// like, builds it again no sooner than this after it was built, as they
-/// come many at once
-const KEPT_CHANGES: Duration = Duration::from_millis(100);
-
-/// How far past the view a kept scene reaches on each side, of the view's
-/// size, so a pan stays in it a while
-const KEPT_MARGIN: f32 = 0.25;
 
 /// A view drawn a part at a time: its corner and zoom, its phase and as of
 /// which edit
@@ -2615,15 +2591,6 @@ pub struct Painter {
     may_cut: bool,
     cut: bool,
     filling: bool,
-    /// The scene Vello keeps on the GPU, drawn again for each view inside
-    /// it at its zoom
-    scene_kept: Option<KeptScene>,
-    /// Something in the kept scene changed since it was built
-    kept_stale: bool,
-    /// What the last scene kept was kept as
-    kept_serial: u64,
-    /// The kept scene last drawn and where
-    kept_drawn: Option<(u64, (i32, i32, u32))>,
     /// When an image last came in
     image_came_at: Instant,
     /// Whether it's been a while since any did, when the levels ahead began
@@ -3055,10 +3022,6 @@ impl Painter {
             may_cut: false,
             cut: false,
             filling: false,
-            scene_kept: None,
-            kept_stale: false,
-            kept_serial: 0,
-            kept_drawn: None,
             image_came_at: Instant::now(),
             levels_begun: false,
             far_redrawn: Instant::now(),
@@ -3945,14 +3908,6 @@ impl Painter {
         // While the zoom changes, Figma changes what it shows of some nodes
         // each frame, which isn't an edit to keep up with exactly
         let settle = SETTLE.saturating_sub(self.zoom.1.elapsed());
-        // Dev tools: Vello draws the view from the scene it keeps, edits and
-        // all, so one way of drawing shows what's there. Each frame draws it
-        // all again, which takes the GPU longer than tiles do for now
-        if self.vello_ready() && self.tree.is_some() && settle.is_zero() && super::switched!("LIGMA_NATIVE_VELLO_KEPT") {
-            if let Some(next) = self.fill_kept(px, (ox, oy, width, height)) {
-                return next;
-            }
-        }
         if editing.is_zero() {
             self.drop_strata();
             self.changing.clear();
@@ -4375,7 +4330,7 @@ impl Painter {
         let started = Instant::now();
         let reach = Rect::from_xywh(ox as f32 / px, oy as f32 / px, width as f32 / px, height as f32 / px);
         self.settle_shown();
-        match self.vello_render(ox, oy, phase, width, height, px, reach, None, true, None) {
+        match self.vello_render(ox, oy, phase, width, height, px, reach, None, true) {
             Ok((tex, counts, stats, _)) => {
                 let fence = self.gpu.signal();
                 let renders = self.vello.as_ref().map_or(0, |vello| vello.renders);
@@ -4428,7 +4383,7 @@ impl Painter {
         for _ in 0..8 {
             // Each as fine as fits, whatever was drawn before it
             self.finest = true;
-            let rendered = self.vello_render(ox + x, oy + y, phase, w, h, px, reach, None, false, None);
+            let rendered = self.vello_render(ox + x, oy + y, phase, w, h, px, reach, None, false);
             self.finest = false;
             let (out, counts) = match rendered {
                 Ok((out, counts, ..)) => (out, counts),
@@ -4506,97 +4461,6 @@ impl Painter {
         }
         self.dirty = true;
         Some(Some(Duration::ZERO))
-    }
-
-    fn fill_kept(&mut self, px: f32, (ox, oy, width, height): (i32, i32, i32, i32)) -> Option<Option<Duration>> {
-        let _span = super::span::span("fill kept");
-        let pxb = px.to_bits();
-        let at = (ox, oy, pxb);
-        let inside = self.scene_kept.as_ref().filter(|kept| kept.px == pxb && (!self.kept_stale || (kept.built.elapsed() < KEPT_CHANGES && self.since_edit() >= EDITING)) && ox >= kept.left && oy >= kept.top && ox + width <= kept.left + kept.width && oy + height <= kept.top + kept.height);
-        if inside.is_some_and(|kept| self.kept_drawn == Some((kept.id, at))) {
-            // Built again once it's been kept a while
-            return Some(self.kept_stale.then(|| KEPT_CHANGES.saturating_sub(self.scene_kept.as_ref().map_or(Duration::ZERO, |kept| kept.built.elapsed()))));
-        }
-        let started = Instant::now();
-        let inside = inside.map(|kept| (kept.id, kept.left, kept.top, kept.under));
-        // A kept scene used though out of date leaves what changed since out.
-        // The whole view stays out of date there till this one's handed
-        // over in its place
-        let behind = match (inside.is_some() && self.kept_stale, self.whole.as_ref()) {
-            (true, Some(whole)) => whole.patch.clone(),
-            _ => Vec::new(),
-        };
-        let drawn = match inside {
-            Some(kept) => {
-                let (id, x, y, under) = (kept.0, kept.1 - ox, kept.2 - oy, kept.3);
-                self.vello_again(id, x, y, width, height, under)
-            }
-            None => {
-                let why = match &self.scene_kept {
-                    None => "none",
-                    Some(kept) if kept.px != pxb => "zoom",
-                    Some(_) if self.kept_stale => "changed",
-                    Some(_) => "outside",
-                };
-                trace(|| format!("  kept vello built again: {why}"));
-                self.scene_kept = None;
-                self.kept_stale = false;
-                let (mx, my) = ((width as f32 * KEPT_MARGIN) as i32, (height as f32 * KEPT_MARGIN) as i32);
-                let (left, top, w, h) = (ox - mx, oy - my, width + 2 * mx, height + 2 * my);
-                let reach = Rect::from_xywh(left as f32 / px, top as f32 / px, w as f32 / px, h as f32 / px);
-                self.kept_serial += 1;
-                let id = self.kept_serial;
-                let kept = super::vello::Kept::at(id, false, (left - ox) as f32, (top - oy) as f32);
-                self.settle_unchecked();
-                let under = self.page_under(self.units.iter().filter(|unit| Rect::intersects2(&unit.bounds, &reach)));
-                let drawn = self.vello_render(left, top, (0.0, 0.0), w, h, px, reach, None, true, Some((kept, width, height))).map(|(tex, counts, stats, _)| (tex, counts, stats));
-                if drawn.is_ok() {
-                    self.scene_kept = Some(KeptScene { id, px: pxb, left, top, width: w, height: h, built: Instant::now(), under });
-                }
-                drawn
-            }
-        };
-        match drawn {
-            Ok((tex, counts, stats)) => {
-                let fence = self.gpu.signal();
-                let renders = self.vello.as_ref().map_or(0, |vello| vello.renders);
-                self.kept_drawn = self.scene_kept.as_ref().map(|kept| (kept.id, at));
-                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, at, renders, started, stats, rough: false, patch: behind, blurry: false, seq: self.seq });
-                if let Some(last) = last {
-                    self.settle(last);
-                }
-                self.drew = true;
-                Some(Some(Duration::ZERO))
-            }
-            // What was kept is gone: built again next frame
-            Err(why) if inside.is_some() => {
-                trace(|| format!("  kept vello px={px:.3} again can't: {why}"));
-                self.scene_kept = None;
-                Some(Some(Duration::ZERO))
-            }
-            Err(why) => {
-                trace(|| format!("  kept vello px={px:.3} can't: {why}"));
-                self.scene_kept = None;
-                None
-            }
-        }
-    }
-
-    /// The scene Vello keeps as `id` drawn again, its corner at (`x`, `y`)
-    /// in a `w` by `h` view
-    fn vello_again(&mut self, id: u64, x: i32, y: i32, w: i32, h: i32, under: Option<Color4f>) -> Result<(Arc<Tex>, Counts, String), String> {
-        let _span = super::span::span("vello again");
-        let started = Instant::now();
-        let Some(mut vello) = self.vello.take() else { return Err("no Vello".into()) };
-        let mut plan = super::vello::Plan::new();
-        plan.under = under;
-        let kept = super::vello::Kept::at(id, true, x as f32, y as f32);
-        let rendered = vello.render(&self.gpu.device, &self.gpu.queue, &vello::Scene::new(), w, h, 0, &[], &plan, kept);
-        self.vello = Some(vello);
-        let out = rendered?;
-        let cpu = started.elapsed();
-        let tex = self.vello_copy(&out, w, h)?;
-        Ok((tex, Counts::default(), format!("{w}x{h} again at {x},{y} cpu={:.2}ms copied={:.2}ms", cpu.as_secs_f64() * 1000.0, started.elapsed().as_secs_f64() * 1000.0)))
     }
 
     /// What Vello drew into `out`, premultiplied, copied into a texture
@@ -5118,7 +4982,7 @@ impl Painter {
             self.part_of = had.iter().flatten().filter(|(_, coarse)| !coarse.finer(now)).fold((0, 0), |most, (_, coarse)| (most.0.max(coarse.took.0), most.1.max(coarse.took.1)));
         }
         self.pipelined = true;
-        let rendered = self.vello_render(left, top, (0.0, 0.0), w, h, px, reach, budget, false, None);
+        let rendered = self.vello_render(left, top, (0.0, 0.0), w, h, px, reach, budget, false);
         (self.pipelined, self.part, self.part_of) = (false, None, (0, 0));
         let drawn = rendered.and_then(|(out, counts, stats, rough)| {
             // With nothing standing in, it's as drawing them exactly would
@@ -5223,7 +5087,7 @@ impl Painter {
         let reach = Rect::from_xywh(left as f32 / px, top as f32 / px, part.width() as f32 / px, part.height() as f32 / px);
         self.settle_unchecked();
         self.pipelined = true;
-        let rendered = self.vello_render(left, top, (0.0, 0.0), part.width(), part.height(), px, reach, None, false, None);
+        let rendered = self.vello_render(left, top, (0.0, 0.0), part.width(), part.height(), px, reach, None, false);
         self.pipelined = false;
         let again = finer.is_some().then_some(part);
         let drawn = rendered.and_then(|(out, _, stats, _)| {
@@ -5368,7 +5232,7 @@ impl Painter {
         self.settle_tiles();
         let px = keys[0].px();
         let reach = Rect::from_xywh(left as f32 / px, top as f32 / px, w as f32 / px, h as f32 / px);
-        let Ok((out, ..)) = self.vello_render(left, top, (0.0, 0.0), w, h, px, reach, None, false, None) else { return };
+        let Ok((out, ..)) = self.vello_render(left, top, (0.0, 0.0), w, h, px, reach, None, false) else { return };
         let Ok(again) = self.vello_copy(&out, w, h) else { return };
         let fresh = self.read_tex(&again);
         self.retire(again);
@@ -5807,13 +5671,11 @@ impl Painter {
                     self.vello_too_big = Some(Instant::now());
                 }
                 self.retire(last.layer.tex);
-                self.kept_drawn = None;
                 self.dirty = true;
             }
             Err(why) => {
                 trace(|| format!("  whole vello can't check: {why}"));
                 self.retire(last.layer.tex);
-                self.kept_drawn = None;
                 self.dirty = true;
             }
         }
@@ -5863,7 +5725,7 @@ impl Painter {
 
     fn vello_view_once(&mut self, left: i32, top: i32, w: i32, h: i32, px: f32, reach: Rect, budget: Option<Duration>) -> Result<(Arc<Tex>, Counts, String, bool), String> {
         let _span = super::span::span("vello view once");
-        self.vello_render(left, top, (0.0, 0.0), w, h, px, reach, budget, true, None)
+        self.vello_render(left, top, (0.0, 0.0), w, h, px, reach, budget, true)
     }
 
     /// Which views take about as much room as one `w` by `h` at `px`
@@ -5888,7 +5750,7 @@ impl Painter {
     /// drawing the view, which on big files takes seconds. Finer again once
     /// they'd fit with room to spare
     #[allow(clippy::too_many_arguments)]
-    fn vello_render(&mut self, left: i32, top: i32, phase: (f32, f32), w: i32, h: i32, px: f32, reach: Rect, budget: Option<Duration>, copy: bool, kept: Option<(super::vello::Kept, i32, i32)>) -> Result<(Arc<Tex>, Counts, String, bool), String> {
+    fn vello_render(&mut self, left: i32, top: i32, phase: (f32, f32), w: i32, h: i32, px: f32, reach: Rect, budget: Option<Duration>, copy: bool) -> Result<(Arc<Tex>, Counts, String, bool), String> {
         // Vello's renders are checked in order, so tiles drawn before are
         // checked first
         if !self.pipelined {
@@ -5899,7 +5761,7 @@ impl Painter {
         loop {
             #[cfg(test)]
             DRAWN_IN_TEST[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            match self.vello_render_at(left, top, phase, w, h, px, reach, budget, copy, kept) {
+            match self.vello_render_at(left, top, phase, w, h, px, reach, budget, copy) {
                 // For it to be split up
                 Err(why) if past_atlas(&why) && self.finest && w.max(h) > FINEST_PART => return Err(why),
                 Err(why) if past_atlas(&why) && self.image_coarser < COARSEST_IMAGES => {
@@ -5937,7 +5799,7 @@ impl Painter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn vello_render_at(&mut self, left: i32, top: i32, phase: (f32, f32), w: i32, h: i32, px: f32, reach: Rect, budget: Option<Duration>, copy: bool, kept: Option<(super::vello::Kept, i32, i32)>) -> Result<(Arc<Tex>, Counts, String, bool), String> {
+    fn vello_render_at(&mut self, left: i32, top: i32, phase: (f32, f32), w: i32, h: i32, px: f32, reach: Rect, budget: Option<Duration>, copy: bool) -> Result<(Arc<Tex>, Counts, String, bool), String> {
         let _span = super::span::span("vello render at");
         #[cfg(test)]
         std::thread::sleep(Duration::from_millis(VELLO_PACE.load(std::sync::atomic::Ordering::Relaxed)) / 2);
@@ -6319,8 +6181,6 @@ impl Painter {
             let e = scene.encoding();
             (size(&e.path_tags[..]) + size(&e.path_data[..]) + size(&e.draw_tags[..]) + size(&e.draw_data[..]) + size(&e.transforms[..]) + size(&e.styles[..])) as f64 / 1048576.0
         };
-        // A scene kept is drawn into a target of the view's size
-        let (kept, tw, th) = kept.unwrap_or((super::vello::Kept::NOT, w, h));
         // Tiles further out than the coarse level take several times what
         // the view does, all there is drawn small
         let patched = part.is_some();
@@ -6328,12 +6188,12 @@ impl Painter {
         for (at, part) in parts.iter_mut().zip(part.iter().flat_map(|(parts, _)| parts)) {
             *at = [part.left, part.top, part.right, part.bottom].map(|at| (at / PART) as u8);
         }
-        let kept = super::vello::Kept { one_off: px < coarse(self.zoom.0), parts, ..kept };
+        let kept = super::vello::Kept { one_off: px < coarse(self.zoom.0), parts, ..super::vello::Kept::NOT };
         #[cfg(test)]
         for (count, more) in WORK.iter().zip([made_count, units, (w * h) as usize]) {
             count.fetch_add(more, std::sync::atomic::Ordering::Relaxed);
         }
-        let rendered = vello.render(&self.gpu.device, &self.gpu.queue, &scene, tw, th, used_pages, &pictures, &plan, kept);
+        let rendered = vello.render(&self.gpu.device, &self.gpu.queue, &scene, w, h, used_pages, &pictures, &plan, kept);
         // Coarse tiles under the view draw most of the file, small
         let near_zoom = (px.max(1e-6) / self.zoom.0.max(1e-6)).log2().abs() < 1.0;
         let seen = self.view.as_ref().map(|view| Rect::from_xywh(view.x as f32, view.y as f32, view.w as f32, view.h as f32)).filter(|_| near_zoom);
@@ -6359,7 +6219,7 @@ impl Painter {
         let vello_took = started.elapsed() - encoded;
         // What Vello drew, unpremultiplied, copied into a texture of the
         // kind the present thread shows
-        let tex = if !copy { out } else { self.vello_copy(&out, tw, th)? };
+        let tex = if !copy { out } else { self.vello_copy(&out, w, h)? };
         let asked_span = super::span::span("units asked");
         for (unit, bounds, kept, drawn) in &asked {
             let (unit, bounds) = (*unit, *bounds);
@@ -7188,7 +7048,7 @@ impl Painter {
                 for &(index, from, to) in &todo {
                     self.only = Some((from, to));
                     self.blur_view = Some(vello::kurbo::Rect::new(0.0, 0.0, width as f64, height as f64));
-                    let rendered = self.vello_render(ox, oy, phase, width, height, px, reach.with_outset((2.0 / px, 2.0 / px)), None, false, None);
+                    let rendered = self.vello_render(ox, oy, phase, width, height, px, reach.with_outset((2.0 / px, 2.0 / px)), None, false);
                     self.blur_view = None;
                     sent = rendered.is_ok() && self.vello.as_mut().is_some_and(|vello| vello.keep(index, &self.gpu.device, width, height).is_ok());
                     if !sent {
@@ -7218,7 +7078,7 @@ impl Painter {
                 let mut done = false;
                 for _ in 0..8 {
                     self.blur_view = Some(vello::kurbo::Rect::new(0.0, 0.0, width as f64, height as f64));
-                    let rendered = self.vello_render(ox, oy, phase, width, height, px, reach.with_outset((2.0 / px, 2.0 / px)), None, false, None);
+                    let rendered = self.vello_render(ox, oy, phase, width, height, px, reach.with_outset((2.0 / px, 2.0 / px)), None, false);
                     self.blur_view = None;
                     if rendered.is_err() {
                         break;
@@ -7393,7 +7253,7 @@ impl Painter {
                 // Blurs are drawn from all of the whole view, the same for
                 // each patch, so drawn once
                 self.blur_view = Some(vello::kurbo::Rect::new(-rect.left as f64, -rect.top as f64, (width - rect.left) as f64, (height - rect.top) as f64));
-                let rendered = self.vello_render(x + rect.left, y + rect.top, phase, rect.width(), rect.height(), px, reach, None, false, None);
+                let rendered = self.vello_render(x + rect.left, y + rect.top, phase, rect.width(), rect.height(), px, reach, None, false);
                 self.blur_view = None;
                 let Ok((out, _, made, _)) = rendered else {
                     break;
@@ -7631,8 +7491,6 @@ impl Painter {
         if let Some(chunked) = self.chunked.take() {
             self.retire(chunked.tex);
         }
-        self.scene_kept = None;
-        self.kept_drawn = None;
         self.finer = Finer::default();
         self.fragments.clear();
         self.between.clear();
@@ -10671,13 +10529,6 @@ impl Painter {
             let inside: Vec<Rect> = over(&unchecked.layer).collect();
             unchecked.patch.extend(inside);
         }
-        if let Some(kept) = &self.scene_kept {
-            let px = f32::from_bits(kept.px);
-            let area = Rect::from_xywh(kept.left as f32 / px, kept.top as f32 / px, kept.width as f32 / px, kept.height as f32 / px);
-            if areas.iter().any(|other| Rect::intersects2(&area, other)) {
-                self.kept_stale = true;
-            }
-        }
     }
 
     /// Notes in `regrouped` and `regroups` the units just made split from
@@ -12425,7 +12276,7 @@ impl Painter {
         // Again where it ran out of room in Vello's buffers, which then
         // have more
         for _ in 0..8 {
-            let (tex, ..) = self.vello_render(left, top, phase, width as i32, height as i32, px, bounds, None, true, None).ok()?;
+            let (tex, ..) = self.vello_render(left, top, phase, width as i32, height as i32, px, bounds, None, true).ok()?;
             let short = self.vello.as_mut()?.check(usize::MAX).ok()?;
             if short.is_none() {
                 drawn = Some(tex);
