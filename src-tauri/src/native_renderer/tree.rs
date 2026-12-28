@@ -4451,7 +4451,7 @@ impl<'a> Drawer<'a> {
         let shaped = glass_shaped(node);
         self.phase.filter(|_| self.patterns == 0 && (!shaped || self.lens.is_some()))?;
         if shaped {
-            self.approximate("glass");
+            self.counts.approximate += 1;
         }
         let look = GlassLook::of(node);
         let effect = self.kit.glass(Some(look.even() && look.smoothings[0] <= 0.0), true)?.clone();

@@ -2,7 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
-use super::super::NO_SLICE;
+use super::super::pace::HELD_TO;
 use super::open;
 use super::stage::Look;
 
@@ -34,16 +34,16 @@ fn by_skia() {
     as_shown(false);
 }
 
-/// However long each tile of it takes
+/// However little of each tile is drawn at once
 #[test]
 fn off_screen_at_once() {
     open(SCENE, false, |open| {
         open.stage.forget();
         open.start(Look::new(0.0, 0.0, 0.487, (400, 351))).still();
         let bounds = skia_safe::Rect::from_wh(700.0, 700.0);
-        NO_SLICE.store(true, Ordering::Relaxed);
+        HELD_TO.store(1, Ordering::Relaxed);
         let slow = open.stage.sample(bounds, 300);
-        NO_SLICE.store(false, Ordering::Relaxed);
+        HELD_TO.store(0, Ordering::Relaxed);
         // Lets go of the tiles it's from
         let (_, _) = open.stage.redrawn();
         let quick = open.stage.sample(bounds, 300);

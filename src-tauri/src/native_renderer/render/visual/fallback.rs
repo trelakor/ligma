@@ -4,19 +4,29 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use super::super::{EXACT_DRAWN, LAST_EXACT, PASSES, SLICES};
+use super::super::super::span::PASSES;
+use super::super::{EXACT_DRAWN, LAST_EXACT, SLICES};
 use super::bursts::{Cards, GRAY};
+use super::cpu::a_ms;
 use super::open;
 use super::stage::{Look, Stage};
 
-/// What passes took in ms: how many, the middle one, the slowest of 10 and
-/// the slowest
+/// What passes took since asked before: how many, then in ms the middle one,
+/// the slowest of 10 and the slowest, the same of the processor's time alone,
+/// as others may have it meanwhile, and what that one did most
 fn passes() -> String {
-    let mut took = std::mem::take(&mut *PASSES.lock().unwrap());
-    took.retain(|ms| *ms > 0.2);
-    took.sort_by(f64::total_cmp);
-    let at = |part: f64| took.get(((took.len() as f64 * part) as usize).min(took.len().saturating_sub(1))).copied().unwrap_or(0.0);
-    format!("{} passes, {:.1} {:.1} {:.1} ms", took.len(), at(0.5), at(0.9), at(1.0))
+    let took = PASSES.lock().unwrap().replace(Vec::new()).unwrap_or_default();
+    let took: Vec<_> = took.into_iter().filter(|pass| pass.thread == "native-render" && pass.took > Duration::from_micros(200)).collect();
+    let ran = |cycles: u64| cycles as f64 / a_ms();
+    let sorted = |mut ms: Vec<f64>| {
+        ms.sort_by(f64::total_cmp);
+        let at = |part: f64| ms.get(((ms.len() as f64 * part) as usize).min(ms.len().saturating_sub(1))).copied().unwrap_or(0.0);
+        format!("{:.1} {:.1} {:.1} ms", at(0.5), at(0.9), at(1.0))
+    };
+    let slowest = took.iter().max_by_key(|pass| pass.cycles.iter().sum::<u64>());
+    let most = slowest.and_then(|pass| pass.steps.iter().zip(&pass.cycles).max_by_key(|(_, cycles)| **cycles)).map(|((step, _), cycles)| format!("{step} {:.1}", ran(*cycles)));
+    let (clock, own) = (took.iter().map(|pass| pass.took.as_secs_f64() * 1000.0).collect(), took.iter().map(|pass| ran(pass.cycles.iter().sum())).collect());
+    format!("{} passes, {}, its own {}, most in {}", took.len(), sorted(clock), sorted(own), most.unwrap_or_default())
 }
 
 /// The view moves `count` times, as often as a screen shows

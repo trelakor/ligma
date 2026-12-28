@@ -11,10 +11,17 @@ pub const LONGEST: Duration = Duration::from_millis(30);
 pub const SLICES: usize = 16;
 /// How many of the last to go by
 const LAST: usize = 16;
+/// How many parts to begin with, not knowing yet how long they take
+pub const FIRST: usize = 128;
+/// As good as all there are
+pub const ALL: usize = 1 << 14;
 
-#[derive(Default)]
+/// Has tests draw this many at once, whatever they take, if not 0
+#[cfg(test)]
+pub static HELD_TO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub struct Pace {
-    /// How many pictures one's drawn of at most
+    /// How many parts of pictures one's drawn of at most
     most: Option<usize>,
     /// How many each of the last was of, and what it took till it was drawn
     last: VecDeque<(f64, f64)>,
@@ -22,13 +29,28 @@ pub struct Pace {
     each: Option<f64>,
 }
 
+impl Default for Pace {
+    fn default() -> Pace {
+        Pace { most: Some(FIRST), last: VecDeque::new(), each: None }
+    }
+}
+
 impl Pace {
+    /// Whether it's known to take a while
+    pub fn slow(&self) -> bool {
+        self.most(1) < FIRST
+    }
+
     /// How many to draw at once of a tile of `all`
     pub fn most(&self, all: usize) -> usize {
+        #[cfg(test)]
+        if HELD_TO.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            return HELD_TO.load(std::sync::atomic::Ordering::Relaxed).max(all.div_ceil(SLICES));
+        }
         self.most.unwrap_or(usize::MAX).max(all.div_ceil(SLICES))
     }
 
-    /// One of `count` pictures was drawn `took` after it was sent. Where
+    /// One of `count` parts was drawn `took` after it was sent. Where
     /// others draw as well, most of that may be waiting for them, which is
     /// what it'd take for none, and fewer at once would only have it wait more
     /// often
@@ -44,7 +66,7 @@ impl Pace {
         if took > longest && each * count > longest {
             self.most = Some(((longest / each) as usize).max(1));
         } else if took > longest || took < longest / 2.0 {
-            self.most = self.most.map(|most| most.max(count as usize) * 2).filter(|most| *most < 1000);
+            self.most = self.most.map(|most| most.max(count as usize) * 2).filter(|most| *most < ALL);
         }
     }
 
@@ -86,7 +108,7 @@ mod tests {
             assert!(longest <= 60.0, "{longest} ms of {each}");
             assert!(count as f64 * each >= 7.0, "{count} of {each} ms");
         }
-        // One can't be cut
+        // Nor fewer than one
         assert_eq!(settles(80.0, 0.0).1, 1);
     }
 

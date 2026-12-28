@@ -103,7 +103,7 @@ fn cycles_of_all() -> u64 {
 }
 
 /// How many cycles a millisecond is
-fn a_ms() -> f64 {
+pub(super) fn a_ms() -> f64 {
     static RATE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *RATE.get_or_init(|| {
         let (began, from) = (Instant::now(), unsafe { std::arch::x86_64::_rdtsc() });

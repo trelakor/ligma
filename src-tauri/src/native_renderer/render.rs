@@ -552,6 +552,22 @@ enum Drawn {
     Thumb(Image, Rect, Rect, bool),
 }
 
+/// Where `drawn` is on a canvas `play` draws it on
+fn placed(drawn: &Drawn, offset: (f32, f32), scale: f32) -> Option<Rect> {
+    let Drawn::Picture(picture) = drawn else { return None };
+    let at = picture.cull_rect();
+    Some(Rect::new(at.left * scale + offset.0, at.top * scale + offset.1, at.right * scale + offset.0, at.bottom * scale + offset.1))
+}
+
+/// About how much there's to draw of `drawn` on `size`, going by how many
+/// parts it's drawn of and how much of it is there
+fn weight(drawn: &Drawn, offset: (f32, f32), scale: f32, size: (i32, i32)) -> usize {
+    let (Drawn::Picture(picture), Some(at)) = (drawn, placed(drawn, offset, scale)) else { return IMAGE_WEIGHT };
+    let mut shown = Rect::from_isize(size);
+    let there = if shown.intersect(at) { shown.width() as f64 * shown.height() as f64 / (at.width() as f64 * at.height() as f64).max(1.0) } else { 0.0 };
+    ((picture.approximate_op_count_nested(true) as f64 * there.min(1.0)).ceil() as usize).max(1)
+}
+
 /// Milliseconds since the epoch, as the page counts them
 pub fn since_epoch_ms() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64() * 1000.0)
@@ -1876,9 +1892,18 @@ struct Pending {
     /// Images in it came sharper since its pictures were made
     blurry: bool,
     pictures: Vec<Drawn>,
-    /// The first of `pictures` not drawn yet, and how many to draw at once
+    /// The `weight` of each of `pictures`, and whether it can be drawn a strip
+    /// at a time. Those that read what's behind them can't: they'd read the
+    /// strips before too
+    parts: Vec<(usize, bool)>,
+    /// The first of `pictures` not all drawn yet, the rows of the scratch it's
+    /// drawn to, and how much to draw at once, as `weight` has it
     next: usize,
+    rows: i32,
     group: usize,
+    /// The tile it's drawn into in the end, once some of its rows are, and how
+    /// many
+    shrunk: Option<(Arc<Tex>, BackendTexture, Surface, i32)>,
     scratch: Surface,
     ss: i32,
     /// Drawn with 4 samples a pixel by the GPU rather than supersampled
@@ -1901,6 +1926,11 @@ struct Pending {
 /// different there, but cost 16 times as much, which with big blurs is
 /// hundreds of milliseconds a tile
 const SUPERSAMPLE_UNTIL: f32 = 2.0;
+/// What an image counts for among the parts pictures are drawn of
+const IMAGE_WEIGHT: usize = 16;
+/// Fewest rows of a scratch surface to draw a picture in at once: with blurs
+/// each strip draws some of the next as well
+const STRIP: i32 = 128;
 /// Frames a quick tile of another zoom is kept after it was last shown
 const PASSING: u64 = 30;
 /// Picture levels from this on are exact zooms, see `exact_level`
@@ -11585,6 +11615,7 @@ impl Painter {
         let units: Vec<usize> = (0..self.units.len()).filter(|&i| Rect::intersects2(&self.units[i].bounds, &area)).collect();
         let mut counts = Counts::default();
         let mut pictures: Vec<Drawn> = Vec::new();
+        let mut whole = Vec::new();
         // Timing waits for the GPU, so only some tiles are timed
         self.made += 1;
         let timing = super::dev() && (self.made % 8 == 0 || tracing());
@@ -11604,6 +11635,7 @@ impl Painter {
                 if let Some((drawn, drawn_counts)) = self.thumb(unit, px) {
                     counts += drawn_counts;
                     pictures.push(drawn);
+                    whole.push(true);
                     continue;
                 }
                 self.thumb_later = false;
@@ -11612,6 +11644,8 @@ impl Painter {
             let level = if draft { DRAFT_LEVEL + level } else { level };
             if let Some((drawn, drawn_counts)) = self.drawn(unit, level, aa, px * ss as f32, (phase, ss as f32)) {
                 counts += drawn_counts;
+                let unit = &self.units[unit];
+                whole.push(!exact || !matches!(drawn, Drawn::Picture(_)) || unit.blends || unit.on_page);
                 pictures.push(drawn);
             }
         }
@@ -11624,6 +11658,8 @@ impl Painter {
             None => self.gpu.own_surface(TILE * ss, TILE * ss, samples)?,
         };
         let offset = ((-key.x * TILE * ss) as f32 - phase.0 * ss as f32, (-key.y * TILE * ss) as f32 - phase.1 * ss as f32);
+        let side = TILE * ss;
+        let parts = pictures.iter().zip(whole).map(|(drawn, whole)| (weight(drawn, offset, px * ss as f32, (side, side)), !whole)).collect();
         let mut pending = Pending {
             key,
             phase,
@@ -11631,8 +11667,11 @@ impl Painter {
             draft,
             blurry: false,
             pictures,
+            parts,
             next: 0,
-            group: 2,
+            rows: 0,
+            group: pace::FIRST,
+            shrunk: None,
             scratch,
             ss,
             msaa,
@@ -11664,13 +11703,14 @@ impl Painter {
         self.sliced = 0;
         // Nor less at once for how long it takes to tell the GPU, or a busy
         // processor would have it take forever
-        let (least, most) = (pending.pictures.len().div_ceil(pace::SLICES), self.pace.most(pending.pictures.len()));
+        let all: usize = pending.parts.iter().map(|(weight, _)| weight).sum();
+        let (least, most) = (all.div_ceil(pace::SLICES), self.pace.most(all));
         while pending.next < pending.pictures.len() {
             if !pending.exact {
                 let at = Instant::now();
                 play(pending.scratch.canvas(), &pending.pictures, pending.offset, scale);
                 pending.next = pending.pictures.len();
-                self.sliced = pending.next;
+                self.sliced = all;
                 pending.played += at.elapsed();
                 if pending.timing {
                     let at = Instant::now();
@@ -11686,14 +11726,45 @@ impl Painter {
                 self.pending = Some(pending);
                 return None;
             }
-            let end = (pending.next + pending.group.max(least).min(most - self.sliced)).min(pending.pictures.len());
+            let room = pending.group.max(least).min(most - self.sliced);
+            let (next, height) = (pending.next, pending.scratch.height());
+            let (whole, strips) = pending.parts[next];
             #[cfg(test)]
-            let end = match AT_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
-                0 => end,
-                count => pending.next.saturating_add(count).min(pending.pictures.len()),
-            };
+            let at_once = AT_ONCE.load(std::sync::atomic::Ordering::Relaxed);
+            #[cfg(test)]
+            let strips = strips && at_once == 0;
             let at = Instant::now();
-            play(pending.scratch.canvas(), &pending.pictures[pending.next..end], pending.offset, scale);
+            let canvas = pending.scratch.canvas();
+            let (end, drawn) = if strips && (pending.rows > 0 || whole > room) {
+                // Of the rows it's in. The first and last strip go on to the
+                // edges, should any of it be past its bounds
+                let at = placed(&pending.pictures[next], pending.offset, scale).unwrap_or_default();
+                let [first, last] = [at.top, at.bottom].map(|y| y.clamp(0.0, height as f32) as i32);
+                let all = (last - first).max(1);
+                let top = pending.rows.max(first);
+                let rows = ((all as f64 * room as f64 / whole as f64) as i32).max(STRIP);
+                let bottom = if top + rows + STRIP / 2 >= last { height } else { top + rows };
+                canvas.save();
+                canvas.clip_irect(skia_safe::IRect::new(0, pending.rows, height, bottom), None);
+                play(canvas, &pending.pictures[next..next + 1], pending.offset, scale);
+                canvas.restore();
+                let drawn = (whole as f64 * (bottom.min(last) - top).max(1) as f64 / all as f64).ceil() as usize;
+                pending.rows = if bottom == height { 0 } else { bottom };
+                (if bottom == height { next + 1 } else { next }, drawn)
+            } else {
+                let mut drawn = whole;
+                let mut end = next + 1;
+                while let Some((more, _)) = pending.parts.get(end).filter(|(more, _)| drawn + more <= room) {
+                    drawn += more;
+                    end += 1;
+                }
+                #[cfg(test)]
+                if at_once > 0 {
+                    end = next.saturating_add(at_once).min(pending.pictures.len());
+                }
+                play(canvas, &pending.pictures[next..end], pending.offset, scale);
+                (end, drawn)
+            };
             let flushing = Instant::now();
             // Skia does most of the work of drawing here, not as it's told
             // what to draw, so what it's given at once is kept to a slice
@@ -11701,40 +11772,67 @@ impl Painter {
             let took = at.elapsed();
             pending.played += flushing - at;
             pending.flushed += flushing.elapsed();
-            self.sliced += end - pending.next;
+            self.sliced += drawn;
             pending.next = end;
             pending.longest = pending.longest.max(took);
             groups += 1;
             if took > TILE_SLICE {
                 pending.group = (pending.group / 2).max(1);
             } else if took < TILE_SLICE / 4 {
-                pending.group = (pending.group * 2).min(64);
+                pending.group = (pending.group * 2).min(pace::ALL);
             }
         }
-        let Pending { key, phase, exact, draft, blurry, pictures, mut scratch, ss, msaa, counts, timing, started, recorded, played, flushed, before, steps, longest, .. } = pending;
-        let px = key.px();
+        // Nor is it made as small as the tile along with that where it's slow,
+        // but in two
+        let slow = pending.exact && self.pace.slow();
+        if slow && groups > 0 {
+            self.gpu.context.submit(None);
+            pending.steps += 1;
+            self.pending = Some(pending);
+            return None;
+        }
         let tail = Instant::now();
-        if timing {
+        if pending.timing && pending.shrunk.is_none() {
             self.gpu.context.submit(Some(SyncCpu::Yes));
         }
-        let tex = self.tex(TILE, TILE)?;
-        let source = skia_safe::IRect::from_wh(TILE * ss, TILE * ss);
-        let drawn = scratch.image_snapshot();
-        let backend = tex.backend();
-        let mut target = self.target(&tex)?;
-        if ss == 1 {
-            let mut paint = Paint::default();
-            paint.set_blend_mode(skia_safe::BlendMode::Src);
-            let whole = Rect::from_iwh(TILE, TILE);
-            let from = Rect::from(source);
-            target.canvas().draw_image_rect(&drawn, Some((&from, skia_safe::canvas::SrcRectConstraint::Strict)), whole, &paint);
-        } else {
-            shrink(&mut target, &drawn, source, self.average.as_ref());
+        let (tex, backend, mut target, from) = match pending.shrunk.take() {
+            Some(shrunk) => shrunk,
+            None => {
+                let tex = self.tex(TILE, TILE)?;
+                let backend = tex.backend();
+                let target = self.target(&tex)?;
+                (tex, backend, target, 0)
+            }
+        };
+        let to = if slow && from == 0 { TILE / 2 } else { TILE };
+        {
+            let drawn = pending.scratch.image_snapshot();
+            let source = skia_safe::IRect::from_wh(TILE * pending.ss, TILE * pending.ss);
+            target.canvas().save();
+            target.canvas().clip_irect(skia_safe::IRect::new(0, from, TILE, to), None);
+            if pending.ss == 1 {
+                let mut paint = Paint::default();
+                paint.set_blend_mode(skia_safe::BlendMode::Src);
+                let whole = Rect::from_iwh(TILE, TILE);
+                let from = Rect::from(source);
+                target.canvas().draw_image_rect(&drawn, Some((&from, skia_safe::canvas::SrcRectConstraint::Strict)), whole, &paint);
+            } else {
+                shrink(&mut target, &drawn, source, self.average.as_ref());
+            }
+            target.canvas().restore();
         }
-        drop(drawn);
+        if to < TILE {
+            self.gpu.flush(&mut target);
+            pending.steps += 1;
+            pending.shrunk = Some((tex, backend, target, to));
+            self.pending = Some(pending);
+            return None;
+        }
         let image = self.finish(&backend, false);
         drop(target);
         let image = image?;
+        let Pending { key, phase, exact, draft, blurry, pictures, scratch, ss, msaa, counts, timing, started, recorded, played, flushed, before, steps, longest, .. } = pending;
+        let px = key.px();
         if timing {
             let gpu = tail.elapsed();
             let mut stats = stats().lock().unwrap();

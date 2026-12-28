@@ -219,6 +219,7 @@ fn met() {
     // may not be, and most take none that others don't, minutes each in all
     let asked = std::env::var_os("LIGMA_PROGRAMS").map(|to| PathBuf::from(to).join("asked"));
     let known = asked.clone().filter(|asked| software() && asked.exists());
+    let mut drawn = 0;
     for vello in [false, true] {
         for (scene, views) in scenes::TESTED {
             if only.as_ref().is_some_and(|only| !only.split_whitespace().any(|name| name == *scene)) {
@@ -233,14 +234,20 @@ fn met() {
             if taken.is_some_and(|taken| std::fs::create_dir_all(&taken).is_err() || std::fs::File::create_new(taken.join(&name)).is_err()) {
                 continue;
             }
+            drawn += 1;
             let had = MADE.lock().unwrap().as_ref().unwrap().len();
             let since = std::time::Instant::now();
             open(&format!("scenes/{scene}"), vello, |open| {
                 for at in *views {
                     let to = view(scene, at);
                     let at_onces = if vello { &[0][..] } else if software() { &AT_ONCES[..1] } else { &AT_ONCES[..] };
-                    for &at_once in at_onces {
+                    // With images as big as another view wanted them, and as
+                    // they come for this one, of which Skia takes other texels
+                    for (&at_once, afresh) in at_onces.iter().take(1).map(|at_once| (at_once, false)).chain(at_onces.iter().map(|at_once| (at_once, true))) {
                         let _as_many = Set::to(&AT_ONCE, at_once);
+                        if afresh {
+                            open.stage.forget();
+                        }
                         open.start(to).still();
                     }
                     for from in scenes::around(to).into_iter().filter(|_| vello && IN_PARTS.contains(scene)) {
@@ -268,5 +275,8 @@ fn met() {
             }
         }
     }
-    told("of_scenes");
+    // Others took them all before this process came
+    if drawn > 0 || asked.is_none() {
+        told("of_scenes");
+    }
 }

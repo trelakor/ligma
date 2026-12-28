@@ -3,8 +3,10 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use super::super::{pace, EXACT_DRAWN, FITS, NO_SLICE, SEEMS_SLOW, SLICES, TILE};
+use super::super::pace::{self, HELD_TO};
+use super::super::{EXACT_DRAWN, FITS, NO_SLICE, SEEMS_SLOW, SLICES, TILE};
 use super::bursts::{Cards, ACROSS, APART, GRAY};
+use super::open;
 use super::picture::Picture;
 use super::resized::Editing;
 use super::stage::{Look, Stage, Till};
@@ -271,4 +273,30 @@ fn stops_for_a_pan() {
     println!("slices: {} before the pan, {} in it", begun[1] - before[1], after[1] - stopped[1]);
     assert_eq!(after, stopped, "drawn while it pans");
     assert_eq!(soft(&shown, look.moved(4.1, 0.1)).0, 0);
+}
+
+/// However little of it's drawn at once, a strip of a picture at the least,
+/// it's the same but for a few levels of a blur, which Skia draws from where
+/// it's clipped, as it does in each tile
+#[test]
+fn strips_are_as_one() {
+    for scene in ["photos", "shadows", "blurs", "textures", "masks", "glass", "blends"] {
+        open(&format!("scenes/{scene}"), false, |open| {
+            let look = Look::new(0.0, 0.0, 0.487, (400, 351));
+            let counted = || SLICES[0].load(Ordering::Relaxed);
+            let [whole, strips] = [pace::ALL, 1].map(|most| {
+                HELD_TO.store(most, Ordering::Relaxed);
+                let before = counted();
+                open.stage.forget();
+                let shown = open.start(look).still();
+                HELD_TO.store(0, Ordering::Relaxed);
+                (shown, counted() - before)
+            });
+            let apart = strips.0.apart(&whole.0, 4);
+            println!("{scene}: {} slices or {}, {apart}", whole.1, strips.1);
+            assert!(strips.1 > whole.1, "{scene}: {} slices or {}", whole.1, strips.1);
+            // One of a texture's on the line between two may tip either way
+            assert!(apart.pixels <= 5, "{scene}: {apart}");
+        });
+    }
 }
