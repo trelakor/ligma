@@ -1442,7 +1442,9 @@ await check("no frames are handed over once Ligma's given up, by what it has eve
 });
 // A stand-in for Figma's engine: values its wasm has by number, in a table of
 // their own, and some ways they're read of it, with image_files.js in the page
-// and Ligma to answer it
+// and Ligma to answer it. As the real one, it gives its wasm only what that
+// calls, by short names, which `_JsValue_new` isn't among, and its bindings
+// are the page's only as it starts: whoever uses them has them from a module
 const engine = (change = (code) => code) => {
   const disk = new Map();
   const reads = [];
@@ -1494,16 +1496,22 @@ const engine = (change = (code) => code) => {
   vm.runInContext("window = top = globalThis", page);
   vm.runInContext(filesCode.replace("const UNREAD = 20000", "const UNREAD = 40").replace("const EVERY = 5000", "const EVERY = 10").replace("const BATCH = 4 << 20", "const BATCH = 65000").replace("const PATIENCE = 5000", "const PATIENCE = 400"), page);
   const engine = vm.runInContext(change(`(() => {
-    const values = [undefined, null];
+    const values = [, null];
     const unused = [];
     const memory = new Uint8Array(1e6);
     const held = new Map();
     function _JsValue_new(value) {
+      if (value === undefined) return 0;
+      if (value === null) return 1;
       const at = unused.length ? unused.pop() : values.length;
       values[at] = value;
       return at;
     }
+    function _JsValue_newArray() {
+      return _JsValue_new([]);
+    }
     function _JsValue_deleteSlot(at) {
+      if (at < 2) return;
       values[at] = undefined;
       unused.push(at);
     }
@@ -1519,16 +1527,19 @@ const engine = (change = (code) => code) => {
     function _JsValue_isNull(at) {
       return values[at] === null;
     }
-    const { wasm } = WebAssembly.instantiateStreaming(null, { wasm: { a: _JsValue_new, b: _JsValue_deleteSlot, c: _JsValue_length, d: _JsValue_isUint8Array, e: _JsValue_isUndefined, f: _JsValue_isNull } });
-    globalThis.ImageCppBindings = {};
+    const { a: wasm } = WebAssembly.instantiateStreaming(null, { a: { u: _JsValue_deleteSlot, Hy: _JsValue_isNull, Cy: _JsValue_isUint8Array, By: _JsValue_isUndefined, zy: _JsValue_length, d: _JsValue_newArray } });
+    globalThis.ImageCppBindings = Object.create(null);
     ImageCppBindings.imageDownloaded = (hash, bytes) => void held.set(hash, _JsValue_new(bytes));
+    const bindings = { ImageCppBindings: globalThis.ImageCppBindings };
+    delete globalThis.ImageCppBindings;
     return {
-      put: wasm.a,
-      free: wasm.b,
-      length: wasm.c,
-      isBytes: wasm.d,
-      isUndefined: wasm.e,
-      isNull: wasm.f,
+      bindings,
+      put: _JsValue_new,
+      free: wasm.u,
+      length: wasm.zy,
+      isBytes: wasm.Cy,
+      isUndefined: wasm.By,
+      isNull: wasm.Hy,
       held,
       value: (at) => values[at],
       copied: (at) => {
@@ -1554,7 +1565,7 @@ const engine = (change = (code) => code) => {
   const array = vm.runInContext("(bytes) => Uint8Array.from(bytes)", page);
   const download = (hash, { size, onDisk = true } = {}) => {
     if (onDisk) disk.set(hash, bytesOf(hash, size));
-    page.ImageCppBindings.imageDownloaded(hash, array(bytesOf(hash, size)));
+    engine.bindings.ImageCppBindings.imageDownloaded(hash, array(bytesOf(hash, size)));
     return engine.held.get(hash);
   };
   const until = async (done, what) => {
@@ -1722,7 +1733,7 @@ await check("image files are left alone where Figma's engine isn't as expected",
   for (const [what, change] of [
     ["another length", (code) => code.replace("?.length ?? 0", "?.length + 1")],
     ["no such function", (code) => code.replaceAll("_JsValue_isNull", "_JsValue_nothing")],
-    ["another table", (code) => code.replace("const values = [undefined, null];", "const values = Object.setPrototypeOf([undefined, null], Object.create(Array.prototype));")],
+    ["another table", (code) => code.replace("const values = [, null];", "const values = Object.setPrototypeOf([, null], Object.create(Array.prototype));")],
   ]) {
     const { value, length, held, imageFiles, download, reads } = engine(change);
     download("h1");

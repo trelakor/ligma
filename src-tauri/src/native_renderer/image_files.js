@@ -25,9 +25,10 @@
     files.off ??= String(why).slice(0, 200);
   };
 
-  // What Figma gives its wasm that's needed, by name: what puts a value in the
-  // table and takes one out, and four questions `answered` without a file
-  const NAMED = ["_JsValue_new", "_JsValue_deleteSlot", "_JsValue_length", "_JsValue_isUint8Array", "_JsValue_isUndefined", "_JsValue_isNull"];
+  // What Figma gives its wasm that's needed, by name: what puts a new list in
+  // the table and takes a value out, and four questions `answered` without a
+  // file
+  const NAMED = ["_JsValue_newArray", "_JsValue_deleteSlot", "_JsValue_length", "_JsValue_isUint8Array", "_JsValue_isUndefined", "_JsValue_isNull"];
   let slots = null;
   // Entries let go of, with how many bytes their file has
   const lengths = new Map();
@@ -38,17 +39,15 @@
     _JsValue_isNull: (native) => (entry) => !lengths.has(entry) && native(entry),
   };
   // Whether those do what's expected of them with `table`
-  const asExpected = (table, [put, free, length, isBytes, isUndefined, isNull]) => {
+  const asExpected = (table, [newList, free, length, isBytes, isUndefined, isNull]) => {
     if (!Array.isArray(table) || Object.getPrototypeOf(table) !== Array.prototype) return false;
-    const values = [new Uint8Array(3), {}];
-    const entries = values.map((value) => put(value));
-    const right =
-      entries.every((entry, i) => Number.isInteger(entry) && table[entry] === values[i] && !isUndefined(entry) && !isNull(entry)) &&
-      entries.map((entry) => length(entry)).join() === "3,0" &&
-      isBytes(entries[0]) &&
-      !isBytes(entries[1]);
-    for (const entry of entries) free(entry);
-    return right && entries.every((entry) => table[entry] === undefined && isUndefined(entry));
+    const entry = newList();
+    const there = () => !isUndefined(entry) && !isNull(entry);
+    let right = Number.isInteger(entry) && Array.isArray(table[entry]) && length(entry) === 0 && !isBytes(entry) && there();
+    if (right) table[entry] = new Uint8Array(3);
+    right &&= length(entry) === 3 && isBytes(entry) && there();
+    free(entry);
+    return right && table[entry] === undefined && isUndefined(entry);
   };
   const taken = (imports) => {
     if (slots || files.off) return imports;
@@ -102,6 +101,7 @@
     fileOf.set(array, file);
     known.set(hash, file);
   };
+  // Figma's bindings to its engine, a global only as that starts
   let bindings;
   Object.defineProperty(window, "ImageCppBindings", {
     configurable: true,
