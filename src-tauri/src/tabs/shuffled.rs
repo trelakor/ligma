@@ -1175,6 +1175,8 @@ once! {
     split_ended_as_it_is_laid_out: "open 0; open 1; open 2; select 0; select 1; + select 2; + select 0; + split 0 1; + select 2; + out 1; + reload 0";
     /// Both were shown, or neither
     two_selected_at_once: "open 1; open 2; select 0; + go 5 1";
+    /// Its window stayed, empty
+    closed_as_it_is_dragged_out: "open 0; open 1; + out 0; + close 0; + close 0";
 }
 
 #[test]

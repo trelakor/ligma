@@ -2125,6 +2125,8 @@ fn move_to_window(app: &AppHandle, id: u32, target: &str, index: usize, back: bo
     let (source, next) = {
         let mut state = app.state::<Tabs>().inner().0.lock().unwrap();
         let Some(from) = state.tabs.iter().position(|tab| tab.id == id && id != HOME_ID) else {
+            drop(state);
+            close_if_empty(app, target);
             return Ok(());
         };
         let source = state.tabs[from].window.clone();
@@ -2169,6 +2171,9 @@ fn move_to_window(app: &AppHandle, id: u32, target: &str, index: usize, back: bo
         _ => {}
     }
     select(app, id)?;
+    if close_if_empty(app, target) {
+        return Ok(());
+    }
     // A new window is shown once it's ready, by `move_to_new_window`
     if target_window.is_visible()? {
         let _ = target_window.unminimize();
@@ -2176,6 +2181,16 @@ fn move_to_window(app: &AppHandle, id: u32, target: &str, index: usize, back: bo
     }
     push_state(app);
     Ok(())
+}
+
+/// Closes window `label`, and says so, if it has no tabs, as when the one it
+/// was made for was closed on its way there
+fn close_if_empty(app: &AppHandle, label: &str) -> bool {
+    let empty = label != MAIN && app.state::<Tabs>().inner().0.lock().unwrap().tabs_in(label).next().is_none();
+    if let Some(window) = app.get_window(label).filter(|_| empty) {
+        let _ = window.destroy();
+    }
+    empty
 }
 
 /// Where a window's first tab is held when it's dragged, in CSS pixels
@@ -2236,6 +2251,9 @@ fn move_to_new_window(
     let window = build_window(app, &label, size, false)?;
     window.set_position(position)?;
     move_to_window(app, id, &label, 0, back)?;
+    if close_if_empty(app, &label) {
+        return Ok(None);
+    }
     window.show()?;
     window.set_focus()?;
     // Fitted again to the size it has now it's shown
