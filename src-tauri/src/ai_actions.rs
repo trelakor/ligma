@@ -444,6 +444,13 @@ const PAGE_JS: &str = r##"(() => {
     }
   };
 
+  // What there is to see of a frame of vectors, and where it is
+  const looks = (frame) => {
+    const whole = window.__ligmaFigma.of(frame);
+    const all = [whole, ...whole.findAll(() => true)];
+    return JSON.stringify([whole.parent.id, all.map((node) => [node.id, node.name, node.visible, node.opacity, node.width, node.height, node.relativeTransform, node.fills, node.strokes, node.effects])]);
+  };
+
   // Traces each selected layer with an image into vectors, as one undo
   // step, and opens the recolor bar for them
   const vectorize = async () => {
@@ -463,8 +470,9 @@ const PAGE_JS: &str = r##"(() => {
     const { show, hide } = toast(figma, () => controller.abort());
     show("Vectorizing…");
     let frames = [];
-    // The layers traced, for each frame
+    // The layers traced, for each frame, and how it was as it was made
     const traced = [];
+    const asMade = [];
     // How many pixels of each fill show, for the recolor bar
     const areas = new Map();
     let empty = 0;
@@ -478,6 +486,8 @@ const PAGE_JS: &str = r##"(() => {
         if (node.removed) continue;
         frames.push(place(figma, node, result.svg));
         traced.push(node);
+        // The last can't be cancelled any more
+        asMade.push(node === nodes.at(-1) ? "" : looks(frames.at(-1)));
         for (const [fill, area] of Object.entries(result.areas)) areas.set(fill, (areas.get(fill) ?? 0) + area);
       } catch (reason) {
         if (reason === "cancelled") {
@@ -488,15 +498,17 @@ const PAGE_JS: &str = r##"(() => {
         else failed++;
       }
     }
-    // Cancelled, the layers already traced are put back
+    // Cancelled, the layers already traced are put back, but for those
+    // someone's done something with since
     if (cancelled) {
-      frames.forEach((frame, i) => {
+      frames = frames.filter((frame, i) => {
         try {
+          if (looks(frame) !== asMade[i]) return true;
           frame.remove();
           traced[i].visible = true;
         } catch {}
+        return false;
       });
-      frames = [];
     }
     // Not those undone while the rest were traced
     frames = frames.filter((frame) => !frame.removed);
@@ -514,7 +526,7 @@ const PAGE_JS: &str = r##"(() => {
     tidy();
     hide();
     // The recolor bar says it worked, where Figma's toast would cover it
-    if (frames.length) openRecolor(figma, frames, areas);
+    if (frames.length && !cancelled) openRecolor(figma, frames, areas);
     if (cancelled || (!empty && !failed)) return;
     const message = frames.length
       ? `Vectorized ${plural(frames.length)}${empty ? `, nothing to trace in ${empty}` : ""}${failed ? `, ${failed} failed` : ""}`

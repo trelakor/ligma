@@ -2820,6 +2820,38 @@ const FILE_CHECKS = async (part, parts) => {
       figma.createImage = createImage;
     }
   });
+  await check("cancelling Vectorize keeps what someone's changed of what it had made", async () => {
+    const page = figma.currentPage;
+    const { notify } = figma;
+    for (const [what, meanwhile, stays] of [
+      ["as it was", () => {}, false],
+      ["colored", (frame) => (frame.children[0].fills = [theirs]), true],
+      ["with a layer put in it", (frame) => file.layer("theirs", frame), true],
+      ["moved", (frame) => (frame.relativeTransform = [[1, 0, 9], [0, 1, 9]]), true],
+      ["renamed", (frame) => (frame.name = "new"), true],
+    ]) {
+      const both = ["one", "two"].map((name) => file.layer(name, page, { fills: [own(name)] }));
+      page.selection = both;
+      let dismiss;
+      try {
+        figma.notify = (text, { onDequeue } = {}) => (onDequeue && (dismiss = () => onDequeue("dismiss")), { cancel() {} });
+        let asked = 0;
+        answer = (kind, job) => asked++ || window.__ligmaJob.done(job, JSON.stringify({ svg: '<svg width="1" height="1"></svg>', areas: {} }));
+        await tool("data-ligma-vectorize");
+        await until(() => asked === 2, "the next isn't traced");
+        const [frame] = page.children.filter((each) => each.name.startsWith("one") && each !== both[0]);
+        meanwhile(frame);
+        dismiss();
+        await wait(50);
+        is([frame.removed, both.map(({ visible }) => visible)], [!stays, [!stays, true]], what);
+        if (stays) is([!!document.querySelector("[data-ligma-recolor]"), page.selection[0] === frame], [false, true], `${what}: no bar, and what's selected`);
+      } finally {
+        figma.notify = notify;
+      }
+      page.selection = [];
+      for (const each of [...page.children]) each.remove();
+    }
+  });
   await check("a layer vectorized and undone while the next is, leaves the bar for the rest", async () => {
     const page = figma.currentPage;
     const both = ["one", "two"].map((name) => file.layer(name, page, { fills: [own(name)] }));
