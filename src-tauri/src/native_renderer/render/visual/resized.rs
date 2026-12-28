@@ -11,10 +11,10 @@ use super::stage::{Fixture, Look, Stage};
 use super::{check, data, scenes, NEAR};
 
 /// Still editing till it's dropped, however slow the computer
-struct Editing;
+pub(super) struct Editing;
 
 impl Editing {
-    fn new() -> Editing {
+    pub fn new() -> Editing {
         EDITS_LAST.lock().unwrap().replace(Instant::now());
         Editing
     }

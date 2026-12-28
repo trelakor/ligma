@@ -56,7 +56,7 @@ fn close_to(page: &Page, id: u32, scale: f64) -> Look {
     Look::new(x as f64 - 40.0, y as f64 - 40.0, scale, SIZE).on_pixels()
 }
 
-fn paints(node: &Fields) -> Vec<u32> {
+pub(super) fn paints(node: &Fields) -> Vec<u32> {
     let geometry = node.get("geometry");
     geometry.and_then(|geometry| geometry.get("paintIndices")).map_or(&[][..], Value::items).iter().map(|paint| paint.num().unwrap() as u32).collect()
 }

@@ -13,6 +13,7 @@ mod calls;
 mod checks;
 mod close;
 mod cpu;
+mod dragging;
 mod driver;
 mod figma;
 mod gpu_times;
