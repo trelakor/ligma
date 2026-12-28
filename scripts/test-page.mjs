@@ -1014,21 +1014,21 @@ await check("a frame that can't be handed over has the whole scene sent, and Fig
   const { now } = performance;
   let later = 0;
   performance.now = () => now.call(performance) + later;
+  const failing = (tab, how) => async (more) => {
+    if (how === "on its way") tab.answer = 500;
+    // Read as it's made, not copied by the test
+    const one = frame(more);
+    if (how !== "on its way") Object.defineProperty(one, "canvasToPixels", { get() { throw new Error("changed"); }, enumerable: true });
+    const result = await tab.send(one);
+    await wait(2);
+    tab.answer = 204;
+    return result;
+  };
   try {
     for (const how of ["in making it", "on its way"]) {
       await anotherTab(async (tab) => {
         const { hook, send, frames } = tab;
-        const bad = how === "on its way" ? {} : { get canvasToPixels() { throw new Error("changed"); } };
-        const fail = async (more) => {
-          if (how === "on its way") tab.answer = 500;
-          // Read as it's made, not copied by the test
-          const one = frame(more);
-          if (how !== "on its way") Object.defineProperty(one, "canvasToPixels", Object.getOwnPropertyDescriptor(bad, "canvasToPixels"));
-          const result = await send(one);
-          await wait(2);
-          tab.answer = 204;
-          return result;
-        };
+        const fail = failing(tab, how);
         // Figma, told a frame wasn't taken, sends the whole scene
         for (const updateMode of [1, 0]) {
           let { frameApplied } = await fail({ updateMode });
@@ -1040,9 +1040,28 @@ await check("a frame that can't be handed over has the whole scene sent, and Fig
         }
         for (let i = 0; i < 6; i++) await fail();
         is(hook.error, null, `${how}: after a few in a moment`);
-        later += 1100;
+        // One, none for long, as while another tab's shown, and two at once
+        await send(frame({ updateMode: 0 }));
         await fail();
+        later += 60000;
+        for (let i = 0; i < 2; i++) await fail();
+        is([hook.error, hook.replacing], [null, true], `${how}: after two in a moment, and one long before`);
+        // On and on, as many as come in a second
+        for (let i = 0; i < 3; i++) {
+          is(hook.error, null, `${how}: ${i} in half a second`);
+          later += 170;
+          await fail();
+        }
         await handedBack(tab, how);
+      });
+      // Each a while in coming, as in a big file
+      await anotherTab(async (tab) => {
+        for (let i = 0; i < 3; i++) {
+          is(tab.hook.error, null, `${how}: ${i} far apart`);
+          later += 4000;
+          await failing(tab, how)();
+        }
+        await handedBack(tab, `${how}, far apart`);
       });
     }
   } finally {

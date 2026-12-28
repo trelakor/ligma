@@ -225,13 +225,18 @@
   }
   // A frame that couldn't be handed over: the whole scene's sent for it. Given
   // up on once `LOST` in a row can't, over a second or more, as frames of a
-  // moment may all fail for one reason
+  // moment may all fail for one reason. The time between two counts for no
+  // more than `LOST_APART`, as none may be sent for long, as while the tab's
+  // hidden
   const LOST = 3;
   const LOST_FOR = 1000;
-  const lost = { frames: 0, since: 0 };
+  const LOST_APART = 500;
+  const lost = { frames: 0, time: 0, last: 0 };
   function lostFrame(why) {
-    if (!lost.frames++) lost.since = performance.now();
-    if (lost.frames >= LOST && performance.now() - lost.since >= LOST_FOR) giveUp(why);
+    const now = performance.now();
+    lost.time = lost.frames++ ? lost.time + Math.min(now - lost.last, LOST_APART) : 0;
+    lost.last = now;
+    if (lost.frames >= LOST && lost.time >= LOST_FOR) giveUp(why);
     else wantWhole();
   }
 
