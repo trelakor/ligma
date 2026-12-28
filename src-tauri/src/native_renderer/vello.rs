@@ -1598,6 +1598,15 @@ pub struct Fragment {
     /// much (see `Tree::worn`), and for a layer, where its opacity is in the
     /// scene's draw data
     pub worn: Option<(u64, Option<usize>)>,
+    /// Bytes of path data it takes, where it has a progressive blur, whose
+    /// steps are for its level's zoom and show at another's
+    pub stepped: Option<usize>,
+}
+
+/// Bytes of path data of `scene` and of all that's in its `effects`
+fn paths_of(scene: &vello::Scene, effects: &[Effect]) -> usize {
+    let within = effects.iter().map(|effect| if let Kind::Blur { source, effects, .. } = &effect.kind { paths_of(source, effects) } else { 0 });
+    scene.encoding().path_data.len() * 4 + within.sum::<usize>()
 }
 
 /// An opacity from which what's in a layer is drawn without one
@@ -3293,6 +3302,8 @@ pub struct Encoder<'a> {
     depth: u8,
     /// Encoding a fragment, for any view: nothing's cut by the view
     retained: bool,
+    /// Whether it's come to a progressive blur, see `Fragment::stepped`
+    stepped: bool,
     /// Set while what a background blur blurs is come to, see `Kind::Blur`
     on_page: bool,
     /// Where the glass whose node's come to shows, by its mask, and that,
@@ -3408,6 +3419,7 @@ impl<'a> Encoder<'a> {
             kinds: Default::default(),
             depth: 0,
             retained: false,
+            stepped: false,
             on_page: false,
             glass: None,
             px: None,
@@ -3760,6 +3772,7 @@ impl<'a> Encoder<'a> {
         let (asked, counts, pictures) = (std::mem::take(&mut self.asked), std::mem::take(&mut self.counts), std::mem::take(&mut self.pictures));
         let effects = std::mem::take(&mut self.effects);
         self.retained = true;
+        self.stepped = false;
         self.cuts = Some(Vec::new());
         let worn = self.tree.worn(place);
         self.layer = worn.as_ref().map(|worn| (worn.node, None));
@@ -3785,7 +3798,9 @@ impl<'a> Encoder<'a> {
             cuts,
             soft,
             worn,
+            stepped: None,
         };
+        let fragment = Fragment { stepped: self.stepped.then(|| paths_of(&fragment.scene, &fragment.effects)), ..fragment };
         made.reset();
         self.scratch = made;
         fragment
@@ -5589,6 +5604,7 @@ impl<'a> Encoder<'a> {
         let finite = |value: Option<f32>| value.filter(|value| value.is_finite()).unwrap_or(0.0).max(0.0);
         let (start, end) = (finite(ext.start_radius), finite(node.radius));
         let levels = tree::progressive_levels(start, end, self.scale());
+        self.stepped |= levels.len() > 2;
         let rect = kurbo::Rect::new(bounds.left as f64, bounds.top as f64, bounds.right as f64, bounds.bottom as f64);
         if !self.push(BlendMode::default(), 1.0, bounds) {
             return;

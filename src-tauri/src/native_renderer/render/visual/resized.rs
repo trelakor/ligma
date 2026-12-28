@@ -127,4 +127,4 @@ macro_rules! dragged {
 
 dragged!(dense [wider_a_little wider narrower_and_back taller panel_on_the_left another_screen]);
 dragged!(frosted [wider_a_little wider narrower_and_back taller panel_on_the_left another_screen]);
-dragged!(blurs [wider taller]);
+dragged!(blurs [wider taller another_screen]);

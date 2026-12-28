@@ -997,6 +997,10 @@ static SCENES_GREW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 /// Most bytes of path data a unit's encoded at two or more levels finer
 /// than a tile's has to stand in for it
 const STAND_IN_MOST: usize = 256 << 10;
+/// Most bytes of path data encoded at once for progressive blurs that others
+/// of another zoom, with other steps, would stand in for, a couple of
+/// milliseconds
+const STEPPED_MOST: usize = 1 << 20;
 
 /// The level Vello draws tiles at while the zoom goes out: the power of two
 /// nearest it
@@ -5866,8 +5870,9 @@ impl Painter {
                 // Those to encode, by where they're shown, with what stands
                 // in past the time to encode: one of a level near, more
                 // detailed first, or else one a level coarser, which has less
-                // to it, and whether that's encoded already
-                let mut jobs: Vec<(usize, Option<(usize, i32)>, bool)> = Vec::new();
+                // to it, and whether that's encoded already. Or nothing's to
+                let mut jobs: Vec<(usize, Option<(usize, i32)>, bool, bool)> = Vec::new();
+                let mut stepped_left = STEPPED_MOST;
                 let finding = super::span::span("find fragments");
                 for &(index, stamp) in &stamped_units {
                     let unit = &units_all[index];
@@ -5876,7 +5881,11 @@ impl Painter {
                         shown.push((index, Some(key)));
                         continue;
                     }
-                    let near = budget.and_then(|_| {
+                    let stepped = |other: i32| fragments.get(&(unit.slot, other))?.made.as_ref().as_ref().ok()?.stepped;
+                    let own = budget.and_then(|_| (level - 2..=level + 3).find_map(stepped)).filter(|&bytes| bytes <= stepped_left);
+                    stepped_left -= own.unwrap_or(0);
+                    let own = own.is_some();
+                    let near = budget.filter(|_| !own).and_then(|_| {
                         // Those levels finer than the next only where
                         // they draw little, as zooming out past them
                         // drew far tiles from tens of megabytes of what
@@ -5892,7 +5901,7 @@ impl Painter {
                             .map(|(other, _)| other)
                     });
                     let short = fragments.get(&(unit.slot, level - 1)).is_some_and(|encoded| usable(encoded, stamp, true, images, tree));
-                    jobs.push((shown.len(), near, short));
+                    jobs.push((shown.len(), near, short, own));
                     shown.push((index, None));
                 }
                 // Standing in from the start, those with a fragment to stand
@@ -5902,7 +5911,10 @@ impl Painter {
                 type Done = Vec<(usize, (usize, i32), bool, Option<Result<super::vello::Fragment, String>>)>;
                 let mut quick: Done = Vec::new();
                 if budget.is_some_and(|budget| budget.is_zero()) {
-                    jobs.retain(|&(at, near, short)| {
+                    jobs.retain(|&(at, near, short, own)| {
+                        if own {
+                            return true;
+                        }
                         let unit = &units_all[shown[at].0];
                         let key = match (near, short) {
                             (Some(near), _) => near,
@@ -5924,7 +5936,7 @@ impl Painter {
                                 let mut encoder = super::vello::Encoder::worker(tree, images, paths, drawable, w, h);
                                 encoder.px = Some(px);
                                 let mut done = Vec::new();
-                                while let Some(&(at, near, short)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                                while let Some(&(at, near, short, own)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                                     #[cfg(test)]
                                     if slice.is_some() && next.load(std::sync::atomic::Ordering::Relaxed) > SLICE_IN_TEST[0].load(std::sync::atomic::Ordering::Relaxed) {
                                         break;
@@ -5934,7 +5946,7 @@ impl Painter {
                                     }
                                     let unit = &units_all[shown[at].0];
                                     let place = &unit.place;
-                                    let over = budget.is_some_and(|budget| begun.elapsed() >= budget);
+                                    let over = !own && budget.is_some_and(|budget| begun.elapsed() >= budget);
                                     let key = match (over, near) {
                                         (false, _) => (unit.slot, level),
                                         (true, Some(near)) => near,
