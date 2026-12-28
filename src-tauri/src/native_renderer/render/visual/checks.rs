@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use vello::wgpu;
 use windows::core::Interface;
@@ -242,7 +242,11 @@ fn images_let_go_of_under_way() {
         let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&vec![255; (side * side * 64) as usize]), side as usize * 16).unwrap();
         let big = Img { image: super::super::upload(&mut gpu.context, image), original: (side as u32 * 4, side as u32 * 4), area: None, opaque: false, stale: false, uploaded: None };
         let mut sheet = None;
-        super::super::halved(gpu, &mut sheet, &big, 2).unwrap()
+        let small = super::super::halved(gpu, &mut sheet, &big, 2).unwrap();
+        // Held for being made till the GPU has, which isn't what's checked
+        let _ = gpu.context.flush_submit_and_sync_cpu();
+        gpu.smaller.tidy(u64::MAX);
+        small
     };
     // Each in heaps of another size, enough of them for a heap left empty to
     // be let go of
@@ -293,6 +297,13 @@ fn images_let_go_of_under_way() {
         // Gone since, or nothing would have been checked
         vello.release(&images);
         gpu.context.purge_unlocked_resources(skia_safe::gpu::PurgeResourceOptions::AllResources);
+        // Vello's go on a thread of their own
+        let until = Instant::now() + Duration::from_secs(10);
+        while GONE.load(Ordering::Relaxed) < 40 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+            vello.collect();
+        }
+        println!("checks::images_let_go_of_under_way: {side} pixels wide, {} gone", GONE.load(Ordering::Relaxed));
         assert!(GONE.load(Ordering::Relaxed) > 30, "checks::images_let_go_of_under_way: {side} pixels wide, had {had}, lost {lost}: still held");
     }
 }

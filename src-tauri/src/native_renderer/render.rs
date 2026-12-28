@@ -1599,24 +1599,21 @@ static SHARED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::
 #[cfg(test)]
 static UPLOADED_HERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// `img` `halvings` times half as big, its mipmap level that far down
-/// copied on the GPU. Not yet submitted. Without mipmaps of its own, as
-/// Skia making those on the GPU leaves textures it records wrongly (see
-/// `draw::sampled`): it's kept as big as the view needs, which takes it
-/// as it is, and halved again should the view need it smaller still. Small
-/// ones are drawn on `sheet`, made once for all of a pass, and copied off
+/// `img` `halvings` times half as big, its mipmap levels from that far down
+/// on copied on the GPU, as if it had been had that big. What effects drew
+/// has none, nor has it after, as Skia making those on the GPU leaves textures
+/// it records wrongly (see `draw::sampled`). Not yet submitted, it's drawn
+/// smaller: small ones on `sheet`, made once for all of a pass, and copied off
 /// it: textures that can be drawn on would each take 64 KiB at least, spread
 /// among those drawn on for a moment, whose heaps then stay
 fn halved(gpu: &mut Gpu, sheet: &mut Option<Surface>, img: &Img, halvings: u32) -> Option<Img> {
     let mut paint = Paint::default();
     paint.set_blend_mode(skia_safe::BlendMode::Src);
     let image = if img.image.has_mipmaps() {
-        let (w, h) = ((img.image.width() >> halvings).max(1), (img.image.height() >> halvings).max(1));
-        let level = SamplingOptions::new(FilterMode::Linear, MipmapMode::Nearest);
-        drawn_smaller(gpu, sheet, &img.image, (w, h), level, &paint)?
+        gpu.level(&img.image, halvings)?
     } else {
-        // One made smaller before has no levels: halved a step at a time,
-        // each pixel sampled between four, their mean, as a level is made
+        // What effects drew has no levels: halved a step at a time, each
+        // pixel sampled between four, their mean, as a level is made
         let mut image = img.image.clone();
         let linear = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
         for _ in 0..halvings {
@@ -2153,6 +2150,7 @@ pub struct Gpu {
     pub adapter: String,
     memory: Option<IDXGIAdapter3>,
     handed: super::uploads::Handed,
+    smaller: super::uploads::Smaller,
     adapters: super::vello::Adapters,
     /// Vello's device, till Vello's started on it
     vello: Option<super::vello::Opened>,
@@ -2275,6 +2273,7 @@ impl Gpu {
             adapters: device.adapters.clone(),
             vello,
             handed: Default::default(),
+            smaller: super::uploads::Smaller::new(&device.device),
             _spares: spares,
         };
         log::info!("native renderer: started on {}, {:?}, {:.0} MB of GPU memory", gpu.adapter, config(), gpu.used() as f64 / 1e6);
@@ -2389,6 +2388,16 @@ impl Gpu {
     fn flush(&mut self, surface: &mut Surface) {
         let _span = super::span::span("skia flush");
         let _ = self.context.flush_and_submit_surface(surface, None);
+    }
+
+    /// Mipmap level `down` of `image` and those under it, as an image
+    fn level(&mut self, image: &Image, down: u32) -> Option<Image> {
+        // For it to be in the state Skia has it in
+        let _ = self.context.flush_and_submit();
+        let done = unsafe { self.fence.GetCompletedValue() };
+        let copied = self.smaller.copy(&self.queue, image, down, (self.signalled + 1, done))?;
+        self.signal();
+        copied.map_err(|error| log::warn!("native renderer: an image couldn't be made smaller: {error}")).ok()?.wrap(&mut self.context)
     }
 
     /// What's drawn on `surface`, sent to the GPU, for another thread to read
@@ -3272,6 +3281,7 @@ impl Painter {
             }
             self.bury();
             self.gpu.handed.tidy();
+            self.gpu.smaller.tidy(unsafe { self.gpu.fence.GetCompletedValue() });
             {
                 let _span = super::span::span("what the GPU has done");
                 self.gpu.context.check_async_work_completion();

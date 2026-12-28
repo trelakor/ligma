@@ -671,6 +671,62 @@ fn images_are_copied_as_skia_does() {
     }
 }
 
+/// Photos in perspective are the same at rest once made smaller on the GPU as
+/// those decoded that small. They were crisp rather than smooth till had again
+#[test]
+fn in_perspective_the_same_made_smaller() {
+    let test = "steady::in_perspective_the_same_made_smaller";
+    let look = super::view("turned_things", "x2");
+    open("scenes/turned_things", true, |open| {
+        open.stage.forget();
+        let shown = open.start(look).still();
+        open.stage.forget();
+        // As big as they're shown close up
+        let stage = open.start(look.zoomed(look.scale * 4.0));
+        stage.still();
+        stage.look(look);
+        stage.still();
+        let had = super::super::stats().lock().unwrap().image_bytes >> 10;
+        let left = stage.sleep() >> 10;
+        println!("{test}: {left} KB of images at rest, of {had}");
+        assert!(left < had, "{test}: no image was made smaller");
+        stage.soil(look, &[[0.0, 0.0, look.size.0 as f64, look.size.1 as f64]]);
+        check(test, &stage.still(), "drawn there from nothing", &shown, &super::near("turned_things"));
+    });
+}
+
+/// One made smaller has every level the bigger one had from there on, and so
+/// does one made smaller again. Without them, a photo zoomed out on and back
+/// in was drawn crisp in perspective, where it's drawn from those, and stayed
+/// so at rest
+#[test]
+fn made_smaller_with_its_levels() {
+    let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
+    let mut sheet = None;
+    let mut kept = Vec::new();
+    for (width, height) in [(1600, 1200), (1237, 611), (200, 200), (64, 3)] {
+        let pixels: Vec<u8> = (0..width * height * 4).map(|at: i32| if at % 4 == 3 { 255 } else { (at.wrapping_mul(7919) >> 3) as u8 }).collect();
+        let info = skia_safe::ImageInfo::new((width, height), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+        let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), width as usize * 4).unwrap();
+        let image = super::super::upload(&mut gpu.context, image);
+        let whole = levels(&mut gpu, &image);
+        let mut img = Img { image, original: (width as u32, height as u32), area: None, opaque: true, stale: false, uploaded: None };
+        for down in [1, 3] {
+            // Drawn from meanwhile, which leaves it in another state
+            let mut surface = gpu.surface(64, 64, 1).unwrap();
+            surface.canvas().draw_image(&img.image, (0, 0), None);
+            img = super::super::halved(&mut gpu, &mut sheet, &img, if down == 1 { 1 } else { 2 }).unwrap();
+            assert_eq!((img.image.width(), img.image.height()), ((width >> down).max(1), (height >> down).max(1)));
+            assert!(levels(&mut gpu, &img.image) == whole[down..], "{width}x{height} made smaller {down} times hasn't its levels");
+            kept.push(img.image.clone());
+        }
+    }
+    // Still there once all that copied them is let go of
+    let _ = gpu.context.flush_submit_and_sync_cpu();
+    gpu.smaller.tidy(u64::MAX);
+    assert!(kept.iter().all(|image| levels(&mut gpu, image).len() > 1));
+}
+
 /// One of `size` with what's in `rows` of RGBA, its rows coming in seven goes
 fn interlaced((w, h): (usize, usize), rgba: &[u8]) -> Vec<u8> {
     let mut rows = Vec::new();

@@ -53,6 +53,88 @@ impl Uploaded {
     }
 }
 
+/// Copies the smaller levels of images on the GPU to textures of their own,
+/// on Skia's queue, for one made smaller to be just as if it was had so
+pub struct Smaller {
+    device: ID3D12Device,
+    small: SmallImages,
+    /// Each used again once the GPU's past what it was last sent with
+    allocators: Vec<(ID3D12CommandAllocator, u64)>,
+    list: Option<ID3D12GraphicsCommandList>,
+    /// Neither the queue nor Skia hold those being copied
+    held: VecDeque<(u64, [ID3D12Resource; 2])>,
+}
+
+impl Smaller {
+    pub fn new(device: &ID3D12Device) -> Self {
+        Self { device: device.clone(), small: SmallImages::new(device), allocators: Vec::new(), list: None, held: VecDeque::new() }
+    }
+
+    /// Lets go of those the GPU's done with, past `done`
+    pub fn tidy(&mut self, done: u64) {
+        while self.held.front().is_some_and(|(value, _)| *value <= done) {
+            self.held.pop_front();
+        }
+    }
+
+    /// `image` from level `down` on, in the state Skia has it in, of which
+    /// it's submitted all. What's sent is done once the GPU's past `value`,
+    /// and it's past `done`. None where it has no such level
+    pub fn copy(&mut self, queue: &ID3D12CommandQueue, image: &Image, down: u32, (value, done): (u64, u64)) -> Option<windows::core::Result<Uploaded>> {
+        let (backend, _) = gpu::images::get_backend_texture_from_image(image, false)?;
+        let from = backend.d3d_texture_resource_info()?;
+        let levels = from.level_count.checked_sub(down).filter(|levels| *levels > 0 && from.format == DXGI_FORMAT_R8G8B8A8_UNORM)?;
+        let info = image.image_info().with_dimensions(((image.width() >> down).max(1), (image.height() >> down).max(1)));
+        Some(self.send(queue, (&from.resource, from.resource_state, down), (&info, levels), (value, done)).map(|texture| Uploaded { texture, levels, info }))
+    }
+
+    fn send(&mut self, queue: &ID3D12CommandQueue, (from, state, down): (&ID3D12Resource, D3D12_RESOURCE_STATES, u32), (info, levels): (&ImageInfo, u32), (value, done): (u64, u64)) -> windows::core::Result<ID3D12Resource> {
+        let (texture, shares) = texture(&self.device, &self.small, (info.width() as usize, info.height() as usize), levels as usize)?;
+        let allocator = match self.allocators.iter_mut().find(|(_, sent)| *sent <= done) {
+            Some((allocator, sent)) => {
+                unsafe { allocator.Reset() }?;
+                *sent = value;
+                allocator.clone()
+            }
+            None => {
+                let allocator: ID3D12CommandAllocator = unsafe { self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }?;
+                self.allocators.push((allocator.clone(), value));
+                allocator
+            }
+        };
+        let list = match &self.list {
+            Some(list) => {
+                unsafe { list.Reset(&allocator, None) }?;
+                list.clone()
+            }
+            None => self.list.insert(unsafe { self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }?).clone(),
+        };
+        let level = |of: &ID3D12Resource, level: u32| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(of) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level },
+        };
+        unsafe {
+            let turn = |before: bool| {
+                let to = |state, copies| if before { (state, copies) } else { (copies, state) };
+                let (source, target) = (to(state, D3D12_RESOURCE_STATE_COPY_SOURCE), to(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
+                let both = [super::committed::transition(&texture, target.0, target.1), super::committed::transition(from, source.0, source.1)];
+                list.ResourceBarrier(if state == D3D12_RESOURCE_STATE_COPY_SOURCE { &both[..1] } else { &both });
+            };
+            if shares {
+                list.ResourceBarrier(&[super::committed::aliasing(&texture)]);
+            }
+            turn(true);
+            (0..levels).for_each(|to| list.CopyTextureRegion(&level(&texture, to), 0, 0, 0, &level(from, down + to), None));
+            turn(false);
+            list.Close()?;
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+        }
+        self.held.push_back((value, [from.clone(), texture.clone()]));
+        Ok(texture)
+    }
+}
+
 /// What the render thread drew for another to read, held till it's read
 pub struct Drawn {
     texture: TextureResourceInfo,
@@ -547,30 +629,11 @@ impl Copier {
     }
 
     fn make(&self, heap: D3D12_HEAP_TYPE, desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> windows::core::Result<ID3D12Resource> {
-        let mut made: Option<ID3D12Resource> = None;
-        unsafe { self.device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() }, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) }?;
-        made.ok_or_else(|| windows::Win32::Foundation::E_OUTOFMEMORY.into())
+        make(&self.device, heap, desc, state)
     }
 
-    /// A texture `size` big with `levels`, and whether it shares its memory
     fn texture(&mut self, size: (usize, usize), levels: usize) -> windows::core::Result<(ID3D12Resource, bool)> {
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: size.0 as u64,
-            Height: size.1 as u32,
-            DepthOrArraySize: 1,
-            MipLevels: levels as u16,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            ..Default::default()
-        };
-        // In the common state, which a copy takes it from and leaves it in
-        let placed = self.small.place(&desc);
-        let shares = placed.is_some();
-        let texture = placed.map_or_else(|| self.make(D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COMMON), Ok)?;
-        let _ = unsafe { texture.SetName(windows::core::w!("Ligma image")) };
-        Ok((texture, shares))
+        texture(&self.device, &self.small, size, levels)
     }
 
     /// A texture of `levels`, the first `size` big, once the GPU's copied
@@ -722,6 +785,33 @@ impl Copier {
         }
         Ok(())
     }
+}
+
+fn make(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> windows::core::Result<ID3D12Resource> {
+    let mut made: Option<ID3D12Resource> = None;
+    unsafe { device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() }, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) }?;
+    made.ok_or_else(|| windows::Win32::Foundation::E_OUTOFMEMORY.into())
+}
+
+/// A texture `size` big with `levels`, and whether it shares its memory
+fn texture(device: &ID3D12Device, small: &SmallImages, size: (usize, usize), levels: usize) -> windows::core::Result<(ID3D12Resource, bool)> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: size.0 as u64,
+        Height: size.1 as u32,
+        DepthOrArraySize: 1,
+        MipLevels: levels as u16,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        ..Default::default()
+    };
+    // In the common state, which a copy takes it from and leaves it in
+    let placed = small.place(&desc);
+    let shares = placed.is_some();
+    let texture = placed.map_or_else(|| make(device, D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COMMON), Ok)?;
+    let _ = unsafe { texture.SetName(windows::core::w!("Ligma image")) };
+    Ok((texture, shares))
 }
 
 fn buffer(bytes: u64) -> D3D12_RESOURCE_DESC {
