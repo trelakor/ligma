@@ -1628,7 +1628,7 @@ impl Fragment {
                 m.pre_translate((-self.origin.0, -self.origin.1));
                 m.pre_concat(&worn.at);
                 let blur = draw::tent_sigma(radius.max(0.0) as f64);
-                let ([Effect { kind: Kind::Blur { sigma, clamp: None, turn, area, filter: Filter::Blur, .. }, bounds: shown, square, .. }], Some(bounds)) = (&mut self.effects[..], bounds) else { return false };
+                let ([Effect { kind: Kind::Blur { sigma, clamp: None, turn, area, from, filter: Filter::Blur, .. }, bounds: shown, square, .. }], Some(bounds)) = (&mut self.effects[..], bounds) else { return false };
                 let transforms = &mut self.scene.encoding_mut().transforms;
                 if !(blur > 0.0 && blur.is_finite()) || *square >= transforms.len() {
                     return false;
@@ -1641,6 +1641,7 @@ impl Fragment {
                 };
                 (*turn, *sigma) = (turned, ((blur * sx) as f64, (blur * sy) as f64));
                 (*area, *shown) = (mapped(&Matrix::concat(&to_matrix(turned.inverse()), &m)), mapped(&m));
+                *from = area.origin();
                 transforms[*square] = Transform::from_kurbo(&Affine::new([shown.width(), 0.0, 0.0, shown.height(), shown.x0, shown.y0]));
                 true
             }
@@ -2896,6 +2897,8 @@ enum Kind {
         turn: Affine,
         /// Where it shows
         area: kurbo::Rect,
+        /// The corner of all it's a part of, which its pixels are counted from
+        from: kurbo::Point,
         /// What's done to it besides blurring it
         filter: Filter,
         /// Its source's content, where it's paths alone, once worked out
@@ -2972,6 +2975,39 @@ pub static BLURS_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 fn shrink(sigma: f64) -> i32 {
     let level = if sigma <= 4.0 { 0 } else { (sigma / 4.0).log2().ceil().clamp(0.0, 12.0) as i32 };
     1 << (level - 1).max(0)
+}
+
+/// The part of `bounds` between two places along from `p0` to `p1`, 0 there
+/// and 1 there, and a little past them, or to its edges where there's none
+fn strip(bounds: Rect, (p0, p1): ((f64, f64), (f64, f64)), ends: [Option<f32>; 2]) -> Rect {
+    let along = (p1.0 - p0.0, p1.1 - p0.1);
+    let length = along.0 * along.0 + along.1 * along.1;
+    if !(length > 0.0 && length.is_finite()) {
+        return bounds;
+    }
+    let mut corners = vec![(bounds.left as f64, bounds.top as f64), (bounds.right as f64, bounds.top as f64), (bounds.right as f64, bounds.bottom as f64), (bounds.left as f64, bounds.bottom as f64)];
+    for (end, side) in ends.into_iter().zip([1.0, -1.0]) {
+        let Some(end) = end else { continue };
+        // Gradients' colors are in 512 steps, of which one can reach over it
+        let end = end as f64 - side / 256.0;
+        let past = |p: (f64, f64)| (((p.0 - p0.0) * along.0 + (p.1 - p0.1) * along.1) / length - end) * side;
+        let mut kept = Vec::with_capacity(corners.len() + 1);
+        for (index, &to) in corners.iter().enumerate() {
+            let from = corners[(index + corners.len() - 1) % corners.len()];
+            let (a, b) = (past(from), past(to));
+            if (a < 0.0) != (b < 0.0) {
+                let t = a / (a - b);
+                kept.push((from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t));
+            }
+            if b >= 0.0 {
+                kept.push(to);
+            }
+        }
+        corners = kept;
+    }
+    let Some(&first) = corners.first() else { return Rect::new_empty() };
+    let (low, high) = corners.iter().fold((first, first), |(low, high), p| ((low.0.min(p.0), low.1.min(p.1)), (high.0.max(p.0), high.1.max(p.1))));
+    Rect::new(low.0 as f32, low.1 as f32, high.0 as f32, high.1 as f32)
 }
 
 /// How far Figma's blurs reach, each way, for how wide they are (see
@@ -5418,7 +5454,7 @@ impl<'a> Encoder<'a> {
             return self.progressive(node, bounds);
         }
         let sigma = draw::tent_sigma(node.radius.filter(|radius| radius.is_finite()).unwrap_or(0.0).max(0.0) as f64);
-        self.blur_of(node.child, behind, sigma, clamp, tree::leaning(node), bounds, Filter::Blur);
+        self.blur_of(node.child, behind, sigma, clamp, tree::leaning(node), bounds, bounds, Filter::Blur);
     }
 
     /// What's under glass `node`, in its child, blurred and seen through it
@@ -5481,7 +5517,7 @@ impl<'a> Encoder<'a> {
         let radius = number(ext.blur_radius).max(0.0);
         #[cfg(test)]
         let radius = if DEEP.load(std::sync::atomic::Ordering::Relaxed) > 0 { 0.0 } else { radius };
-        self.blur_of(child, behind, draw::tent_sigma(radius as f64), None, None, area, filter);
+        self.blur_of(child, behind, draw::tent_sigma(radius as f64), None, None, area, area, filter);
     }
 
     /// The box `node`'s blur is clamped to, as background blurs are to their
@@ -5577,7 +5613,7 @@ impl<'a> Encoder<'a> {
         let shown = krect(bounds);
         let Some((transform, patch, square)) = self.stand_in(shown) else { return };
         self.effects.push(Effect {
-            kind: Kind::Blur { source, effects: nested, reach: krect(reach), sigma: (0.0, 0.0), clamp: None, turn: Affine::IDENTITY, area: shown, filter, hash: None, on_page: false },
+            kind: Kind::Blur { source, effects: nested, reach: krect(reach), sigma: (0.0, 0.0), clamp: None, turn: Affine::IDENTITY, area: shown, from: shown.origin(), filter, hash: None, on_page: false },
             bounds: shown,
             transform,
             patch,
@@ -5615,12 +5651,16 @@ impl<'a> Encoder<'a> {
                 .into_iter()
                 .map(|(position, alpha)| ColorStop { offset: position, color: DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new([0.0, 0.0, 0.0, alpha])) })
                 .collect();
-            if !self.push(BlendMode::new(Mix::Normal, Compose::Plus), 1.0, bounds) {
+            // Drawn only where any of it shows, between those next to it, as
+            // each of a dozen over all of the layer took nearly twice as much
+            let ends = [level.checked_sub(1), Some(level + 1)].map(|next| Some(levels.get(next?)?.0));
+            let part = strip(bounds, (p0, p1), ends);
+            if !self.push(BlendMode::new(Mix::Normal, Compose::Plus), 1.0, part) {
                 continue;
             }
             self.on_page = on_page;
-            self.blur_of(node.child, self.composited(node), draw::tent_sigma(radius as f64), Self::clamp_of(node), tree::leaning(node), bounds, Filter::Blur);
-            if self.push(BlendMode::new(Mix::Normal, Compose::DestIn), 1.0, bounds) {
+            self.blur_of(node.child, self.composited(node), draw::tent_sigma(radius as f64), Self::clamp_of(node), tree::leaning(node), bounds, part, Filter::Blur);
+            if self.push(BlendMode::new(Mix::Normal, Compose::DestIn), 1.0, part) {
                 let ramp = peniko::Gradient::new_linear(p0, p1).with_extend(Extend::Pad).with_stops(stops.as_slice());
                 self.fill(Fill::NonZero, affine(&self.m), &peniko::Brush::Gradient(ramp), None, &rect);
                 self.pop();
@@ -5632,9 +5672,10 @@ impl<'a> Encoder<'a> {
 
     /// `child` blurred by `sigma`, with the planes `behind` that are over it,
     /// in the current space or the `leaning` one of its layer, clamped to `clamp` if it is, a box in a space of its
-    /// own, then seen through glass if that's the `filter`
+    /// own, then seen through glass if that's the `filter`. Shown in `part` of
+    /// `bounds` alone
     #[allow(clippy::too_many_arguments)]
-    fn blur_of(&mut self, child: Option<u32>, behind: Option<spatial::Behind>, sigma: f32, clamp: Option<(Rect, Matrix)>, leaning: Option<Matrix>, bounds: Rect, filter: Filter) {
+    fn blur_of(&mut self, child: Option<u32>, behind: Option<spatial::Behind>, sigma: f32, clamp: Option<(Rect, Matrix)>, leaning: Option<Matrix>, bounds: Rect, part: Rect, filter: Filter) {
         let glass = matches!(filter, Filter::Glass { .. });
         // A background blur shows none of what it's over as it is, so where
         // what it blurs is see-through, it's the page. That's put under it
@@ -5699,7 +5740,7 @@ impl<'a> Encoder<'a> {
         self.within = within;
         let source = std::mem::replace(&mut self.scene, scene);
         let nested = std::mem::replace(&mut self.effects, effects);
-        let shown = mapped(&m, bounds);
+        let shown = mapped(&m, part);
         let Some((transform, patch, square)) = self.stand_in(shown) else { return };
         self.effects.push(Effect {
             kind: Kind::Blur {
@@ -5709,7 +5750,8 @@ impl<'a> Encoder<'a> {
                 sigma: ((sigma * sx) as f64, (sigma * sy) as f64),
                 clamp: clamp.map(|(area, space)| mapped(&Matrix::concat(&in_frame, &space), area)),
                 turn,
-                area: frect(bounds),
+                area: frect(part),
+                from: frect(bounds).origin(),
                 filter,
                 hash: None,
                 on_page,
@@ -5817,7 +5859,7 @@ impl<'a> Encoder<'a> {
                 encoding.transforms[effect.square] = Transform::from_kurbo(&placed);
             }
             match &mut effect.kind {
-                Kind::Blur { source, effects, reach, sigma, clamp, turn, area, filter, hash, on_page } => {
+                Kind::Blur { source, effects, reach, sigma, clamp, turn, area, from, filter, hash, on_page } => {
                     let sigma = (sigma.0 * scale, sigma.1 * scale);
                     let blurs = matches!(filter, Filter::Blur | Filter::Glass { .. });
                     let blurred = REACH * sigma.0.max(sigma.1);
@@ -5950,7 +5992,7 @@ impl<'a> Encoder<'a> {
                         _ => blur_level((blurred / s) as f32),
                     };
                     let g = s * (1u32 << level) as f64;
-                    let corner = tf * kurbo::Point::new(area.x0, area.y0);
+                    let corner = tf * *from;
                     let corner = if off_grid { corner } else { kurbo::Point::new(corner.x.floor(), corner.y.floor()) };
                     // `rect` from a corner on a grid of `g` from the effect's,
                     // in pixels `s` of the view's each

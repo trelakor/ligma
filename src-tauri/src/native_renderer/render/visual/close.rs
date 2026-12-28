@@ -90,6 +90,27 @@ fn clear() {
     up_close("glass_clear", 31.0, 225.0);
 }
 
+/// Each step of a progressive blur's drawn only where it shows, as each of a
+/// dozen over all of the layer took nearly twice as many pixels: 9.8 of the
+/// view's rather than 5.9
+#[test]
+fn progressive() {
+    open("scenes/blurs", true, |open| {
+        let look = view("blurs", "x2");
+        // The least of a few, as tiles drawn more than once only add to it
+        let blurred = (0..3).map(|_| {
+            let stage = open.start(look);
+            BLURRED_PIXELS.store(0, Ordering::Relaxed);
+            stage.still();
+            BLURRED_PIXELS.load(Ordering::Relaxed) as f64 / (look.size.0 * look.size.1) as f64
+        });
+        let blurred: Vec<f64> = blurred.collect();
+        println!("close::progressive: {blurred:.2?} of the view's pixels blurred");
+        let least = blurred.into_iter().fold(f64::MAX, f64::min);
+        assert!(least > 0.0 && least <= 7.0, "drew {least:.2} times the view's pixels for its blurs");
+    });
+}
+
 /// How far off it may be where edges land elsewhere in a texture, which are
 /// rounded otherwise there
 const ROUNDED: u8 = 8;
