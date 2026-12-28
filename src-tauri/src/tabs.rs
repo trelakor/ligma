@@ -42,6 +42,8 @@ use tauri::{
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_opener::OpenerExt;
 
+use crate::preview::Cut;
+
 /// At 100% interface scale; it grows with the scale
 pub const TAB_BAR_HEIGHT: f64 = 38.0;
 pub const HOME_URL: &str = "https://www.figma.com/files";
@@ -351,6 +353,10 @@ struct Tab {
     /// toolbars (see `CROP_JS`), for the preview to show
     #[serde(skip)]
     crop: Option<[f64; 4]>,
+    /// `snapshot` is only what the preview's card shows (see
+    /// `cut_snapshots`)
+    #[serde(skip)]
+    cut: bool,
     /// Reloading behind its snapshot: the webview stays hidden until
     /// `READY_JS` says the file is drawn
     #[serde(skip)]
@@ -473,6 +479,11 @@ impl TabState {
                 tab.snapshot = None;
             }
         }
+    }
+
+    /// Whether `tab` shows its snapshot, whole, while it wakes from sleep
+    fn wakes_behind(&self, tab: &Tab) -> bool {
+        self.snapshots && tab.file_key.is_some()
     }
 
     /// The focused window's active tab
@@ -613,6 +624,7 @@ pub fn restore(app: &AppHandle, settings: &crate::settings::Settings) -> tauri::
                 trimmed: false,
                 snapshot: None,
                 crop: None,
+                cut: false,
                 revealing: false,
                 window: MAIN.to_owned(),
             });
@@ -830,6 +842,7 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
             trimmed: false,
             snapshot: None,
             crop: None,
+            cut: false,
             revealing: false,
             window,
         });
@@ -1345,7 +1358,7 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
         let wake = std::mem::take(&mut tab.asleep).then(|| tab.url.clone());
         tab.loading |= wake.is_some();
         // Waking with a snapshot: show it while the page loads
-        tab.revealing |= snapshots && wake.is_some() && tab.snapshot.is_some() && tab.file_key.is_some();
+        tab.revealing |= snapshots && wake.is_some() && tab.snapshot.is_some() && !tab.cut && tab.file_key.is_some();
         // Kept otherwise, for the tab's preview once it's hidden again
         let snapshot = tab.snapshot.clone().filter(|_| tab.revealing);
         let window = tab.window.clone();
@@ -1623,38 +1636,91 @@ fn fit_tab_bar(app: &AppHandle, label: &str) {
 /// for its preview. Skipped for Home, while frozen (WebKit can't) or
 /// reloading (the old image is better)
 fn capture(app: &AppHandle, id: u32, webview: &Webview) {
-    let wanted = {
+    // Whether it's kept whole, or None if it isn't at all
+    let whole = {
         let state = app.state::<Tabs>().inner().0.lock().unwrap();
-        let wanted = |tab: &Tab| {
-            let kept = state.previews || (state.snapshots && tab.file_key.is_some());
-            kept && tab.id != HOME_ID && !tab.asleep && !tab.suspended && !tab.revealing
-        };
-        state.tabs.iter().find(|tab| tab.id == id).is_some_and(wanted)
+        state.tabs.iter().find(|tab| tab.id == id).and_then(|tab| {
+            let whole = state.wakes_behind(tab);
+            let wanted = tab.id != HOME_ID && !tab.asleep && !tab.suspended && !tab.revealing;
+            (wanted && (state.previews || whole)).then_some(whole)
+        })
     };
-    if !wanted {
+    let Some(whole) = whole else {
         return;
-    }
+    };
     // Measured alongside, not first: on macOS the image must be taken
     // before the webview is hidden
     let crop_app = app.clone();
+    let (measured, crop) = std::sync::mpsc::channel();
     let _ = webview.eval_with_callback(CROP_JS, move |json| {
         let crop = serde_json::from_str::<Option<[f64; 4]>>(&json).ok().flatten();
         with_tab(&crop_app, id, |tab| tab.crop = crop);
+        let _ = measured.send(crop);
     });
-    let app = app.clone();
-    let keep = move |url: String| {
-        with_tab(&app, id, |tab| tab.snapshot = Some(url));
+    let keep_app = app.clone();
+    let keep = move |url: String, cut: bool| {
+        with_tab(&keep_app, id, |tab| {
+            tab.snapshot = Some(url);
+            tab.cut = cut;
+        });
     };
     #[cfg(target_os = "macos")]
     crate::wkwebview::snapshot(webview, move |url| {
         if let Some(url) = url {
-            keep(url);
+            keep(url, false);
         }
     });
     #[cfg(windows)]
-    crate::webview2::capture(webview, keep);
+    {
+        let app = app.clone();
+        let cut = move || {
+            // As it was last, if the page is too busy to say
+            let crop = crop.recv_timeout(Duration::from_secs(1)).unwrap_or_else(|_| with_tab(&app, id, |tab| tab.crop).flatten());
+            Cut { crop, px: sharpest(&app) }
+        };
+        crate::webview2::capture(webview, (!whole).then_some(cut), keep);
+    }
     #[cfg(target_os = "linux")]
-    crate::electron::capture(webview, keep);
+    crate::electron::capture(webview, move |url| keep(url, false));
+    #[cfg(not(windows))]
+    let _ = (crop, whole);
+}
+
+/// Cuts the images of hidden tabs, each as large as its window, down to what
+/// their previews show, unless waking them shows the image whole
+fn cut_snapshots(app: &AppHandle) {
+    let whole: Vec<(u32, String, Option<[f64; 4]>)> = {
+        let state = app.state::<Tabs>().inner().0.lock().unwrap();
+        let due = state.tabs.iter().filter(|tab| tab.hidden_since.is_some() && !tab.cut && !state.wakes_behind(tab));
+        due.filter_map(|tab| Some((tab.id, tab.snapshot.clone()?, tab.crop))).collect()
+    };
+    if whole.is_empty() {
+        return;
+    }
+    let px = sharpest(app);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        for (id, url, crop) in whole {
+            let Some(cut) = (Cut { crop, px }).of_url(&url) else {
+                continue;
+            };
+            with_tab(&app, id, |tab| {
+                // Not one taken since
+                if tab.snapshot.as_ref() == Some(&url) {
+                    tab.snapshot = Some(cut);
+                    tab.cut = true;
+                }
+            });
+        }
+    });
+}
+
+/// Most pixels a CSS pixel of Ligma's can take: on the sharpest screen, at
+/// the interface scale or 100%, whichever's larger. An image with enough for
+/// that will do wherever the card shows next
+fn sharpest(app: &AppHandle) -> f64 {
+    let screens = app.available_monitors().unwrap_or_default();
+    screens.iter().map(|screen| screen.scale_factor()).fold(1.0, f64::max) * scale(app).max(1.0)
 }
 
 /// Finds the open canvas in a Figma editor, as `[left, top, width, height]`
@@ -1729,8 +1795,9 @@ pub struct Preview {
     asleep: bool,
     /// Its last image (see `capture`), as a `data:` URL,
     image: Option<String>,
-    /// and the part of it to show (see `CROP_JS`)
+    /// and the part of it to show (see `CROP_JS`), unless it's cut to that
     crop: Option<[f64; 4]>,
+    cut: bool,
 }
 
 /// The preview of tab `id`, if it may be previewed (see `can_preview`)
@@ -1744,6 +1811,7 @@ pub fn preview(app: &AppHandle, id: u32) -> Option<Preview> {
         asleep: tab.asleep,
         image: tab.snapshot.clone(),
         crop: tab.crop,
+        cut: tab.cut,
     })
 }
 
@@ -2628,7 +2696,7 @@ pub fn snapshot_active(app: &AppHandle, done: impl FnOnce(Option<String>) + Send
     #[cfg(target_os = "macos")]
     crate::wkwebview::snapshot(&webview, done);
     #[cfg(windows)]
-    crate::webview2::capture(&webview, move |url| done(Some(url)));
+    crate::webview2::capture(&webview, None::<fn() -> Cut>, move |url, _| done(Some(url)));
     #[cfg(target_os = "linux")]
     crate::electron::capture(&webview, move |url| done(Some(url)));
 }
@@ -2820,6 +2888,7 @@ fn sleep_after(setting: Option<Duration>) -> Option<Duration> {
 pub fn rest_idle(app: &AppHandle) {
     #[cfg(windows)]
     trim_hidden(app);
+    cut_snapshots(app);
     let now = Instant::now();
     let due: Vec<(u32, Instant, Rest, bool)> = {
         let state = app.state::<Tabs>().inner().0.lock().unwrap();

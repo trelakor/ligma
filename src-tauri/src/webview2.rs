@@ -30,6 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows_core::{w, Interface};
 
 use crate::native_renderer::Canvas;
+use crate::preview::{data_url, Cut};
 
 /// Ligma's own shortcuts (see keyboard.rs), which macOS has in its menu
 /// bar and Windows doesn't: `Ctrl+T` new tab, `Ctrl+W` close tab (or the
@@ -497,24 +498,30 @@ unsafe fn post(core: &ICoreWebView2, environment: &ICoreWebView2Environment, lab
     Ok(*shared)
 }
 
-/// Takes an image of what `webview` shows now, for its tab's preview.
-/// `done` gets it as a JPEG `data:` URL, on the main thread; it isn't
-/// called if the image can't be had
-pub fn capture(webview: &Webview, done: impl FnOnce(String) + Send + 'static) {
+/// Takes an image of what `webview` shows now. `done` gets it as a JPEG
+/// `data:` URL, on the main thread or another, and whether it's only what
+/// `cut` keeps of it, which it is where that saves encoding it whole; it
+/// isn't called if the image can't be had
+pub fn capture(webview: &Webview, cut: Option<impl FnOnce() -> Cut + Send + 'static>, done: impl FnOnce(String, bool) + Send + 'static) {
     let canvas = crate::native_renderer::canvas_shown(webview.label());
     let _ = webview.with_webview(move |platform| unsafe {
         let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
             return;
         };
         if let Ok(core) = platform.controller().CoreWebView2() {
-            capture_over(&core, canvas, done);
+            capture_over(&core, canvas, cut, done);
         }
     });
 }
 
 /// The page over `canvas`, if some of it's see-through, which only a PNG
 /// keeps, or as it is
-unsafe fn capture_over(core: &ICoreWebView2, canvas: Option<Receiver<Canvas>>, done: impl FnOnce(String) + Send + 'static) {
+unsafe fn capture_over(
+    core: &ICoreWebView2,
+    canvas: Option<Receiver<Canvas>>,
+    cut: Option<impl FnOnce() -> Cut + Send + 'static>,
+    done: impl FnOnce(String, bool) + Send + 'static,
+) {
     let Ok(stream) = CreateStreamOnHGlobal(HGLOBAL::default(), true) else {
         return;
     };
@@ -525,14 +532,20 @@ unsafe fn capture_over(core: &ICoreWebView2, canvas: Option<Receiver<Canvas>>, d
             return Ok(());
         };
         let Some(canvas) = canvas else {
-            done(jpeg_data_url(&bytes));
+            done(data_url(&bytes), false);
             return Ok(());
         };
         std::thread::spawn(move || {
             // Better the picture it had than one with nothing on the canvas
             let canvas = canvas.recv_timeout(std::time::Duration::from_secs(2)).ok();
-            if let Some(jpeg) = canvas.and_then(|canvas| over(&bytes, &canvas)) {
-                done(jpeg_data_url(&jpeg));
+            let page = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok().map(|page| page.into_rgba8());
+            let (Some(canvas), Some(page)) = (canvas, page) else {
+                return;
+            };
+            let small = cut.map(|cut| cut().of(page.dimensions(), |y, to| over(&page, &canvas, y, to)));
+            let is_cut = small.is_some();
+            if let Some(url) = small.unwrap_or_else(|| Some(data_url(&jpeg(page.dimensions(), |y, to| over(&page, &canvas, y, to))?))) {
+                done(url, is_cut);
             }
         });
         Ok(())
@@ -540,28 +553,31 @@ unsafe fn capture_over(core: &ICoreWebView2, canvas: Option<Receiver<Canvas>>, d
     let _ = core.CapturePreview(format, &stream, &handler);
 }
 
-/// A page's PNG over the canvas under it, as a JPEG
-fn over(png: &[u8], canvas: &Canvas) -> Option<Vec<u8>> {
-    let page = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.into_rgba8();
-    let mut rgb = Vec::with_capacity(page.len() / 4 * 3);
-    for (x, y, pixel) in page.enumerate_pixels() {
-        let [r, g, b, a] = pixel.0.map(u32::from);
-        let (x, y) = (x as i32 - canvas.at.0, y as i32 - canvas.at.1);
-        let on = x >= 0 && y >= 0 && x < canvas.size.0 as i32 && y < canvas.size.1 as i32;
-        let at = if on { (y as usize * canvas.size.0 as usize + x as usize) * 4 } else { 0 };
-        for (nth, part) in [r, g, b].into_iter().enumerate() {
-            let under = if on { canvas.rgba[at + nth] as u32 } else { 0 };
-            rgb.push(((part * a + under * (255 - a) + 127) / 255) as u8);
+/// Row `y` of a page over the canvas under it, as RGB
+fn over(page: &image::RgbaImage, canvas: &Canvas, y: u32, to: &mut [u8]) {
+    let wide = page.width() as usize * 4;
+    let (left, y_in) = (canvas.at.0, y as i32 - canvas.at.1);
+    let wide_under = canvas.size.0 as usize * 4;
+    let under = if y_in >= 0 && y_in < canvas.size.1 as i32 { &canvas.rgba[y_in as usize * wide_under..][..wide_under] } else { &[] };
+    for (x, (pixel, to)) in page.as_raw()[y as usize * wide..][..wide].chunks_exact(4).zip(to.chunks_exact_mut(3)).enumerate() {
+        let at = usize::try_from(x as i32 - left).ok().and_then(|x| under.get(x * 4..x * 4 + 3)).unwrap_or(&[0; 3]);
+        let a = u32::from(pixel[3]);
+        for nth in 0..3 {
+            to[nth] = ((u32::from(pixel[nth]) * a + u32::from(at[nth]) * (255 - a) + 127) / 255) as u8;
         }
     }
-    let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85).encode(&rgb, page.width(), page.height(), image::ExtendedColorType::Rgb8).ok()?;
-    Some(jpeg)
 }
 
-fn jpeg_data_url(jpeg: &[u8]) -> String {
-    use base64::Engine;
-    format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg))
+/// An image `size` pixels large, whose rows of RGB `row` writes, as a JPEG
+fn jpeg(size: (u32, u32), row: impl Fn(u32, &mut [u8])) -> Option<Vec<u8>> {
+    let wide = size.0 as usize * 3;
+    let mut rgb = vec![0; wide * size.1 as usize];
+    for (y, to) in (0..).zip(rgb.chunks_exact_mut(wide)) {
+        row(y, to);
+    }
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85).encode(&rgb, size.0, size.1, image::ExtendedColorType::Rgb8).ok()?;
+    Some(jpeg)
 }
 
 /// What a capture wrote to `stream`
@@ -679,7 +695,7 @@ mod tests {
         let (to, canvas) = std::sync::mpsc::channel();
         assert!(to.send(Canvas { rgba: [0, 0, 255, 255].repeat(300 * 90), size: (300, 90), at: (0, 10) }).is_ok());
         let (done, picture) = std::sync::mpsc::channel();
-        unsafe { capture_over(&page.core, Some(canvas), move |url| done.send(url).unwrap()) };
+        unsafe { capture_over(&page.core, Some(canvas), None::<fn() -> Cut>, move |url, _| done.send(url).unwrap()) };
         let until = Instant::now() + Duration::from_secs(20);
         let url = loop {
             assert!(Instant::now() < until, "no picture");

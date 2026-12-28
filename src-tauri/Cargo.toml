@@ -36,12 +36,13 @@ zip = { version = "4", default-features = false, features = ["deflate"] }
 # ligma.log, for problem reports in src/report.rs
 tauri-plugin-log = "=3.0.0-alpha.3"
 log = "0.4"
-# Vectorize in src/vectorize.rs: reading the image and tracing it
-image = { version = "0.25", default-features = false, features = ["png"] }
+# Vectorize in src/vectorize.rs: reading the image and tracing it, and
+# cutting tab preview images in src/preview.rs
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 visioncortex = "0.9"
 # Images sent back to the page (Remove background, Select object, Spot
-# healing, Upscale), and tab preview images as `data:` URLs on Windows
-# (src/webview2.rs)
+# healing, Upscale), and tab preview images as `data:` URLs
+# (src/preview.rs)
 base64 = "0.22"
 # The WebSocket to Figwright's MCP server, on this computer only, and the
 # MessagePack it speaks, in
