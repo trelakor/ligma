@@ -720,7 +720,7 @@ const bundled = () => {
       looked: () => looked,
       // The bundler's own push, once a first chunk has come
       start: () => { rspackChunk_figma_web_bundler.push = ([, modules, then]) => { Object.assign(require.m, modules); then?.(require); }; },
-      chunk: (code) => { const chunk = [["a chunk"], eval("(" + code + ")")]; rspackChunk_figma_web_bundler.push(chunk); rspackChunk_figma_web_bundler[rspackChunk_figma_web_bundler.length] = chunk; },
+      chunk: (code) => { const chunk = [["a chunk"], eval("(" + code + ")")]; rspackChunk_figma_web_bundler.push(chunk); rspackChunk_figma_web_bundler[rspackChunk_figma_web_bundler.length] = chunk; return chunk[1]; },
     };
   })()`, page);
 };
@@ -763,6 +763,38 @@ await check("each of Figma's modules is looked at as it's first run, and none th
   modules.look((source, id) => { seen[id] = source; }).now();
   is([seen[500], seen[8], seen[7].includes("in time")], ["500(e,t,n){t.id=500}", '8(e,t,n){t.text="never run, a needle 1"}', true], "read");
   is(modules.sourceOf(require.m[100]), "100(e,t,n){t.id=100}", "one's source");
+});
+await check("nothing of Ligma's is kept around a module that's run, however it came or went", () => {
+  const { modules, require, start, chunk } = bundled();
+  modules.patch([
+    { match: ["a needle"], source: (source) => source.replace("a needle", "a pin") },
+    { match: ["thrown once"], source: (source) => source.replace("thrown once", "thrown and patched once") },
+    // Found by its last characters, which another before it has as well
+    { match: ["sharedWithOthers("], source: (source) => source.replace("sharedWithOthers(", "itsOwn(") },
+  ]);
+  start();
+  const first = chunk(`{1(e,t,n){t.text="a needle"},2(e,t,n){t.text="plain"},4(e,t,n){t.text="never run"},"named":(e,t,n)=>{t.text="by name"},
+    3(e,t,n){if(!n.again)throw new Error("thrown once");t.text="run again"},
+    5(e,t,n){t.text="notWithOthers(sharedWithOthers("}}`);
+  const wrapped = (id, from = require.m) => "__ligmaFactory" in from[id];
+  is([1, 2, 3, 4, 5, "named"].map((id) => wrapped(id)), Array(6).fill(true), "before");
+  // With some of the same modules
+  const second = chunk(`{1(e,t,n){t.text="a needle"},6(e,t,n){t.text="another"}}`);
+  is([1, 2, 5, 6, "named"].map((id) => require(id).text), ["a pin", "plain", "notWithOthers(itsOwn(", "another", "by name"], "run");
+  const errors = [];
+  for (const again of [false, true]) {
+    require.again = again;
+    const module = { exports: {} };
+    try { require.m[3](module, module.exports, require); } catch ({ message }) { errors.push(message); }
+    errors.push(wrapped(3), module.exports.text ?? null);
+  }
+  is(errors, ["thrown and patched once", false, null, false, "run again"], "one that throws, and is run again");
+  is([1, 2, 3, 5, 6, "named"].filter((id) => wrapped(id)), [], "still wrapped");
+  is([wrapped(2, first), wrapped("named", first), wrapped(1, second), wrapped(6, second), wrapped(4), wrapped(4, first)], [false, false, false, false, true, true], "in their chunks, and one not run");
+  is([modules.arrived(['"plain"']), modules.arrived(["never run"]), modules.arrived(["a pin"])], [true, false, true], "too late for a patch");
+  is([modules.sourceOf(require.m[2]), modules.sourceOf(require.m[4])], ['2(e,t,n){t.text="plain"}', '4(e,t,n){t.text="never run"}'], "sources");
+  modules.patch([{ match: ["never run"], source: (source) => source.replace("never", "now") }]);
+  is(require(4).text, "now run", "patched as another was asked for after the rest were done");
 });
 await check("each of page_hook.js's patches has a text to look for its module by", () => {
   const without = patches.filter(({ match }) => !match.some((part) => typeof part === "string" && part.length > 5));

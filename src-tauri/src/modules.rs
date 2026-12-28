@@ -115,24 +115,42 @@ pub const PAGE_JS: &str = r##"(() => {
   const sourceOf = (factory) => Function.prototype.toString.call(factory.__ligmaFactory ?? factory);
   const has = (source, match) => match.every((part) => (typeof part === "string" ? source.includes(part) : part.test(source)));
 
-  // The longest text of each patch's, any of them: one look at a module
-  // instead of one for each patch, as most are for none
+  // Whether a source has a text of any patch still to come: one look at a
+  // module instead of one for each patch, as most are for none. Eight
+  // characters of each are looked for, from an upper-case letter on, as few
+  // of a source's are, and the rest is read only where they're found. In
+  // Figma's 50 MB that takes two thirds of the time the whole texts do
+  const PART = 8;
   let any = null;
   const anyOf = () => {
-    const texts = patches.map(({ match }) => match.filter((part) => typeof part === "string").reduce((a, b) => (b.length > a.length ? b : a), ""));
-    return new RegExp(texts.map((text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"));
+    const looks = patches
+      .filter((patch) => !patch.done)
+      .map(({ match }) => {
+        const texts = match.filter((part) => typeof part === "string").sort((a, b) => b.length - a.length);
+        const starts = texts.map((text) => [text, text.search(/[A-Z][^]{7}/)]).filter(([, at]) => at >= 0);
+        return starts.reduce((a, b) => (b[0].length - b[1] > a[0].length - a[1] ? b : a), starts[0] ?? [texts[0] ?? "", 0]);
+      });
+    const parts = new RegExp(looks.map(([text, at]) => text.slice(at, at + PART).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
+    return (source) => {
+      parts.lastIndex = 0;
+      for (let found; (found = parts.exec(source)); parts.lastIndex = found.index + 1) {
+        if (looks.some(([text, at]) => source.startsWith(text, found.index - at))) return true;
+      }
+      return false;
+    };
   };
 
   const patched = (factory) => {
     if (patches.every((patch) => patch.done)) return factory;
     const source = Function.prototype.toString.call(factory);
-    if (!(any ??= anyOf()).test(source)) return factory;
+    if (!(any ??= anyOf())(source)) return factory;
     // Rewrites first, as they need the factory's own source
     const matched = patches.filter((patch) => !patch.done && has(source, patch.match)).sort((a, b) => !!b.source - !!a.source);
     let next = factory;
     let nextSource = source;
     for (const patch of matched) {
       patch.done = !patch.many;
+      if (patch.done) any = null;
       if (patch.source) {
         next = rewrite(next, patch, nextSource);
         nextSource = Function.prototype.toString.call(next);
@@ -141,12 +159,15 @@ pub const PAGE_JS: &str = r##"(() => {
     return next;
   };
 
-  // `factory`, but looked at as it's first run
-  const lazily = (factory) => {
+  // `factory`, but looked at as it's first run. What it's run as takes its
+  // place then, in the bundler's modules and its chunk's, as nearly all of
+  // Figma's 14,800 run and each of these would be kept as long as the page
+  const lazily = (factory, id, modules) => {
     const run = function (module, exports, require) {
       if (!run.__ligmaRan) {
         run.__ligmaRan = true;
         run.__ligmaFactory = patched(factory);
+        for (const kept of [require?.m, modules]) if (kept?.[id] === run) kept[id] = run.__ligmaFactory;
       }
       return run.__ligmaFactory.call(this, module, exports, require);
     };
@@ -159,7 +180,7 @@ pub const PAGE_JS: &str = r##"(() => {
     if (!modules || typeof modules !== "object") return;
     for (const id of Object.keys(modules)) {
       const factory = modules[id];
-      if (typeof factory === "function" && !factory.__ligmaFactory) modules[id] = lazily(factory);
+      if (typeof factory === "function" && !factory.__ligmaFactory) modules[id] = lazily(factory, id, modules);
     }
   };
 
