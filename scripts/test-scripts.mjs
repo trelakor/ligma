@@ -1481,13 +1481,14 @@ const CANVAS = async (page) => {
     }),
   );
   let [sent, read, root, wrong] = [0, 0, 1, 0];
+  const asked = [];
   const ask = async ({ hash, url }) => {
     const request = new XMLHttpRequest();
     request.open("GET", url);
     request.responseType = "arraybuffer";
     request.send();
     const key = window.__ligmaNative.image(hash);
-    for (let i = 0; i < 300 && window.__ligmaNative.status(key).state === "pending"; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    for (const until = performance.now() + 60_000; performance.now() < until && window.__ligmaNative.status(key).state === "pending"; ) await new Promise((resolve) => setTimeout(resolve, 20));
     if (window.__ligmaNative.status(key).state === "done") read++;
     window.__ligmaNative.drop(key);
   };
@@ -1513,8 +1514,10 @@ const CANVAS = async (page) => {
     // Ligma's taken it
     if (positions[1] === positions[0]) wrong++;
     positions[1] = positions[0];
-    if (shown && window.__ligmaNative) for (const image of images.slice((shown - 1) * IMAGES, shown * IMAGES)) ask(image);
+    if (shown && window.__ligmaNative) for (const image of images.slice((shown - 1) * IMAGES, shown * IMAGES)) asked.push(ask(image));
   };
+  // Once those asked for have been read, however long that takes
+  window.__read = () => Promise.all(asked.splice(0)).then(() => {});
   const share = (what, buffer) => window.chrome.webview.dispatchEvent(Object.assign(new Event("sharedbufferreceived"), { additionalData: { [what]: true }, getBuffer: () => buffer }));
   const hook = window.__ligmaHook;
   window.__canvas(1);
@@ -3253,6 +3256,7 @@ const acted = async (sources, [hook, page] = []) => {
     const ms = await timed(() => act(false));
     actions[name] = { by, styled, ms, busy: ((await metrics()).TaskDuration - before.TaskDuration) * 1000 };
     if (!/switching|editing/.test(name)) continue;
+    if (hook) await evaluate("window.__read()");
     await wait(1500);
     memory.push(await held());
   }
