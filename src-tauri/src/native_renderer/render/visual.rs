@@ -62,13 +62,10 @@ fn data() -> PathBuf {
 /// atlas, which rounds the odd pixel otherwise
 const SAME: Allow = Allow { most: 24, some: 200, line: 2 };
 
-/// The same with layers turned in three dimensions, which Skia draws: where a
-/// rounded corner of one starts, a pixel is smoothed or not by how what's
-/// before it in the atlas rounds it
+/// The same with layers turned in three dimensions, which Skia draws: a pixel
+/// of a stroke's corner or of a glass's lit edge is smoothed or not by how
+/// what's before it in the atlas rounds it
 const TURNED: Allow = Allow { most: 90, ..SAME };
-
-/// The same with little but such layers, many of them cut by one another
-const CUT: Allow = Allow { some: 2000, ..TURNED };
 
 /// The same with images or shaders, which are made as big as they were first
 /// asked for or a little bigger, whichever comes first
@@ -99,6 +96,8 @@ fn near(scene: &str) -> Allow {
         // Far out, what's under its deep glass is fine enough to show which
         // copy of the photo it's of, and is the same where both are of one
         "glass_groups" => Allow { some: 4000, ..NEAR },
+        // Skia draws nearly all of them, the same from wherever
+        "panes" | "seen_through" | "frosted" => SAME,
         _ => NEAR,
     }
 }
@@ -286,8 +285,7 @@ fn approved(test: &str, name: &str, shown: &Picture) {
     let allow = match () {
         _ if Picture::drawn_by(&path) != Some(by) => ANOTHER,
         _ if ["images-", "interface-", "shaders-", "settings/screen"].iter().any(|scene| name.starts_with(scene)) => RESAMPLED,
-        _ if ["panes-", "seen_through-"].iter().any(|scene| name.starts_with(scene)) => CUT,
-        _ if ["frosted-", "turned_things-"].iter().any(|scene| name.starts_with(scene)) => TURNED,
+        _ if name.starts_with("turned_things-") => TURNED,
         _ => SAME,
     };
     let same = (shown.width, shown.height) == (before.width, before.height) && shown.apart(&before, picture::LINE.min(allow.most)).within(&allow);

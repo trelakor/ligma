@@ -2495,6 +2495,12 @@ impl<'a> Drawer<'a> {
             to.post_scale((self.px, self.px), None);
             return off_middles(&flat(&path, self.device_scale()), &to);
         }
+        // Skia draws a corner's curve and the line before it apart: seen in
+        // perspective, a pixel between them is too light or dark by how
+        // where it is rounds
+        if self.lens.is_some() && path.is_convex() {
+            return flat(&path, self.device_scale());
+        }
         path
     }
 
