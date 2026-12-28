@@ -4595,7 +4595,17 @@ impl<'a> Drawer<'a> {
         }
         let shader = texture.make_shader(Data::new_copy(&uniforms), &[], Some(&space))?;
         let field = image_filters::shader(shader, None);
-        image_filters::displacement_map((ColorChannel::R, ColorChannel::G), 4.0 * finite(node.radius) * scale, field, None, None)
+        let moved = image_filters::displacement_map((ColorChannel::R, ColorChannel::G), 4.0 * finite(node.radius) * scale, field, None, None)?;
+        if !ext.clip_to_shape {
+            return Some(moved);
+        }
+        // Kept to what's drawn at all: what's moved there, or what's there
+        // already where that's from outside. What's soft isn't seen through
+        // what's moved over it
+        let solid = |of: Option<skia_safe::ImageFilter>| image_filters::color_filter(draw::silhouette(), of, None);
+        let inside = image_filters::blend(BlendMode::DstIn, moved.clone(), solid(None), None)?;
+        let rest = image_filters::blend(BlendMode::DstOut, None, solid(Some(moved)), None)?;
+        image_filters::merge([Some(inside), Some(rest)], None)
     }
 
     /// A progressive blur, more from its start to its end: blurs of radii
