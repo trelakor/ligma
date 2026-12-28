@@ -83,8 +83,8 @@ const PAGE_JS: &str = r##"(() => {
     };
   };
 
-  const wrapFactory = (factory, patch, source) =>
-    function (module, exports, require) {
+  const wrapFactory = (factory, patch, source) => {
+    const run = function (module, exports, require) {
       React ??= findReact(source, require);
       const proxied = patch.getter
         ? new Proxy(require, {
@@ -104,6 +104,10 @@ const PAGE_JS: &str = r##"(() => {
       } catch {}
       return result;
     };
+    // For `sourceOf`, the one inside where several patches took it
+    run.__ligmaFactory = factory.__ligmaFactory ?? factory;
+    return run;
+  };
 
   // A factory's source is `id(module, exports, require) {…}` or
   // `function (…) {…}`. Read as a function in brackets it's compiled there

@@ -816,6 +816,35 @@ await check("a module that's run as its chunk comes is known to have, and nothin
   is([1, 2, 3].map((id) => modules.arrived([["the page's own"], ["a pin"], ["never run"]][id - 1])), [true, true, false], "too late for a patch");
   is([1, 2, 3].map((id) => "__ligmaFactory" in own[id]), [false, false, true], "still wrapped in their chunk");
 });
+await check("a module that a patch wrapped is still found by its source once it's run", () => {
+  const { modules, require, start, chunk } = bundled();
+  modules.patch([
+    { match: ["value of"], getter: (value) => `Ligma's ${value}` },
+    { match: ["rewritten"], source: (source) => source.replace("rewritten", "changed") },
+    { match: ["rewritten"], loaded() {} },
+    { match: ["rewritten"], loaded() {} },
+  ]);
+  modules.take(["is taken"]);
+  start();
+  const code = {
+    1: `1(e,t,n){let a="value of Figma's";n.d(t,{it:()=>a})}`,
+    2: '2(e,t,n){t.text="is taken"}',
+    3: '3(e,t,n){t.text="rewritten"}',
+    4: '4(e,t,n){t.text="plain"}',
+  };
+  chunk(`{${Object.values(code).join()}}`);
+  const seen = () => {
+    const found = {};
+    modules.look((source, id) => { found[id] = source; }).now();
+    return found;
+  };
+  is(seen(), code, "before they've run");
+  is([1, 2, 3, 4].map((id) => require(id).it ?? require(id).text), ["Ligma's value of Figma's", "is taken", "changed", "plain"], "run");
+  const found = seen();
+  is([found[1], found[2], found[4]], [code[1], code[2], code[4]], "once they have");
+  is(found[3].includes('t.text="changed"'), true, "one rewritten too, as it runs");
+  is([["value of"], ["is taken"], ["plain"]].map((match) => modules.arrived(match)), [false, false, true], "too late for a patch");
+});
 await check("which module each patch took is known, and in dev whether another would have been", () => {
   for (const all of [false, true]) {
     const { modules, require, looked, start, chunk } = bundled({ all });
