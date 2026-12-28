@@ -376,7 +376,7 @@ const FILE = () => {
 
 // A page about as large as Figma's with a big file open
 const row = (i) =>
-  `<div data-testid="layer-row" class="object_row--row--a"><div data-testid="1:${i}-layers-panel-row"><span role="img" aria-label="Image" data-tooltip="Image"></span><span data-testid="tree-grid-row-content"><span>Layer ${i}</span></span></div></div>`;
+  `<div data-testid="layer-row"><div data-testid="1:${i}-layers-panel-row"><span role="img" aria-label="Image" data-tooltip="Image"></span><span data-testid="tree-grid-row-content"><span>Layer ${i}</span></span></div></div>`;
 const filler = Array.from({ length: 60 }, () => `<section>${Array.from({ length: 50 }, (_, i) => `<div class="a b${i}"><span data-testid="x${i}"><i></i></span></div>`).join("")}</section>`).join("");
 const PAGE = `<!doctype html><title>Scripts</title><body><div id="react-page">
 <div data-testid="navigation-bar"><div data-testid="navigation-bar-top-section"><button><span>File</span></button></div></div>

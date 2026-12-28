@@ -67,53 +67,21 @@ const PAGE_JS: &str = r##"(() => {
   // What counts as a frame. Sections and groups hold frames without being
   // one
   const FRAMES = new Set(["FRAME", "COMPONENT", "COMPONENT_SET", "INSTANCE"]);
-  // Rows of Figma's newer layers panel, in Design mode, then of the older
-  // one, with layer previews (see layers.rs)
-  const NEWER_ROW = '[data-testid="layer-row"], [data-testid="layer-row-with-children"]';
-  const OLDER_ROW = '[class*="object_row--row--"]';
-  const ROW = `${NEWER_ROW}, ${OLDER_ROW}`;
+  // The layers panel's rows
+  const ROW = '[data-testid="layer-row"], [data-testid="layer-row-with-children"]';
+  // A row's content, full height, where guides go, over the box behind it
+  // that Figma draws hover and selection in
   const ID = '[data-testid$="-layers-panel-row"]';
-  const INDENT = '[class*="object_row--indent--"]';
-  // The strip of indents at the start of each row, full height, under the
-  // row's name and over Figma's hover and selection, where guides go. In
-  // the newer panel, the row's content, `ID`, over the box behind it that
-  // Figma draws hover and selection in
-  const INDENTS = '[class*="object_row--indents--"]';
-  const STRIP = `${INDENTS}, ${ID}`;
-  const ICON = '[class*="object_row--layerIcon--"]';
   const CARET = '[data-testid="layers-panel-expand-caret"]';
   const MARKED = "data-ligma-frame-color";
-  // A row's type icon: in the newer panel, its first `role="img"`, before
-  // its name
-  const iconOf = (row) => row.querySelector(ICON) ?? row.querySelector('[role="img"]');
+  // A row's type icon: its first `role="img"`, before its name
+  const iconOf = (row) => row.querySelector('[role="img"]');
 
-  // Shapes' icons are outlines Figma colors through `stroke`, the rest
-  // through `--fpl-icon-color`
-  const style = document.createElement("style");
-  // With Tint rows, Figma's boxes behind the row's name take the row's
-  // color in place of grey and blue: hover paler and whiter, the selected
-  // row brighter still, and the band down what's in a selection softly. The
-  // newer panel's rows have the wash under their guides instead, over the
-  // box Figma draws hover and selection in
-  style.textContent = `
-    ${ICON}[${MARKED}] .svg-container svg { stroke: var(--fpl-icon-color); }
-    ${OLDER_ROW}[${MARKED}][class*="object_row--hovered--"][style*="--ligma-hover"]::after {
-      background-color: var(--ligma-hover) !important;
-    }
-    ${OLDER_ROW}[${MARKED}][class*="object_row--selected--"][style*="--ligma-hover"]::after {
-      background-color: var(--ligma-selected) !important;
-    }
-    ${OLDER_ROW}[${MARKED}][style*="--ligma-hover"]::before {
-      background-color: var(--ligma-band) !important;
-    }`;
-
-  // A frame's expand arrow is centered this far past where its row's last
-  // indent starts, in the older panel, and its guide drawn there, this wide
-  const ARROW = 16;
+  // A frame's guide is drawn down from its expand arrow, this wide
   const GUIDE = 2;
-  // In the newer panel, a row's arrow is centered this far before its
-  // icon, leaves' too where they'd have one, and each level is this wide
-  const NEWER_ARROW = 8;
+  // A row's arrow is centered this far before its icon, leaves' too where
+  // they'd have one, and each level is this wide
+  const ARROW = 8;
   const LEVEL = 24;
 
   // How many frames are directly in `node`, read again at most once a
@@ -174,13 +142,10 @@ const PAGE_JS: &str = r##"(() => {
     }
   };
 
-  const LOOKS = ["--ligma-hover", "--ligma-selected", "--ligma-band"];
   const GUIDES = ["background-image", "background-position", "background-size", "background-repeat"];
   const clear = (row) => {
     row.removeAttribute(MARKED);
-    row.style.removeProperty("background-image");
-    for (const property of LOOKS) row.style.removeProperty(property);
-    const strip = row.querySelector(`:is(${STRIP})[${MARKED}]`);
+    const strip = row.querySelector(`${ID}[${MARKED}]`);
     if (strip) {
       for (const property of GUIDES) strip.style.removeProperty(property);
       strip.removeAttribute(MARKED);
@@ -271,26 +236,21 @@ const PAGE_JS: &str = r##"(() => {
     if (text) dark = 0.299 * text[0] + 0.587 * text[1] + 0.114 * text[2] > 128;
     const measured = [];
     const measure = (row, node, around, expanded, caret) => {
-      const newer = node && row.matches(NEWER_ROW);
-      const strip = node && row.querySelector(newer ? ID : INDENTS);
+      const strip = node && row.querySelector(ID);
       if (!strip) return { row, node };
       const box = strip.getBoundingClientRect();
       // In a hidden panel, so where its parts are is still to be seen
       if (!box.width && !box.height) all = true;
       const arrowBox = (caret?.querySelector("svg") ?? caret)?.getBoundingClientRect();
       const top = arrowBox && Math.round(arrowBox.bottom - box.top - 2);
-      if (!newer) {
-        const indents = [...strip.querySelectorAll(INDENT)].map((indent) => indent.getBoundingClientRect().left - box.left);
-        return { row, node, strip, indents, top, arrow: ARROW, around, expanded };
-      }
       // A level for each layer it's in, the last its own arrow, told from
       // its icon, as the row says neither its level nor whether it's open
       const icon = iconOf(row)?.getBoundingClientRect();
       if (!icon) return { row, node };
       const depth = around.length;
-      const own = icon.left - box.left - NEWER_ARROW;
+      const own = icon.left - box.left - ARROW;
       const indents = Array.from({ length: depth + 1 }, (_, i) => own - (depth - i) * LEVEL);
-      return { row, node, strip, indents, top, arrow: 0, around, expanded, newer };
+      return { row, node, strip, indents, top, around, expanded };
     };
     for (const [row, found, known] of rows) {
       let node = found;
@@ -300,7 +260,7 @@ const PAGE_JS: &str = r##"(() => {
         if (node) {
           frames = framesAround(node);
           own = FRAMES.has(node.type) ? colorOf(node) : null;
-          expanded = row.matches(NEWER_ROW) ? !!caret && isOpen(node) : /object_row--expanded--/.test(row.className);
+          expanded = !!caret && isOpen(node);
         }
       } catch {
         // Deleted since
@@ -311,7 +271,7 @@ const PAGE_JS: &str = r##"(() => {
       drawn.set(row, { node, caret, key });
       measured.push({ own, ...measure(row, node, frames, expanded, caret) });
     }
-    for (const { row, node, strip, indents, top, arrow, around, own, expanded, newer } of measured) {
+    for (const { row, node, strip, indents, top, around, own, expanded } of measured) {
       if (!node) {
         if (row.hasAttribute(MARKED)) clear(row);
         continue;
@@ -324,28 +284,24 @@ const PAGE_JS: &str = r##"(() => {
         const column = indents.length - i - 2;
         if (column < 0) break;
         if (!color) continue;
-        const x = Math.round(indents[column] + arrow - GUIDE / 2);
+        const x = Math.round(indents[column] - GUIDE / 2);
         within ??= color;
         layers.push({ color, position: `${x}px 0`, size: `${GUIDE}px 100%` });
       }
       const tint = own ?? within;
       if (own && top != null && expanded && indents.length) {
-        const x = Math.round(indents.at(-1) + arrow - GUIDE / 2);
+        const x = Math.round(indents.at(-1) - GUIDE / 2);
         layers.push({ color: own, position: `${x}px ${top}px`, size: `${GUIDE}px calc(100% - ${top}px)` });
       }
       // With Tint rows, a wash of the frame's color from the guides' side,
-      // fading toward the name. In the older panel it's the row's own
-      // background, under Figma's hover and selection, which cover it as
-      // they would the row. In the newer one it's drawn over the row, and
-      // its hover and selection show through it tinted
+      // fading toward the name. It's drawn over the row, whose hover and
+      // selection show through it tinted
       const wash = state.tint && tint ? `linear-gradient(90deg, ${tint.replace(")", " / 0.13)")}, ${tint.replace(")", " / 0.03)")} 70%)` : "";
       const set = (property, value) => {
         if (strip.style.getPropertyValue(property) !== value) strip.style.setProperty(property, value);
       };
-      // In the newer panel, the wash is the strip's last layer, under the
-      // guides
-      const over = newer ? wash : "";
-      if (over) layers.push({ image: over, position: "0 0", size: "100% 100%" });
+      // The strip's last layer, under the guides
+      if (wash) layers.push({ image: wash, position: "0 0", size: "100% 100%" });
       if (layers.length) {
         set(GUIDES[0], layers.map(({ color, image }) => image ?? `linear-gradient(${color}, ${color})`).join(", "));
         set(GUIDES[1], layers.map(({ position }) => position).join(", "));
@@ -365,24 +321,6 @@ const PAGE_JS: &str = r##"(() => {
           icon.style.removeProperty("--fpl-icon-color");
           icon.removeAttribute(MARKED);
         }
-      }
-      const backdrop = newer ? "" : wash;
-      if (row.style.getPropertyValue("background-image") !== backdrop) {
-        if (backdrop) row.style.setProperty("background-image", backdrop);
-        else row.style.removeProperty("background-image");
-      }
-      // The older panel's hover and selection take the row's color
-      const hue = backdrop && tint.match(/([\d.]+)\)$/)?.[1];
-      const looks = hue
-        ? dark
-          ? { "--ligma-hover": `oklch(0.93 0.07 ${hue} / 0.16)`, "--ligma-selected": `oklch(0.86 0.13 ${hue} / 0.36)`, "--ligma-band": `oklch(0.86 0.12 ${hue} / 0.14)` }
-          : { "--ligma-hover": `oklch(0.95 0.05 ${hue})`, "--ligma-selected": `oklch(0.87 0.1 ${hue})`, "--ligma-band": `oklch(0.95 0.045 ${hue})` }
-        : {};
-      for (const property of LOOKS) {
-        const value = looks[property] ?? "";
-        if (row.style.getPropertyValue(property) === value) continue;
-        if (value) row.style.setProperty(property, value);
-        else row.style.removeProperty(property);
       }
       if (layers.length || tint) row.setAttribute(MARKED, "");
       else row.removeAttribute(MARKED);
@@ -459,7 +397,6 @@ const PAGE_JS: &str = r##"(() => {
 
   const apply = (next) => {
     state = next;
-    if (state.on && !style.isConnected) document.head.append(style);
     if (state.on && !watching) watching = setInterval(watch, 1000);
     else if (!state.on && watching) {
       clearInterval(watching);
@@ -468,7 +405,6 @@ const PAGE_JS: &str = r##"(() => {
     watch();
     all = true;
     paint();
-    if (!state.on) style.remove();
   };
   // From Ligma, when the setting changes
   window.__ligmaFrameColors = (next) => {
