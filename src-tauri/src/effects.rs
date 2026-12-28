@@ -1697,21 +1697,22 @@ const PAGE_JS: &str = r##"(() => {
     holder.resizeWithoutConstraints(width, height);
   };
   // A copy of a main component an effect makes is an instance of it, not
-  // another main component, beside it as a copy would be, and so is a
-  // main component inside a layer it copies. A variant's copy stays a
-  // variant, as its set can only hold those
+  // another main component, beside it as a copy would be, or beside its
+  // set, and so is a main component inside a layer it copies. In a set
+  // that's copied they stay components, as it can only hold those
   const isMain = (node) => node.type === "COMPONENT" && !node.id.startsWith("I") && node.parent?.type !== "COMPONENT_SET";
   const copyOf = (node) => {
-    if (!isMain(node)) {
+    if (node.type !== "COMPONENT" || node.id.startsWith("I")) {
       const copy = node.clone();
       instanceMains(node, copy);
       unflow(copy);
       return copy;
     }
     const copy = node.createInstance();
-    node.parent.insertChild(node.parent.children.indexOf(node) + 1, copy);
+    const beside = isMain(node) ? node : node.parent;
+    beside.parent.insertChild(beside.parent.children.indexOf(beside) + 1, copy);
     unflow(copy);
-    copy.relativeTransform = node.relativeTransform;
+    copy.relativeTransform = beside === node ? node.relativeTransform : relativeFor(copy.parent, node.absoluteTransform);
     return copy;
   };
   // In auto layout, a copy sits where it's put rather than in the flow,

@@ -2140,6 +2140,27 @@ const FILE_CHECKS = async (part, parts) => {
       figma.notify = notify;
     }
   });
+  await check("a shape filled with a variant holds instances of it, not more components", async () => {
+    const [page] = file.pages;
+    const set = file.holder("COMPONENT_SET", "set");
+    const seed = file.holder("COMPONENT", "seed", set);
+    Object.assign(seed, { width: 4, height: 4 });
+    const inside = file.layer("in", seed, { width: 4, height: 4 });
+    seed.exportAsync = () => inside.exportAsync();
+    for (const name of ["Shape Fill", "Scatter Brush"]) {
+      const source = file.layer("source", page, { width: 60 });
+      page.selection = [source, seed];
+      await press("Add a Ligma effect");
+      await say(name);
+      await until(() => source.parent !== page && document.querySelector("[data-ligma-effects-ui]"), `${name}: not open`);
+      await wait(300);
+      await apply();
+      await until(() => !document.querySelector("[data-ligma-effects-ui]"), `${name}: still open`);
+      const { parent } = source;
+      is([[...new Set(parent.children.filter((each) => each !== source).map((each) => `${each.type} of ${each.mainComponent?.name}`))], set.children.length], [["INSTANCE of seed"], 1], name);
+      parent.remove();
+    }
+  });
   await check("a shape in something hidden, as under another effect, is still filled", async () => {
     const [page] = file.pages;
     const copies = (group) => group.children.filter((each) => each.data["repeater-role"] === "fill-copy" && each.visible).length;
