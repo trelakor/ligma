@@ -2780,6 +2780,85 @@ const FILE_CHECKS = async (part, parts) => {
       node.fills = [own("before")];
     }
   });
+  await check("what's been changed by hand on what an effect made is said before, or as, it's made again", async () => {
+    const [page] = file.pages;
+    const { notify } = figma;
+    const said = [];
+    const heard = () => said.splice(0).filter((text) => /by hand/.test(text));
+    const before = "Updating makes this again, without what's been changed on it by hand";
+    const after = (name) => `${name} was made again without what had been changed on it by hand, undo to get that back`;
+    figma.notify = (text) => (said.push(text), { cancel() {} });
+    const closed = () => until(() => !document.querySelector("[data-ligma-effects-ui]"), "it's still open");
+    try {
+      for (const [id, name] of [["repeater", "Repeater"], ["longShadow", "Long Shadow"], ["bitcrush", "Bitcrush"]]) {
+        const source = file.layer("source", page, { width: 60 });
+        page.selection = [source];
+        await press("Add a Ligma effect");
+        await say(name);
+        await until(() => source.parent !== page, `${name}: not open`);
+        await wait(300);
+        await apply();
+        await closed();
+        const [group] = page.children;
+        const open = async () => {
+          page.selection = [group];
+          await press(`Edit ${name}`);
+          await button((each) => each.textContent === "Cancel", "Cancel");
+          await wait(100);
+          return heard();
+        };
+        // Moved, resized and hidden with the group is no change
+        for (const each of group.children) Object.assign(each, { width: each.width * 2, relativeTransform: [[1, 0, 9], [0, 1, 9]] });
+        const theirs = file.layer("theirs", group);
+        is(await open(), [], `${name}, as it was`);
+        await say("Cancel");
+        const made = group.children.find((each) => each !== source && each !== theirs);
+        const picture = id === "bitcrush";
+        made.fills = picture ? [...made.fills, { type: "SOLID", color: { r: 0, g: 1, b: 0 } }] : [{ type: "SOLID", color: { r: 0, g: 1, b: 0 } }];
+        // What's been done to a picture is kept as it's updated
+        is(await open(), picture ? [] : [before], `${name}, colored`);
+        await say("Cancel");
+        is(await open(), [], `${name}, once told`);
+        await apply();
+        await closed();
+        is(picture ? made.fills.length : made.removed, picture ? 2 : true, `${name}, updated`);
+        is(await open(), [], `${name}, once updated`);
+        await say("Cancel");
+        // Under another that's taken out
+        const again = group.children.find((each) => each !== source && each !== theirs);
+        again.opacity = 0.2;
+        source.remove();
+        const [below, belowName] = id === "repeater" ? ["longShadow", "Long Shadow"] : ["repeater", "Repeater"];
+        const under = effect(below, belowName, below === "repeater" ? { copies: 1 } : { length: 20 }, [below === "repeater" ? "copy" : "made", "source"], group);
+        under.group.data["repeater-role"] = "source";
+        page.selection = [group];
+        await press(`Remove ${belowName}`);
+        await until(() => group.removed, `${name}: not made again`);
+        await wait(100);
+        is(heard(), [after(name)], `${name}, made again`);
+        if (id === "longShadow") {
+          // By itself, as its original changes
+          for (const [changed, told] of [[false, []], [true, [after(name)]], [false, []]]) {
+            const [followed] = page.children;
+            const original = followed.children.find((each) => each.data["repeater-role"] === "source");
+            const shadow = followed.children.find((each) => each !== original && each.data["repeater-role"]);
+            if (changed) shadow.fills = [{ type: "SOLID", color: { r: 0, g: 1, b: 0 } }];
+            page.selection = [original];
+            await settled();
+            original.width += 20;
+            dispatchEvent(new PointerEvent("pointerdown"));
+            dispatchEvent(new PointerEvent("pointerup"));
+            await until(() => shadow.removed, "it's not followed");
+            await wait(50);
+            is(heard(), told, `${name}, following, ${changed ? "changed" : "as it was"}`);
+          }
+        }
+        for (const each of [...page.children]) each.remove();
+      }
+    } finally {
+      figma.notify = notify;
+    }
+  });
   await check("cancelling an effect made as a picture leaves what someone's done to it meanwhile", async () => {
     const [page] = file.pages;
     const { createImage } = figma;

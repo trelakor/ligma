@@ -76,7 +76,7 @@ const scope = {
   api: () => figma, state: { on: true }, HOLDERS: ["GROUP", "FRAME", "COMPONENT"], PLUGIN: "ligma", ROLE, EFFECTS: [effect],
   repeating: null, disintegrating: null, crushing: null, filtering: null, filling: null, vectoring: null, restacking: null,
   invert: (m) => m, multiply: (_, m) => m, isOff: () => false, effectOf: (node) => (effect.of(node) ? effect : null), sourceOf: (node) => node.children.find((child) => child.getSharedPluginData("ligma", ROLE) === "source") ?? null,
-  commitUndo: () => committed++, underOthers: () => false, shapesOf: () => [], fitHolder: () => {}, takeOut: (node) => node.remove(), stackOf: () => [], restackAbove: () => {},
+  commitUndo: () => committed++, underOthers: () => false, shapesOf: () => [], fitHolder: () => {}, takeOut: (node) => node.remove(), changedByHand: () => false, noteLooks: () => {}, tellOfChanged: () => {}, stackOf: () => [], restackAbove: () => {},
   syncMade: (current) => {
     const { group } = current;
     const was = [...group.children];

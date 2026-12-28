@@ -532,6 +532,7 @@ const PAGE_JS: &str = r##"(() => {
   // made again by `restack`, which hears of it and says so itself
   const guarded = (open) => async (figma, edit = false, run = null) => {
     try {
+      if (edit && !run) warnOfChanged(figma, effectOf(figma.currentPage.selection[0]) && figma.currentPage.selection[0]);
       return await open(figma, edit, run);
     } catch (error) {
       cancelOpen();
@@ -1786,14 +1787,17 @@ const PAGE_JS: &str = r##"(() => {
     if (high >= low) copy.setSharedPluginData(PLUGIN, OWN, [copy.id, low, high].join());
   };
   // What someone's put in a copy an effect made goes beside it, where it is
-  const letOut = (copy) => {
-    if (copy.removed || !("children" in copy)) return;
+  const putIn = (copy) => {
     const [id, low, high] = copy.getSharedPluginData(PLUGIN, OWN).split(",");
     const [session] = idOf(copy);
-    const theirs = (node) => {
+    return (node) => {
       const [from, at] = idOf(node);
       return from !== session || (id === copy.id && (at < low || at > high));
     };
+  };
+  const letOut = (copy) => {
+    if (copy.removed || !("children" in copy)) return;
+    const theirs = putIn(copy);
     const holder = copy.parent;
     for (const { id } of [...layersIn(window.__ligmaFigma.of(copy), theirs)].filter(theirs)) {
       const node = window.__ligmaFigma().getNodeById(id);
@@ -1818,6 +1822,75 @@ const PAGE_JS: &str = r##"(() => {
       return;
     }
     node.remove();
+  };
+  // How what an effect made looks is kept with it, as a hash, to tell once
+  // it's been changed by hand, which is lost as it's made again. Not where
+  // or how large it is, as that's changed with the group, nor what a style,
+  // variable or main component may change. Not for one with very many layers
+  const LOOKS = "repeater-looks";
+  const LOOKS_MOST = 5000;
+  // Of paints and effects, so what Figma adds to them later is no change
+  const SEEN = "type visible opacity blendMode color r g b a gradientStops position imageHash scaleMode filters exposure contrast saturation temperature tint highlights shadows family style".split(" ");
+  const looksOf = (group) => {
+    const { mixed } = window.__ligmaFigma();
+    let [h, left] = [5381, LOOKS_MOST];
+    const add = (...values) => {
+      const text = JSON.stringify(values, function (key, value) {
+        if (value === mixed) return "mixed";
+        if (typeof value === "number" && (Array.isArray(this) || SEEN.includes(key))) return Math.round(value * 100);
+        if (value?.boundVariables && Object.keys(value.boundVariables).length) return "variable";
+        return !key || Array.isArray(this) || SEEN.includes(key) ? value : undefined;
+      });
+      for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
+    };
+    const look = (node, own) => {
+      left--;
+      const bound = node.boundVariables ?? {};
+      add(node.type, own && node.visible, bound.opacity ? 0 : node.opacity, node.blendMode, node.fillStyleId ? "style" : node.fills, node.strokeStyleId ? "style" : node.strokes, node.effectStyleId ? "style" : node.effects);
+      if (node.type === "INSTANCE") return add(node.overrides?.flatMap(({ overriddenFields }) => overriddenFields).sort());
+      add(node.name);
+      if (node.type === "TEXT") add(bound.characters ? "" : node.characters, node.textStyleId ? "" : node.fontName);
+    };
+    const all = window.__ligmaFigma.of(group);
+    for (const node of madeIn(all, sourceOf(all))) {
+      const theirs = putIn(node);
+      look(node, false);
+      for (const each of layersIn(node, theirs)) {
+        if (left < 0) return "";
+        if (!theirs(each)) look(each, true);
+      }
+      add("end");
+    }
+    return String(h);
+  };
+  const noteLooks = (group) => {
+    let looks = "";
+    try {
+      looks = looksOf(group);
+    } catch {}
+    group.setSharedPluginData(PLUGIN, LOOKS, looks);
+  };
+  const changedByHand = (group) => {
+    try {
+      const was = group.getSharedPluginData(PLUGIN, LOOKS);
+      return Boolean(was) && looksOf(group) !== was;
+    } catch {
+      return false;
+    }
+  };
+  // Said once before it's updated, as opening it to change is a moment to
+  // cancel. A picture's put in the layer there is, with what's been done to
+  // it kept
+  const toldOf = new Set();
+  const warnOfChanged = (figma, group) => {
+    if (!group || !changedByHand(group) || group.children.some((child) => child.getSharedPluginData(PLUGIN, ROLE) === "result")) return;
+    const key = `${group.id} ${looksOf(group)}`;
+    if (toldOf.has(key)) return;
+    toldOf.add(key);
+    figma.notify("Updating makes this again, without what's been changed on it by hand", { timeout: 6000 });
+  };
+  const tellOfChanged = (figma, names) => {
+    if (names.length) figma.notify(`${[...new Set(names)].join(" and ")} ${names.length > 1 ? "were" : "was"} made again without what had been changed on ${names.length > 1 ? "them" : "it"} by hand, undo to get that back`, { timeout: 6000 });
   };
   // Takes away the group an effect's preview was in, its original out of it
   // again, but not what's been put in it meanwhile
@@ -2219,6 +2292,7 @@ const PAGE_JS: &str = r##"(() => {
       result.setSharedPluginData(PLUGIN, SETTINGS, JSON.stringify(settings));
       // Shown as it's made, so one that was hidden is shown again
       result.setSharedPluginData(PLUGIN, OFF, "");
+      noteLooks(result);
       fitHolder(result);
       selectOwn([result]);
     } else {
@@ -3897,6 +3971,7 @@ const PAGE_JS: &str = r##"(() => {
       source.setSharedPluginData(PLUGIN, ROLE, "source");
       result.setSharedPluginData(PLUGIN, DISINTEGRATE, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
+      noteLooks(result);
       fitHolder(result);
       selectOwn([result]);
       // For the next effect up a stack being made again
@@ -4660,6 +4735,7 @@ const PAGE_JS: &str = r##"(() => {
       source.setSharedPluginData(PLUGIN, ROLE, "source");
       result.setSharedPluginData(PLUGIN, BITCRUSH, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
+      noteLooks(result);
       fitHolder(result);
       selectOwn([result]);
       // For the next effect up a stack being made again
@@ -5893,6 +5969,7 @@ const PAGE_JS: &str = r##"(() => {
       source.setSharedPluginData(PLUGIN, ROLE, "source");
       result.setSharedPluginData(PLUGIN, spec.id, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
+      noteLooks(result);
       fitHolder(result);
       selectOwn([result]);
       // For the next effect up a stack being made again
@@ -10382,6 +10459,7 @@ const PAGE_JS: &str = r##"(() => {
       container.setSharedPluginData(PLUGIN, ROLE, "source");
       result.setSharedPluginData(PLUGIN, FILL, JSON.stringify({ ...settings, from: seedsFrom(current.seeds.map(({ node }) => node)) }));
       result.setSharedPluginData(PLUGIN, OFF, "");
+      noteLooks(result);
       fitHolder(result);
       selectOwn([result]);
     } else {
@@ -11593,6 +11671,7 @@ const PAGE_JS: &str = r##"(() => {
       source.setSharedPluginData(PLUGIN, ROLE, "source");
       result.setSharedPluginData(PLUGIN, spec.id, JSON.stringify(spec.seeds ? { ...settings, from: seedsFrom(current.seeds.map(({ node }) => node)) } : settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
+      noteLooks(result);
       fitHolder(result);
       forgetFollowed(result);
       selectOwn([result]);
@@ -14520,8 +14599,10 @@ const PAGE_JS: &str = r##"(() => {
     if (group) add(roughly(multiply(invert(group.absoluteTransform), root.absoluteTransform)));
     return h;
   };
-  const refreshVector = (figma, group, effect, settings) => {
+  // `told` if the user's to hear of what's lost with it
+  const refreshVector = (figma, group, effect, settings, told) => {
     const { spec } = effect;
+    let changed = false;
     const source = sourceOf(group);
     if (!source) return;
     const current = { spec, figma, group, source, settings, kept: [], made: [], meta: new WeakMap(), seeds: [], base: source.absoluteTransform, unit: Math.max(1, source.width ?? 100, source.height ?? 100), wasVisible: true };
@@ -14529,12 +14610,15 @@ const PAGE_JS: &str = r##"(() => {
       current.items = shapesOf(source, spec.shadows);
       spec.read?.(current);
       const old = madeIn(group, source);
+      changed = changedByHand(group);
       syncMade(current, spec.make(current) ?? []);
       for (const node of old) takeOut(node);
+      noteLooks(group);
       fitHolder(group);
     } finally {
       spec.close?.(current);
     }
+    if (changed && told) tellOfChanged(figma, [effect.name]);
     if (stackOf(group).indexOf(group) > 0) restackAbove(figma, group);
   };
   // What's made in an effect's group, as a hash of its layers
@@ -14666,7 +14750,7 @@ const PAGE_JS: &str = r##"(() => {
     if (now - known.changed <= known.wait) return true;
     known.changed = 0;
     const before = new Set(madeIn(group, source).map((child) => child.id));
-    refreshVector(figma, group, effect, settings);
+    refreshVector(figma, group, effect, settings, known.mine);
     // Undone by itself, not with whatever's done next. Not in the middle of
     // a drag, which would be undone in two
     if (!pressed && !underOthers(group)) commitUndo(figma);
@@ -15070,6 +15154,7 @@ const PAGE_JS: &str = r##"(() => {
             why = `, layers ${effect.name} is made of are gone`;
             throw new Error("gone");
           }
+      const changed = layers.filter(({ group }) => !group.removed && changedByHand(group)).map(({ effect }) => effect.name);
       const stack = stackOf(outer);
       const end = stack.includes(base) ? stack.indexOf(base) : stack.length;
       const starts = [0];
@@ -15087,6 +15172,7 @@ const PAGE_JS: &str = r##"(() => {
       try {
         figma.commitUndo();
       } catch {}
+      tellOfChanged(figma, changed);
     } catch {
       try {
         if (!outer.removed) selectOwn([outer]);
