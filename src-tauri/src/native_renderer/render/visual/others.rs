@@ -2,13 +2,13 @@
 //! or not, while the view rests or moves
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::super::super::present::{COARSE_SHOWN, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
-use super::super::{ATLAS_IN_TEST, FINER_TIMES, MADE_SMALLER, MADE_SMALLER_AT_ONCE, NO_ROOM_IN_TEST, OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, VELLO_PACE, WORK};
+use super::super::{ATLAS_IN_TEST, FINER_TIMES, HOLDS, MADE_SMALLER, MADE_SMALLER_AT_ONCE, NO_ROOM_IN_TEST, OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, VELLO_PACE, WORK};
 use super::bursts::{Cards, ACROSS, APART, BLUE, GRAY, GREEN, RED, SQUARES};
 use super::editing::{boxed, set_geometry};
 use super::memory::gpu_used;
@@ -343,6 +343,54 @@ fn passes_take_on_only_so_much() {
     check(test, other, "with time for all", one, &Allow { most: 1, some: 0, line: 0 });
 }
 
+/// Nor do the levels zooming out goes through take more of them at once than
+/// there's room for, however many those show: they're drawn one
+/// tile at a time, whose photos are let go of before the next
+#[test]
+fn photos_of_levels_stay_in_their_room() {
+    photos_of_levels("others::photos_of_levels_stay_in_their_room", 1200);
+}
+
+#[test]
+fn thousands_of_photos_stay_in_their_room() {
+    photos_of_levels("others::thousands_of_photos_stay_in_their_room", 3000);
+}
+
+fn photos_of_levels(test: &str, count: usize) {
+    super::close();
+    let mut cards = Cards::new();
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    let _budget = super::memory::Budget::of(128 << 20);
+    let group = cards.group(count, 0, GRAY, 0);
+    cards.show(&[group]);
+    let look = Look::new(-10.0, -10.0, 8.0, (1600, 1000));
+    let (stop, most) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let (mut had, mut took) = (0, Duration::ZERO);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                most.fetch_max(HOLDS[0].load(Ordering::Relaxed) >> 20, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        });
+        DECODED.lock().unwrap().replace(Vec::new());
+        let began = Instant::now();
+        stage.tab("many").send(&cards.page.whole(), |header| look.put(header));
+        stage.still();
+        took = began.elapsed();
+        had = DECODED.lock().unwrap().take().unwrap().len();
+        stop.store(true, Ordering::Relaxed);
+    });
+    let most = most.into_inner();
+    println!("{test}: {had} had, {most} MB of them at once at most, still after {:.1} s", took.as_secs_f64());
+    // Most of it small copies, and what the furthest level shows of all of
+    // them. All levels at once took 721 of 1200 and 928 of 3000
+    assert!(had > count && most <= 700, "{test}: {most} MB of photos at once, of {had} had, with room for 128");
+    // Tiles done with all of theirs aren't drawn again as others have those
+    // again, which had 3500 of 1200
+    assert!(had <= count * 5 / 2, "{test}: {had} photos were had of {count}");
+}
+
 /// Nor where the levels take longer to be drawn
 #[test]
 fn photos_past_the_room_settle_slowly() {
@@ -419,6 +467,23 @@ fn photos_past_the_room_rest_zoomed_back() {
     super::close();
     let cards = Others::new().cards;
     let mut stage = Stage::open(&cards.fixture, true, None);
+    rests_zoomed_back(test, &mut stage, &cards);
+}
+
+/// Nor with thousands
+#[test]
+fn thousands_of_photos_rest_zoomed_back() {
+    let test = "others::thousands_of_photos_rest_zoomed_back";
+    super::close();
+    let mut cards = Cards::new();
+    let group = cards.group(3000, 0, GRAY, 0);
+    cards.show(&[group]);
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    let _budget = super::memory::Budget::of(128 << 20);
+    rests_zoomed_back(test, &mut stage, &cards);
+}
+
+fn rests_zoomed_back(test: &str, stage: &mut Stage, cards: &Cards) {
     let look = Others::look().moved(0.3, 0.4);
     stage.tab("others").send(&cards.page.clone().whole(), |header| look.put(header));
     stage.still();

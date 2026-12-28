@@ -1390,6 +1390,9 @@ const FAR_EVERY: Duration = Duration::from_secs(2);
 /// photos had again come one after another, and each had them drawn again
 const LEVELS_QUIET: Duration = Duration::from_millis(100);
 const LEVELS_EVERY: Duration = Duration::from_secs(1);
+/// How long one tile of those levels, drawn by itself past half the images'
+/// budget, waits at most for the next of its photos
+const LEVELS_WAIT: Duration = Duration::from_secs(5);
 /// How long after an edit out of view the levels standing in as the view
 /// zooms out are drawn again for it, and how long at most while more come, as
 /// others work in the file
@@ -2106,6 +2109,8 @@ struct DrawnTile {
     draft: bool,
     photos: bool,
     soft: Vec<Rect>,
+    lacks: std::collections::HashSet<String>,
+    lacked: bool,
     resized: Vec<Rect>,
     coarse: Coarse,
     /// The images it was drawn with and where, in units, by id
@@ -2122,7 +2127,7 @@ impl Coarse {
 
 impl DrawnTile {
     fn new(key: TileKey, tex: Arc<Tex>) -> DrawnTile {
-        DrawnTile { key, tex, stale: false, seen: false, dirt: Vec::new(), draft: false, photos: false, soft: Vec::new(), resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new() }
+        DrawnTile { key, tex, stale: false, seen: false, dirt: Vec::new(), draft: false, photos: false, soft: Vec::new(), lacks: Default::default(), lacked: false, resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new() }
     }
 }
 
@@ -2153,6 +2158,10 @@ struct Tile {
     photos: bool,
     /// Where images in it came sharper, in units. All of it if none's noted
     soft: Vec<Rect>,
+    /// Photos it was drawn without, or with smaller than it needs
+    lacks: std::collections::HashSet<String>,
+    /// One of those came since
+    lacked: bool,
     /// Where images in it were swapped for other sizes, in units, drawn from
     /// those once it's drawn again for something else
     resized: Vec<Rect>,
@@ -2611,6 +2620,14 @@ pub struct Painter {
     far_redrawn: Instant,
     /// When a level between's were
     levels_redrawn: Instant,
+    /// Whether its photos and those on their way take more than half their
+    /// budget, and the tile drawn with all of its own before the next then
+    crowded: bool,
+    finishing: Option<TileKey>,
+    finished: Option<TileKey>,
+    /// The photos the last view Vello drew lacked, or had smaller than it
+    /// needs, and where they're seen, in units
+    lacking: Vec<(String, Rect)>,
     /// When the first and the last edits out of view came that the levels
     /// standing in are yet to be drawn again for
     unseen: Option<(Instant, Instant)>,
@@ -3035,6 +3052,10 @@ impl Painter {
             levels_begun: false,
             far_redrawn: Instant::now(),
             levels_redrawn: Instant::now(),
+            crowded: false,
+            finishing: None,
+            finished: None,
+            lacking: Vec::new(),
             unseen: None,
             only_unseen: false,
             opening: None,
@@ -4663,12 +4684,12 @@ impl Painter {
         let photos_wait = LEVELS_QUIET.saturating_sub(self.image_came_at.elapsed()).min(LEVELS_EVERY.saturating_sub(self.levels_redrawn.elapsed()));
         let photos = |tiles: &IdMap<TileKey, Tile>, key: &TileKey| !photos_wait.is_zero() && tiles.get(key).is_some_and(|tile| tile.draft && !tile.stale);
         let ahead_missing: Vec<TileKey> = if full { Vec::new() } else { ahead.iter().copied().filter(|key| !ready(&self.tiles, key)).collect() };
-        let between_missing: Vec<TileKey> = if full || zooming || self.moved.elapsed() < PAN_STILL { Vec::new() } else { levels.iter().copied().filter(|key| !ready(&self.tiles, key) && !unseen(&self.tiles, key) && !photos(&self.tiles, key)).collect() };
+        let mut between_missing: Vec<TileKey> = if full || zooming || self.moved.elapsed() < PAN_STILL { Vec::new() } else { levels.iter().copied().filter(|key| !ready(&self.tiles, key) && !unseen(&self.tiles, key) && !photos(&self.tiles, key)).collect() };
         let between_waits = !full && !zooming && levels.iter().any(|key| !ready(&self.tiles, key) && !unseen(&self.tiles, key) && !photos(&self.tiles, key));
         let images_quiet = self.image_came_at.elapsed() >= IMAGES_QUIET || self.far_redrawn.elapsed() >= FAR_EVERY;
         // The furthest level changes as the zoom goes out, past which the
         // one there is stands in till it's still
-        let far_missing: Vec<TileKey> = match zooming && self.tiles.keys().any(|key| key.px <= far.first().map_or(0, |key| key.px)) {
+        let mut far_missing: Vec<TileKey> = match zooming && self.tiles.keys().any(|key| key.px <= far.first().map_or(0, |key| key.px)) {
             true => Vec::new(),
             // One there that's out of date waits till images stop coming
             // in, as a file opens, and the view's still, as each takes long
@@ -4678,10 +4699,44 @@ impl Painter {
         // The furthest drawn while the zoom changed is drawn again exactly
         // once it's been still a while, as is one out of date, as units of
         // other levels standing in for its own can look wrong
-        let far_rough: Vec<TileKey> = match zooming || !images_quiet || self.moved.elapsed() < VELLO_STILL {
+        let mut far_rough: Vec<TileKey> = match zooming || !images_quiet || self.moved.elapsed() < VELLO_STILL {
             true => Vec::new(),
             false => far.iter().copied().filter(|key| self.tiles.get(key).is_some_and(|tile| !tile.exact) && !unseen(&self.tiles, key)).collect(),
         };
+        // All asking for their photos at once, those took many times what
+        // there's room for, and pushed each other's out. Past half of it each
+        // is drawn with all of its own before the next, for those to go first
+        let still = !full && !zooming && self.moved.elapsed() >= PAN_STILL;
+        self.finer_since();
+        let left = still && levels.iter().chain(&far).any(|key| !ready(&self.tiles, key) || self.finishing == Some(*key) || self.can_finer(key));
+        self.crowded = left && (self.crowded || self.images.bytes() + self.asked.keys().filter_map(|key| self.coming(key)).sum::<usize>() > self.images_budget() / 2);
+        let mut levels_wait = false;
+        if self.crowded {
+            let waits = |key: &TileKey| self.waits_for_photos(key);
+            let of_far = |key: &TileKey| far.contains(key) && self.tiles.contains_key(key);
+            between_missing = levels.iter().copied().filter(|key| !ready(&self.tiles, key) && !unseen(&self.tiles, key)).collect();
+            let finishing = self.finishing.filter(|key| (levels.contains(key) || of_far(key)) && (!ready(&self.tiles, key) || waits(key) || self.can_finer(key)));
+            // The nearest of its level to the last, as photos over the edge
+            // of both are still there then, not had again
+            let nearest = |keys: &mut dyn Iterator<Item = &TileKey>| {
+                let first = *keys.next()?;
+                let from = self.finished.unwrap_or(first).area().center();
+                let off = |key: &TileKey| (key.area().center_x() - from.x).hypot(key.area().center_y() - from.y);
+                std::iter::once(first).chain(keys.copied().filter(|key| key.px == first.px)).min_by(|a, b| off(a).total_cmp(&off(b)))
+            };
+            let finishing = finishing.or_else(|| nearest(&mut between_missing.iter().chain(far_missing.iter().filter(|key| of_far(key))).chain(&far_rough)));
+            let finishing = finishing.or_else(|| nearest(&mut levels.iter().chain(&far).filter(|key| self.can_finer(key))));
+            let turn = |key: &TileKey| finishing == Some(*key) && !waits(key);
+            let had = between_missing.len() + far_missing.len() + far_rough.len();
+            between_missing.retain(turn);
+            far_missing.retain(|key| !of_far(key) || turn(key));
+            far_rough.retain(turn);
+            levels_wait = finishing.is_some() || between_missing.len() + far_missing.len() + far_rough.len() < had;
+            self.finishing = finishing;
+            self.finished = finishing.or(self.finished);
+        } else {
+            (self.finishing, self.finished) = (None, None);
+        }
         // While the view moves, tiles it doesn't show yet take the GPU at
         // most half the time, as the browser drawing Figma's frames shares
         // it, and Figma sends none while it waits
@@ -4729,6 +4784,11 @@ impl Painter {
         self.evict_vello(&keep, &spare, furthest);
         if zooming {
             return Some(SETTLE.saturating_sub(self.zoom.1.elapsed()));
+        }
+        if levels_wait {
+            // With its photos still here, before the next tile's
+            let finishing = self.finishing.filter(|key| ready(&self.tiles, key) && !self.waits_for_photos(key));
+            return self.finer_again(here.iter().chain(&finishing)).or(Some(LEVELS_QUIET));
         }
         if between_waits {
             return Some(PAN_STILL.saturating_sub(self.moved.elapsed()).max(Duration::from_millis(1)));
@@ -4808,13 +4868,18 @@ impl Painter {
         tile.vello && tile.coarse.finer_left() && (tile.coarse.finer.is_some() || self.finer.begun.get(key).is_none_or(|times| *times < FINER_TIMES))
     }
 
+    /// Whether a part of tile `key` is to be next
+    fn can_finer(&self, key: &TileKey) -> bool {
+        self.tiles.get(key).is_some_and(|tile| !tile.stale && !tile.draft && tile.exact && self.is_finer_due(key, tile))
+    }
+
     /// Has a part of the first of `keys` drawn again that images came out
     /// coarser in than they're wanted, as fine as they are, split up where
     /// they don't fit. Returns when to go on, if there's any. Each part's drawn
     /// once, so where they don't fit even so they're left coarser
     fn finer_again<'a>(&mut self, mut keys: impl Iterator<Item = &'a TileKey>) -> Option<Duration> {
         self.finer_since();
-        let key = *keys.find(|key| self.tiles.get(key).is_some_and(|tile| !tile.stale && !tile.draft && tile.exact && self.is_finer_due(key, tile)))?;
+        let key = *keys.find(|key| self.can_finer(key))?;
         let wait = PAN_STILL.saturating_sub(self.moved.elapsed().min(self.since_edit())).max(LEVELS_QUIET.saturating_sub(self.image_came_at.elapsed()));
         if !wait.is_zero() {
             return Some(wait);
@@ -4888,7 +4953,7 @@ impl Painter {
         }
         // Wrapped once, as Skia keeps track of a texture's state by the wrap
         let Some((tex, image)) = self.blank.clone() else { return false };
-        self.put_tile(key, Tile { image, tex, used: self.frame, counts: Counts::default(), stale: false, dirt: Vec::new(), seen: false, exact: true, draft: false, photos: false, soft: Vec::new(), resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: true, drawn: 0 });
+        self.put_tile(key, Tile { image, tex, used: self.frame, counts: Counts::default(), stale: false, dirt: Vec::new(), seen: false, exact: true, draft: false, photos: false, soft: Vec::new(), lacks: Default::default(), lacked: false, resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: true, drawn: 0 });
         self.drew = true;
         self.dirty = true;
         true
@@ -5025,6 +5090,7 @@ impl Painter {
                 drop(surface);
                 let kept = had.as_ref().map(|(_, coarse)| coarse).filter(|coarse| !coarse.finer(now));
                 tiles.push(DrawnTile {
+                    lacks: self.lacks_in(&key, had.is_some()),
                     coarse: self.coarse_in(&key, (left, top), kept),
                     #[cfg(test)]
                     drew: self.drew_in(&key, (left, top), had.is_some().then_some(&parts), kept.map_or(&[], |coarse| &coarse.at)),
@@ -5128,6 +5194,7 @@ impl Painter {
                 }
             };
             let tile = DrawnTile {
+                lacks: self.lacks_in(&key, true),
                 coarse,
                 #[cfg(test)]
                 drew: self.drew_in(&key, (left, top), Some(&vec![skia_safe::IRect::from_wh(part.width(), part.height())]), &resized),
@@ -5159,6 +5226,15 @@ impl Painter {
             .collect();
         fewer(&mut parts, PARTS);
         (!parts.is_empty()).then_some(parts)
+    }
+
+    /// The photos the last view drawn lacked that tile `key` shows, and
+    /// those it still lacks where that was drawn over what it `had`
+    fn lacks_in(&self, key: &TileKey, had: bool) -> std::collections::HashSet<String> {
+        let area = key.area();
+        let mut lacks = if had { self.tiles.get(key).map(|tile| tile.lacks.clone()).unwrap_or_default() } else { Default::default() };
+        lacks.extend(self.lacking.iter().filter(|(_, at)| Rect::intersects2(at, &area)).map(|(image, _)| image.clone()));
+        lacks
     }
 
     /// What of tile `key` came out coarser in the last view drawn, from
@@ -5368,13 +5444,13 @@ impl Painter {
         for drawn_tile in drawn.tiles {
             #[cfg(test)]
             let drew = drawn_tile.drew;
-            let DrawnTile { key, tex, stale, seen, dirt, draft, photos, soft, resized, coarse, .. } = drawn_tile;
+            let DrawnTile { key, tex, stale, seen, dirt, draft, photos, soft, lacks, lacked, resized, coarse, .. } = drawn_tile;
             let Some(image) = gpu::images::borrow_texture_from(&mut self.gpu.context, &tex.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None) else {
                 self.retire(tex);
                 continue;
             };
             self.vello_cant.remove(&key);
-            self.put_tile(key, Tile { image, tex, used: self.frame, counts: drawn.counts, stale, dirt, seen, exact, draft, photos, soft, resized, coarse, #[cfg(test)] drew, vello: true, drawn: 0 });
+            self.put_tile(key, Tile { image, tex, used: self.frame, counts: drawn.counts, stale, dirt, seen, exact, draft, photos, soft, lacks, lacked, resized, coarse, #[cfg(test)] drew, vello: true, drawn: 0 });
         }
         self.drew = true;
         self.dirty = true;
@@ -6234,6 +6310,7 @@ impl Painter {
         // kind the present thread shows
         let tex = if !copy { out } else { self.vello_copy(&out, w, h)? };
         let asked_span = super::span::span("units asked");
+        self.lacking.clear();
         for (unit, bounds, kept, drawn) in &asked {
             let (unit, bounds) = (*unit, *bounds);
             // As it was encoded, then what's drawn in it for the view. Their
@@ -6276,6 +6353,12 @@ impl Painter {
                     continue;
                 }
                 self.ask(std::slice::from_ref(image), Some(at));
+            }
+            for key in images().map(name) {
+                if !key.starts_with(RENDER) && !key.starts_with(EFFECT) {
+                    let at = placed.get(key).map_or(vec![bounds], Vec::clone);
+                    self.lacking.extend(self.behind_blurs(at).into_iter().map(|at| (key.to_string(), at)));
+                }
             }
             self.wait_for(missing().map(name), bounds);
             self.drew_with(used().map(name), unit, DREW_WHOLE);
@@ -8353,6 +8436,11 @@ impl Painter {
         let smaller = self.for_next.remove(&key) || sharper && (!upload || self.images.get(&key).is_some_and(|kept| kept.image.width() > img.image.width()));
         if smaller {
             self.note_resized(&key);
+        } else {
+            let drawn = self.drawn_tiles.iter_mut().flat_map(|drawn| &mut drawn.tiles).map(|tile| (&mut tile.lacks, &mut tile.lacked));
+            for (lacks, lacked) in self.tiles.values_mut().map(|tile| (&mut tile.lacks, &mut tile.lacked)).chain(drawn) {
+                *lacked |= lacks.remove(&key);
+            }
         }
         let drew = if smaller { Default::default() } else { self.image_units.remove(&key).unwrap_or_default() };
         if sharper {
@@ -9193,21 +9281,9 @@ impl Painter {
         let uses = || self.vello_uses.values().flat_map(|(drawn_px, uses)| uses.iter().map(move |(key, width, at)| (key, *width, *at, *drawn_px)));
         let mut areas: Vec<(Rect, f32)> = Vec::new();
         if self.moved.elapsed() >= PAN_STILL {
-            // With nothing left to draw, those aren't to be, as there's no room
-            let yet = |key: &TileKey| self.unfinished && self.tiles.get(key).is_none_or(|tile| tile.stale || tile.draft || !tile.exact || self.is_finer_due(key, tile));
-            let levels = self.between.iter().chain(self.tiles.keys().filter(|key| key.px() == furthest)).map(|key| (key.area(), key.px(), yet(key)));
-            let (yet, mut drawn): (Vec<_>, Vec<_>) = levels.partition(|(.., yet)| *yet);
-            areas.extend(yet.into_iter().map(|(area, px, _)| (area, px)));
-            // Those drawn that more images are coming for
-            let coming = |key: &str| self.asked.get(key).is_some_and(|width| self.images.get(key).is_none_or(|img| img.image.width().max(img.image.height()) < super::run::fitted(img.original, *width) as i32));
-            for (key, _, at, _) in uses() {
-                if drawn.is_empty() {
-                    break;
-                }
-                if drawn.iter().any(|(area, ..)| Rect::intersects2(&at, area)) && coming(key) {
-                    areas.extend(drawn.extract_if(.., |(area, ..)| Rect::intersects2(&at, area)).map(|(area, px, _)| (area, px)));
-                }
-            }
+            // Not those yet to be begun, which ask for theirs once they are
+            let levels = self.between.iter().chain(self.tiles.keys().filter(|key| key.px() == furthest));
+            areas.extend(levels.filter(|key| self.is_begun(key)).map(|key| (key.area(), key.px())));
         }
         let mut unfinished = false;
         need.reserve(self.images.len());
@@ -9221,6 +9297,34 @@ impl Painter {
             }
         }
         unfinished
+    }
+
+    /// Whether tile `key` of the levels further out has been drawn, but not
+    /// with all its photos yet
+    fn is_begun(&self, key: &TileKey) -> bool {
+        if self.crowded {
+            return self.finishing == Some(*key);
+        }
+        // With nothing left to draw, one's as it stays, as there's no room
+        self.is_drawing(key) || self.tiles.get(key).is_some_and(|tile| self.unfinished && (tile.draft && tile.lacked || self.is_finer_due(key, tile)) || tile.lacks.iter().any(|key| self.coming(key).is_some()))
+    }
+
+    /// Whether photos tile `key` was drawn without are still coming
+    fn waits_for_photos(&self, key: &TileKey) -> bool {
+        self.image_came_at.elapsed() < LEVELS_WAIT && self.tiles.get(key).is_some_and(|tile| !tile.stale && tile.lacks.iter().any(|key| self.coming(key).is_some()))
+    }
+
+    /// About the bytes photo `key` takes once it's come, if it's been asked
+    /// for bigger than it's here
+    fn coming(&self, key: &str) -> Option<usize> {
+        let width = *self.asked.get(key).filter(|_| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !self.failed.contains_key(key))?;
+        let img = self.images.get(key);
+        let (side, narrow) = match img {
+            Some(img) => (super::run::fitted(img.original, width) as f64, img.image.width().min(img.image.height()) as f64 / img.image.width().max(img.image.height()) as f64),
+            None => (width, 1.0),
+        };
+        let here = img.is_some_and(|img| img.image.width().max(img.image.height()) as f64 >= side);
+        (!here).then_some((side * side * narrow * 4.0 * 4.0 / 3.0) as usize)
     }
 
     /// `fit_images` within `budget`, which with none is what the view and
@@ -10417,12 +10521,28 @@ impl Painter {
             let from = seen.iter().filter(|(area, _)| Rect::intersects2(&near, area)).map(|(_, from)| *from).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
             seen.extend(from.map(|from| (bounds, from)));
         }
-        let hits = |key: TileKey| Some((key, self.dirt_of(key, seen.iter().filter(|(_, from)| drawn_otherwise(key.px(), *from)).map(|(area, _)| area))?));
+        // The levels further out were drawn with all but those they lacked,
+        // let go of since, as together they need more than there's room for
+        let had_it = |key: TileKey| {
+            let drawn = || self.drawn_tiles.iter().flat_map(|drawn| &drawn.tiles).any(|tile| tile.key == key && tile.lacked);
+            key.px != self.level && self.tiles.get(&key).is_none_or(|tile| !tile.lacked && tile.vello && tile.exact) && !drawn()
+        };
+        let otherwise = |key: TileKey| {
+            let had = had_it(key);
+            move |from: (f32, f32)| drawn_otherwise(key.px(), from) && (from == ANY_ZOOM || !had)
+        };
+        let hits = |key: TileKey| {
+            let otherwise = otherwise(key);
+            Some((key, self.dirt_of(key, seen.iter().filter(|(_, from)| otherwise(*from)).map(|(area, _)| area))?))
+        };
         let tiles: Vec<(TileKey, Vec<Rect>)> = self.tiles.keys().filter_map(|key| hits(*key)).collect();
         let mut hit: IdMap<TileKey, Vec<Rect>> = self.drawn_tiles.iter().flat_map(|drawn| drawn.tiles.iter().map(|tile| tile.key)).filter_map(hits).collect();
         let pending = self.pending.as_ref().is_some_and(|pending| hits(pending.key).is_some());
         // Those further out that show the same but for how it's averaged
-        let same = |key: TileKey| Some((key, self.dirt_of(key, seen.iter().filter(|(_, from)| !drawn_otherwise(key.px(), *from)).map(|(area, _)| area))?));
+        let same = |key: TileKey| {
+            let otherwise = otherwise(key);
+            Some((key, self.dirt_of(key, seen.iter().filter(|(_, from)| !otherwise(*from)).map(|(area, _)| area))?))
+        };
         let resized = self.tile_keys().filter_map(same).collect();
         self.soil_resized(resized);
         for (key, new) in tiles {
@@ -11906,7 +12026,7 @@ impl Painter {
         if margin == 0 {
             self.scratch.push((margin, if msaa { 0 } else { ss }, scratch));
         }
-        Some(Tile { image, tex, used: self.frame, counts, stale: false, dirt: Vec::new(), seen: false, exact, draft: draft || blurry, photos: false, soft: Vec::new(), resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: false, drawn: 0 })
+        Some(Tile { image, tex, used: self.frame, counts, stale: false, dirt: Vec::new(), seen: false, exact, draft: draft || blurry, photos: false, soft: Vec::new(), lacks: Default::default(), lacked: false, resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: false, drawn: 0 })
     }
 
     /// The color of the page, which what's right on it and blends blends
