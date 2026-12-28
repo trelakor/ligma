@@ -850,7 +850,7 @@ fn an_edit_leaves_units_where_they_are() {
             // Three times over those changed, and those of the frame it's in,
             // or of all it's between where what changes is far apart
             let around = match (edit.name, what) {
-                ("a component's copies" | "delete and paste", _) | ("reorder", "undone and redone") => units * 3,
+                ("a component's copies", _) | ("reorder", "undone and redone") => units * 3,
                 ("drag a layer" | "type" | "drag a frame" | "reorder", _) => units / 3,
                 _ => 8,
             };

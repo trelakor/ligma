@@ -631,8 +631,8 @@ struct Regrouping<'a> {
 }
 
 /// What `Tree::units` made last of each subtree split into units, by its
-/// place, for the same subtree in the same place to make the same units
-/// again without walking it: walking all of a big file's tree took
+/// node and where it's drawn, for the same subtree there to make the same
+/// units again without walking it: walking all of a big file's tree took
 /// milliseconds each frame of an edit
 #[derive(Default)]
 struct Made {
@@ -1996,12 +1996,20 @@ impl Tree {
         // whole or a node's sent again under its id, see `apply` and `renew`
         let content = self.content(id);
         let same_clips = |was: &[(u32, [u32; 9], u64, bool)]| was.len() == clips.len() && was.iter().zip(clips.iter()).all(|((fill, at, content, alone), (now, m, now_alone))| fill == now && *at == bits(m) && *content == self.content(*now) && alone == now_alone);
-        if let Some(was) = regrouping.made.subtrees.remove(&place) {
+        // Not by its place among the rest, as a layer put in or taken out
+        // moves all after it to another. Nothing in it is hot, as whatever
+        // something hot is in is hot too
+        let known = {
+            let mut hasher = rt::Mixer::new();
+            (id, bits(&at)).hash(&mut hasher);
+            hasher.finish()
+        };
+        if let Some(was) = regrouping.made.subtrees.remove(&known) {
             if was.id == id && was.content == content && was.depth == depth && was.at == bits(&at) && same_clips(&was.clips) && !was.keys.iter().any(|key| regrouping.last.contains_key(key)) {
                 let start = out.len;
                 out.again(was.units.clone());
                 regrouping.keys.extend_from_slice(&was.keys);
-                regrouping.subtrees.insert(place, Subtree { units: start..out.len, ..was });
+                regrouping.subtrees.insert(known, Subtree { units: start..out.len, ..was });
                 return;
             }
         }
@@ -2010,7 +2018,7 @@ impl Tree {
         if regrouping.hot == hot_before && regrouping.owned == owned_before {
             let clips = clips.iter().map(|(fill, m, alone)| (*fill, bits(m), self.content(*fill), *alone)).collect();
             let keys = regrouping.keys[keys_before..].to_vec();
-            regrouping.subtrees.insert(place, Subtree { id, content, depth, at: bits(&at), clips, units: start..out.len, keys });
+            regrouping.subtrees.insert(known, Subtree { id, content, depth, at: bits(&at), clips, units: start..out.len, keys });
         }
     }
 
