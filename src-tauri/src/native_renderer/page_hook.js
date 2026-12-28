@@ -1163,7 +1163,7 @@ onmessage = async (event) => {
         left: ${left}px; top: ${top}px; width: ${Math.max(0, width)}px; height: ${Math.max(0, height)}px;
       }`;
     // Over the panels' color appearance.rs gives them (its `SEAM`)
-    style.textContent = `
+    const css = `
       html > body:has(.gpu-view-content), html .gpu-view-content, html .gpu-view-content > canvas {
         background-color: transparent !important; background-image: none !important;
       }
@@ -1172,6 +1172,9 @@ onmessage = async (event) => {
       ${strip("html::after", 0, r.bottom, w, h - r.bottom)}
       ${strip("body::before", 0, r.top, r.left, r.height)}
       ${strip("body::after", r.right, r.top, w - r.right, r.height)}`;
+    // Set again only as it changes, as it has all of the page styled again,
+    // and Ligma has Figma draw by telling it the window's changed size
+    if (style.textContent !== css) style.textContent = css;
   };
   const under = (on) => {
     document.getElementById(STYLE)?.remove();

@@ -37,11 +37,16 @@ const tell = (type, event = {}) => {
 };
 const timers = [];
 
+const byId = new Map();
 class Element {
   style = { setProperty() {} };
   dataset = {};
-  append() {}
-  remove() {}
+  append(element) {
+    if (element.id) byId.set(element.id, element);
+  }
+  remove() {
+    byId.delete(this.id);
+  }
   querySelector() {
     return null;
   }
@@ -101,7 +106,7 @@ Object.assign(page, {
     timeline: { currentTime: 0 },
     addEventListener: listen,
     createElement: () => new Element(),
-    getElementById: () => null,
+    getElementById: (id) => byId.get(id) ?? null,
     querySelector: (selector) => (count("queries"), selector.includes("objects_panel") && count("looks for rows"), selector.includes("canvas") ? canvas : null),
     getElementsByTagName: () => (count("element counts"), { length: 12000 }),
   },
@@ -337,6 +342,22 @@ await check("what's worked out from the scene is again as it changes, and each s
   const later = hook.playback;
   delete performance.now;
   ok(later > changed, "not a second later");
+  taken();
+});
+await check("the page is styled again only as the canvas moves, not each time the window's said to change size", async () => {
+  hook.replace(false);
+  hook.replace(true);
+  const style = byId.get("ligma-native-under");
+  let [css, sets] = [style.textContent, 0];
+  Object.defineProperty(style, "textContent", { get: () => css, set: (value) => (sets++, (css = value)) });
+  for (let i = 0; i < 3; i++) tell("resize");
+  is(sets, 0, "times set as it was");
+  page.innerWidth += 100;
+  tell("resize");
+  page.innerWidth -= 100;
+  ok(sets === 1 && css.includes("width: 2020px"), "not as the window's changed size");
+  tell("resize");
+  send(frame({ updateMode: 0 }));
   taken();
 });
 await check("a hidden tab isn't looked through for the layers panel, and is once it's shown", async () => {
