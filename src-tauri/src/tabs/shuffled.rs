@@ -1198,6 +1198,8 @@ once! {
     sized_as_a_tab_opens: "open 0; open 1; + size 0 430 320; + size 0 460 340; + size 0 490 360; + size 0 520 380; + size 0 550 400; + size 0 580 420; + size 0 610 440; + size 0 640 460; + size 0 670 480; + size 0 700 500; + size 0 730 520; + size 0 760 540";
     /// The tab bar stayed as wide as the window was
     scaled_as_it_is_sized: "zoom 2; + size 3 365 12";
+    /// Its other half slept on, and it was over all of the window
+    a_half_selected_after_both_slept: "open 0; open 1; split 0 1; rest; select 1";
     /// It was left blank
     crashed_again: "open 0; crash 0; crash 0";
 }

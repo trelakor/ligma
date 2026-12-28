@@ -1574,6 +1574,7 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
         fit_tab_bar(app, &window);
     }
     show_snapshot(app, &window, snapshot.as_deref());
+    let woken = wake.is_some();
     if let Some(url) = wake {
         // Fails if the old webview is still closing, or as WebView2 ends.
         // Stay asleep, so selecting the tab again retries
@@ -1647,7 +1648,15 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
     if !previous.is_empty() {
         rest_idle(app);
     }
-    if split.is_some() {
+    if let Some(pair) = split {
+        // The other half slept too, as in a game, and would leave this one
+        // over all of the window. Once, so one that can't be had is let be
+        let asleep = |id: u32| with_tab(app, id, |tab| tab.asleep).unwrap_or(false);
+        let other = pair.into_iter().find(|&other| other != id && woken && !asleep(id) && asleep(other));
+        if let Some(other) = other {
+            select(app, other)?;
+            return select(app, id);
+        }
         layout_split(app, &window);
     }
     push_state(app);
