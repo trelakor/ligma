@@ -3849,7 +3849,8 @@ impl<'a> Drawer<'a> {
             }
         }
 
-        let shown = Matrix::concat(&self.ctm(), &space);
+        // One turned in three dimensions Figma lights as it is flat
+        let shown = if self.lens.is_some() { space } else { Matrix::concat(&self.ctm(), &space) };
         let light = node.ext().light_angle.filter(|angle| angle.is_finite()).unwrap_or(0.0).to_radians() - shown.skew_y().atan2(shown.scale_x()) + std::f32::consts::FRAC_PI_2;
         let values = |m: &Matrix| {
             let mut values = [0.0f32; 9];
