@@ -1179,6 +1179,9 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     #[cfg(windows)]
     if hooked {
         builder = builder.page_script(crate::native_renderer::PAGE_HOOK_JS).transparent(true);
+        if crate::native_renderer::lets_go_of_image_files() {
+            builder = builder.page_script(crate::native_renderer::IMAGE_FILES_JS);
+        }
     }
     #[cfg(target_os = "macos")]
     {

@@ -23,7 +23,8 @@
 //!
 //! For development, `LIGMA_NATIVE_RENDERER=1` turns it on whatever the
 //! setting, and `LIGMA_NATIVE_DEV=1` offers the dev tools in `run::action`,
-//! which write what they find to Ligma's log folder
+//! which write what they find to Ligma's log folder. `LIGMA_IMAGE_FILES=1`
+//! has Figma's pages let go of image files Ligma has too (`image_files.rs`)
 
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
@@ -59,6 +60,8 @@ mod hud;
 mod gpu_census;
 #[cfg(windows)]
 mod hung;
+#[cfg(windows)]
+pub(crate) mod image_files;
 #[cfg(windows)]
 mod images;
 #[cfg(windows)]
@@ -232,6 +235,15 @@ pub const PAGE_HOOK_JS: &str = concat!(
     include_str!("native_renderer/page_hook.js"),
     "\n})();\n",
 );
+
+/// And after that, where it `lets_go_of_image_files`
+#[cfg(windows)]
+pub const IMAGE_FILES_JS: &str = include_str!("native_renderer/image_files.js");
+
+#[cfg(windows)]
+pub fn lets_go_of_image_files() -> bool {
+    switched!("LIGMA_IMAGE_FILES")
+}
 
 /// Counts what Figma's own renderer holds in GPU memory, for the stats
 #[cfg(windows)]

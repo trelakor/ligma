@@ -1,5 +1,5 @@
-// What Ligma's canvas renderer runs in Figma's page, page_hook.js, page.js and
-// stats_panel.js, against stand-ins for the page, in node alone:
+// What Ligma's canvas renderer runs in Figma's page, page_hook.js, page.js,
+// stats_panel.js and image_files.js, against stand-ins for the page, in node alone:
 //
 //   npm run test:page
 //
@@ -8,7 +8,8 @@
 // all of a wide frame's layers at once, or work while nothing's traced or the
 // tab's hidden. Then what each frame Figma sends costs its page, by what's
 // going on, is counted. Takes another page_hook.js, page.js,
-// stats_panel.js and modules.rs to run instead, to compare with
+// stats_panel.js, modules.rs and image_files.js to run instead, to compare
+// with
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -27,6 +28,7 @@ const hookCode = read(process.argv[2] ?? path.join(from, "page_hook.js"));
 const pageCode = read(process.argv[3] ?? path.join(from, "page.js"));
 const statsCode = read(process.argv[4] ?? path.join(from, "stats_panel.js"));
 const modulesCode = read(process.argv[5] ?? path.join(from, "../modules.rs")).match(/const PAGE_JS: &str = r##"([\s\S]*?)"##;/)[1];
+const filesCode = read(process.argv[6] ?? path.join(from, "image_files.js"));
 
 const page = globalThis;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1437,6 +1439,221 @@ await check("no frames are handed over once Ligma's given up, by what it has eve
   delete window.__ligmaHook;
   (0, eval)(script);
   window.__ligmaHook = hook;
+});
+// A stand-in for Figma's engine: values its wasm has by number, in a table of
+// their own, and some ways they're read of it, with image_files.js in the page
+// and Ligma to answer it
+const engine = (change = (code) => code) => {
+  const disk = new Map();
+  const reads = [];
+  // What Ligma shares with the page, once it's told
+  const memory = new Uint8Array(7000);
+  let told;
+  const share = (number) => told({ additionalData: { ligmaFiles: number }, getBuffer: () => memory.buffer });
+  const page = vm.createContext({
+    chrome: { webview: { addEventListener: (name, on) => (told = on) } },
+    location: { hostname: "www.figma.com", origin: "https://www.figma.com" }, __ligmaHook: { pushTo: "/__ligma_native/x/" }, performance, setTimeout, structuredClone, Blob,
+    crypto: globalThis.crypto, requestIdleCallback: (run) => setTimeout(run), WebAssembly: { instantiate: (code, imports) => imports, instantiateStreaming: (code, imports) => imports },
+    XMLHttpRequest: class {
+      open(method, url, async) {
+        Object.assign(this, { hash: url.match(/^https:\/\/www\.figma\.com\/__ligma_native\/x\/file-(.*)$/)[1], async });
+      }
+      overrideMimeType(type) {
+        this.type = type;
+      }
+      send() {
+        reads.push(this.hash);
+        const [hash, number, at] = this.hash.split("-");
+        const bytes = this.async === false && /x-user-defined/.test(this.type) && disk.get(hash);
+        if (number) {
+          this.status = bytes && number === "2" ? 204 : 409;
+          if (this.status === 204) memory.fill(0), memory.set(bytes.subarray(+at, +at + memory.length));
+          return;
+        }
+        this.status = bytes ? 200 : 409;
+        this.responseText = bytes ? Array.from(bytes, (byte) => String.fromCharCode(byte < 128 ? byte : 0xf700 + byte)).join("") : "";
+      }
+    },
+    fetch: async (url, { body }) => {
+      const digest = (bytes) => bytes && createHash("sha256").update(bytes).digest("hex");
+      return { status: 200, json: async () => Object.entries(JSON.parse(body).files).filter(([hash, sum]) => digest(disk.get(hash)) === sum).map(([hash]) => hash) };
+    },
+  });
+  vm.runInContext("window = top = globalThis", page);
+  vm.runInContext(filesCode.replace("const UNREAD = 20000", "const UNREAD = 40").replace("const EVERY = 5000", "const EVERY = 10"), page);
+  const engine = vm.runInContext(change(`(() => {
+    const values = [undefined, null];
+    const unused = [];
+    const memory = new Uint8Array(1e6);
+    const held = new Map();
+    function _JsValue_new(value) {
+      const at = unused.length ? unused.pop() : values.length;
+      values[at] = value;
+      return at;
+    }
+    function _JsValue_deleteSlot(at) {
+      values[at] = undefined;
+      unused.push(at);
+    }
+    function _JsValue_length(at) {
+      return values[at]?.length ?? 0;
+    }
+    function _JsValue_isUint8Array(at) {
+      return values[at] instanceof Uint8Array;
+    }
+    function _JsValue_isUndefined(at) {
+      return values[at] === undefined;
+    }
+    function _JsValue_isNull(at) {
+      return values[at] === null;
+    }
+    const { wasm } = WebAssembly.instantiateStreaming(null, { wasm: { a: _JsValue_new, b: _JsValue_deleteSlot, c: _JsValue_length, d: _JsValue_isUint8Array, e: _JsValue_isUndefined, f: _JsValue_isNull } });
+    globalThis.ImageCppBindings = {};
+    ImageCppBindings.imageDownloaded = (hash, bytes) => void held.set(hash, _JsValue_new(bytes));
+    return {
+      put: wasm.a,
+      free: wasm.b,
+      length: wasm.c,
+      isBytes: wasm.d,
+      isUndefined: wasm.e,
+      isNull: wasm.f,
+      held,
+      value: (at) => values[at],
+      copied: (at) => {
+        memory.set(values[at].subarray(0, 20000), 64);
+        return memory.slice(64, 20064);
+      },
+      byteAt: (at, i) => values[at][i],
+      again: (at) => _JsValue_new(values[at]),
+      same: (at, other) => values[at].every((byte, i) => byte === values[other][i]),
+      inList: (at) => {
+        const list = [];
+        list.push(values[at]);
+        _JsValue_new(list);
+        return list[0];
+      },
+      cloned: (at) => structuredClone({ image: values[at] }).image,
+      blob: (at) => new Blob([values[at]]),
+    };
+  })()`), page);
+  const { imageFiles } = page.__ligmaHook;
+  const bytesOf = (name, size = 20000) => Uint8Array.from({ length: size }, (_, i) => (name.charCodeAt(name.length - 1) * 31 + i * 7 + (i >> 8)) & 255);
+  // As the page's own arrays, made there
+  const array = vm.runInContext("(bytes) => Uint8Array.from(bytes)", page);
+  const download = (hash, { size, onDisk = true } = {}) => {
+    if (onDisk) disk.set(hash, bytesOf(hash, size));
+    page.ImageCppBindings.imageDownloaded(hash, array(bytesOf(hash, size)));
+    return engine.held.get(hash);
+  };
+  const until = async (done, what) => {
+    for (const from = performance.now(); !done(); await wait(5)) if (performance.now() - from > 2000) throw new Error(`${what}: ${JSON.stringify(imageFiles)}`);
+    for (let i = 0; i < 3; i++) {
+      await wait(5);
+      gc();
+    }
+  };
+  return { ...engine, page, share, disk, reads, imageFiles, bytesOf, array, download, until };
+};
+const same = (a, b) => a?.length === b.length && Buffer.compare(Buffer.from(a), Buffer.from(b)) === 0;
+await check("an image file that's let go of is read back whichever way it's looked at, and as it was", async () => {
+  const { put, length, isBytes, isUndefined, isNull, held, value, copied, byteAt, again, same: equal, inList, cloned, blob, imageFiles, bytesOf, array, download, until, reads } = engine();
+  is(imageFiles.off, null, "off");
+  const ways = {
+    "copied to the wasm": copied,
+    "a byte of it": (entry, hash) => (byteAt(entry, 100) === bytesOf(hash)[100] ? bytesOf(hash) : null),
+    "copied to another entry": (entry) => value(again(entry)),
+    "put in a list": inList,
+    "given to Figma's scripts": value,
+    cloned,
+    "in a Blob": async (entry) => new Uint8Array(await blob(entry).arrayBuffer()),
+    compared: (entry, hash) => (equal(entry, put(array(bytesOf(hash)))) ? bytesOf(hash) : null),
+  };
+  const names = Object.keys(ways);
+  names.forEach((name, i) => download(`h${i}`));
+  await until(() => imageFiles.letGo === names.length, "let go");
+  const before = reads.length;
+  is(names.map((name, i) => [length, isBytes, isUndefined, isNull].map((ask) => ask(held.get(`h${i}`))).join()), names.map(() => "20000,true,false,false"), "what's asked of each without reading it");
+  is(reads.length, before, "files read for that");
+  for (const [i, name] of names.entries()) {
+    const got = await ways[name](held.get(`h${i}`), `h${i}`);
+    ok(same(got, bytesOf(`h${i}`)) && reads.length === before + i + 1, `${name}: ${got?.length} bytes, ${reads.length - before} files read`);
+  }
+  is(imageFiles.letGo, 0, "still let go of, though read");
+  await until(() => imageFiles.letGo === names.length + 1, "let go of again, with the copy");
+  await wait(30);
+  // All but the one in that list, which is still read
+  is([Math.round(imageFiles.heldMB * 1e3) / 1e3, imageFiles.off], [0.02, null], "MB of them still held");
+});
+await check("an image file comes back through memory Ligma shares, and without it where it doesn't", async () => {
+  const { value, share, imageFiles, bytesOf, download, until, reads } = engine();
+  const entries = ["h1", "h2"].map((hash) => download(hash));
+  await until(() => imageFiles.letGo === 2, "both");
+  for (const [i, [number, asked]] of [[2, ["h1-2-0", "h1-2-7000", "h1-2-14000"]], [1, ["h2-1-0", "h2"]]].entries()) {
+    share(number);
+    reads.length = 0;
+    ok(same(value(entries[i]), bytesOf(`h${i + 1}`)), `other bytes with ${number}`);
+    is(reads, asked, "what's asked of Ligma");
+  }
+  is(imageFiles.off, null, "off");
+});
+await check("only image files Figma downloaded and Ligma has the very bytes of are let go of", async () => {
+  const { put, free, length, isBytes, value, disk, held, imageFiles, bytesOf, array, download, until, reads } = engine();
+  const own = put(array(bytesOf("made")));
+  disk.set("made", bytesOf("made"));
+  download("nowhere", { onDisk: false });
+  download("other");
+  disk.set("other", bytesOf("others"));
+  download("little", { size: 5000 });
+  const changed = download("changed");
+  const last = download("ok");
+  await until(() => imageFiles.letGo === 2, "the two of them");
+  // One written to since it's come back is another
+  value(changed)[3] ^= 255;
+  await wait(200);
+  gc();
+  is([imageFiles.letGo, length(last), value(changed)[3]], [1, 20000, bytesOf("changed")[3] ^ 255], "let go of");
+  const before = reads.length;
+  for (const entry of [own, ...["nowhere", "other", "little"].map((hash) => held.get(hash))]) ok(value(entry).length >= 5000, "gone");
+  is(reads.length, before, "read of the others");
+  // An entry that's freed is had by something else
+  free(last);
+  const other = {};
+  is([put(other) === last, value(last) === other, imageFiles.letGo, length(last), isBytes(last)], [true, true, 0, 0, false], "the entry it had");
+});
+await check("an image file that can't be read back is an error, never other bytes, and no more are let go of", async () => {
+  const { length, value, disk, imageFiles, bytesOf, download, until } = engine();
+  const [gone, short] = ["gone", "short"].map((hash) => download(hash));
+  await until(() => imageFiles.letGo === 2, "both");
+  disk.delete("gone");
+  disk.set("short", bytesOf("short").slice(1));
+  for (const entry of [gone, short]) {
+    let error;
+    try {
+      value(entry);
+    } catch (thrown) {
+      error = thrown;
+    }
+    ok(/bytes/.test(error?.message), `${error}`);
+  }
+  // Should it be there again after all
+  disk.set("gone", bytesOf("gone"));
+  ok(same(value(gone), bytesOf("gone")), "not read once it's back");
+  download("next");
+  await wait(150);
+  is([imageFiles.letGo, length(short), !!imageFiles.off], [1, 20000, true], "let go of after");
+});
+await check("image files are left alone where Figma's engine isn't as expected", async () => {
+  for (const [what, change] of [
+    ["another length", (code) => code.replace("?.length ?? 0", "?.length + 1")],
+    ["no such function", (code) => code.replaceAll("_JsValue_isNull", "_JsValue_nothing")],
+    ["another table", (code) => code.replace("const values = [undefined, null];", "const values = Object.setPrototypeOf([undefined, null], Object.create(Array.prototype));")],
+  ]) {
+    const { value, length, held, imageFiles, download, reads } = engine(change);
+    download("h1");
+    await wait(120);
+    is([!!imageFiles.off, imageFiles.letGo, value(held.get("h1")).length, reads.length], [true, 0, 20000, 0], what);
+    ok(length(held.get("h1")) >= 20000, what);
+  }
 });
 await check("nothing went wrong", async () => is([hook.error, uncaught], [null, []], "the hook's error, and the page's"));
 

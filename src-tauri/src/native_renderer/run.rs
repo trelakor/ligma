@@ -20,7 +20,8 @@ use super::present::{Device, Hub, Screen};
 use super::render::{Gpu, Msg, Offscreen, Painter, Request, View};
 use super::rest::{Nudge, Resting, LULL, TICKS};
 use super::uploads::Uploads;
-use super::stats;
+use super::{image_files, stats};
+use crate::webview2::Answer;
 
 const PAGE_JS: &str = include_str!("page.js");
 
@@ -241,7 +242,7 @@ fn start_pushing(webview: &Webview) -> bool {
         };
         let prefix = format!("{}://{host}/__ligma_native/{}/", url.scheme(), pushed().secret);
         let (send, receive) = mpsc::channel();
-        let (tab, added_tab) = (label.clone(), label.clone());
+        let (app, tab, added_tab) = (webview.app_handle().clone(), label.clone(), label.clone());
         crate::webview2::intercept(
             webview,
             prefix,
@@ -272,18 +273,32 @@ fn start_pushing(webview: &Webview) -> bool {
                 } else if let Some((number, part)) = key.strip_prefix("part-").and_then(|part| part.split_once('-')) {
                     // Only what's written to the memory as it was last shared
                     let shared = number.parse().ok().and_then(|number| crate::webview2::shared_with(&tab, IMAGE_BYTES, number));
-                    let Some(shared) = shared else { return false };
+                    let Some(shared) = shared else { return Answer::Refused };
                     // The page writes nothing more to the slot till this is
                     // answered, and this is the main thread, the only one
                     // that lets go of the memory
                     let put = pushed().put_part(part, unsafe { std::slice::from_raw_parts(shared.ptr, shared.len) });
                     let_go_if_off();
-                    return put;
+                    return if put { Answer::Taken } else { Answer::Refused };
+                } else if let Some(asked) = key.strip_prefix("file-") {
+                    return image_files::read(&tab, asked, |number| crate::webview2::shared_with(&tab, image_files::PART_BYTES, number));
+                } else if key == "files" {
+                    return image_files::ask(&tab, &body, spilled, || {
+                        // Once the main thread's done with this, which may be
+                        // in the middle of making a tab
+                        let (app, tab) = (app.clone(), tab.clone());
+                        std::thread::spawn(move || {
+                            crate::webview2::unshare_closed(&app, image_files::PART_BYTES);
+                            if let Some(webview) = app.get_webview(&tab) {
+                                crate::webview2::share(&webview, image_files::PART_BYTES, "ligmaFiles", |_| {});
+                            }
+                        });
+                    });
                 } else {
                     pushed().put(key, body);
                     let_go_if_off();
                 }
-                true
+                Answer::Taken
             },
             move |added| {
                 // Kept as it's set up, not as it's waited for, so one set up
@@ -1850,6 +1865,7 @@ fn read_ring(app: AppHandle, tab: String, ring: crate::webview2::Shared) {
                     reading.retain(|(reading, _)| *reading != tab);
                     drop(reading);
                     crate::webview2::unshare_closed(&app, IMAGE_BYTES);
+                    crate::webview2::unshare_closed(&app, image_files::PART_BYTES);
                     crate::webview2::unshare(&app, ring, move || READING.lock().unwrap().iter().any(|(reading, _)| *reading == tab));
                     return;
                 }
@@ -1999,6 +2015,7 @@ pub fn draws(label: &str) -> bool {
 /// What tab `label`'s webview before had set up doesn't carry over to one
 /// made again under that label
 pub fn webview_made(label: &str, hooked: bool) {
+    image_files::page_gone(label);
     pushed().tabs.lock().unwrap().remove(label);
     let mut with = HOOKED.lock().unwrap();
     if hooked {
@@ -2018,6 +2035,7 @@ pub fn tab_shown() {
 
 /// Tab `label` is closed for good, not asleep, hidden or loading again
 pub fn tab_closed(label: &str) {
+    image_files::page_gone(label);
     if let Some(ctx) = &*CTX.lock().unwrap() {
         ctx.closed.lock().unwrap().push(label.into());
         ctx.tabs.tell();
@@ -2260,6 +2278,7 @@ fn remove_folder(path: &std::path::Path) {
 
 /// Removes this process's as it quits, and has none made after
 pub(super) fn remove_originals() {
+    image_files::quit();
     if let Some(dir) = ORIGINALS.get_or_init(|| None) {
         // Tried again where one was being written
         for _ in 0..5 {
@@ -2380,8 +2399,13 @@ fn spill(hash: &str, bytes: &[u8]) {
 }
 
 fn unspill(hash: &str) -> Option<Vec<u8>> {
+    std::fs::read(spilled(hash)?).ok()
+}
+
+/// Where image fill `hash`'s original is on disk, once all of it is
+fn spilled(hash: &str) -> Option<PathBuf> {
     (*SPILLED.lock().unwrap().as_ref()?.get(hash)?)?;
-    std::fs::read(original_path(hash)?).ok()
+    original_path(hash)
 }
 
 /// Longest side of the copy of an image fill kept on disk beside its

@@ -31,6 +31,7 @@ use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCES
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT,
 };
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, FindWindowExW, KillTimer, PeekMessageW, PostQuitMessage, SetTimer, MSG, PM_REMOVE, WM_QUIT,
 };
@@ -452,8 +453,15 @@ pub fn try_suspend(webview: &Webview, done: impl FnOnce(bool) + Send + 'static) 
     });
 }
 
+/// What a page's told of a request Ligma answers itself (see `intercept`)
+pub enum Answer {
+    Taken,
+    Refused,
+    Bytes(Vec<u8>),
+}
+
 /// Answers the requests tab `webview` makes to addresses starting with
-/// `prefix` itself, with an empty response, so they never reach the
+/// `prefix` itself, mostly with an empty response, so they never reach the
 /// network: `on` gets the rest of the address and the request's body, on
 /// the main thread, and says whether it could be taken. How the native
 /// renderer's page script hands Ligma what it reads, as Figma tabs get no
@@ -461,7 +469,7 @@ pub fn try_suspend(webview: &Webview, done: impl FnOnce(bool) + Send + 'static) 
 pub fn intercept(
     webview: &Webview,
     prefix: String,
-    on: impl Fn(&str, Vec<u8>) -> bool + Send + 'static,
+    on: impl Fn(&str, Vec<u8>) -> Answer + Send + 'static,
     added: impl FnOnce(bool) + Send + 'static,
 ) {
     let result = webview.with_webview(move |platform| unsafe {
@@ -471,52 +479,61 @@ pub fn intercept(
         let Ok(core) = platform.controller().CoreWebView2() else {
             return added(false);
         };
-        let environment = platform.environment();
-        let filter = windows_core::HSTRING::from(format!("{prefix}*"));
-        let filtered = match core.cast::<ICoreWebView2_22>() {
-            Ok(core) => core.AddWebResourceRequestedFilterWithRequestSourceKinds(
-                &filter,
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-                COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-            ),
-            Err(_) => core.AddWebResourceRequestedFilter(&filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL),
-        };
-        if filtered.is_err() {
-            return added(false);
-        }
-        let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
-            let Some(args) = args else { return Ok(()) };
-            let request = args.Request()?;
-            let mut uri = windows_core::PWSTR::null();
-            request.Uri(&mut uri)?;
-            let uri = take_pwstr(uri);
-            let Some(rest) = uri.strip_prefix(prefix.as_str()) else {
-                return Ok(());
-            };
-            let mut body = Vec::new();
-            if let Ok(content) = request.Content() {
-                let mut buffer = vec![0u8; 1 << 20];
-                loop {
-                    let mut read = 0u32;
-                    if content.Read(buffer.as_mut_ptr().cast(), buffer.len() as u32, Some(&mut read)).is_err() || read == 0 {
-                        break;
-                    }
-                    body.extend_from_slice(&buffer[..read as usize]);
-                }
-            }
-            let response = match on(rest, body) {
-                true => environment.CreateWebResourceResponse(None, 204, w!("No Content"), w!(""))?,
-                false => environment.CreateWebResourceResponse(None, 409, w!("Conflict"), w!(""))?,
-            };
-            args.SetResponse(&response)?;
-            Ok(())
-        }));
-        let mut token = 0;
-        added(core.add_WebResourceRequested(&handler, &mut token).is_ok());
+        added(answer(&core, platform.environment(), prefix, on));
     });
     if result.is_err() {
         log::warn!("native renderer: couldn't reach the tab's webview");
     }
+}
+
+/// `intercept`, of the page `core` has
+unsafe fn answer(core: &ICoreWebView2, environment: ICoreWebView2Environment, prefix: String, on: impl Fn(&str, Vec<u8>) -> Answer + 'static) -> bool {
+    let filter = windows_core::HSTRING::from(format!("{prefix}*"));
+    let filtered = match core.cast::<ICoreWebView2_22>() {
+        Ok(core) => core.AddWebResourceRequestedFilterWithRequestSourceKinds(
+            &filter,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+        ),
+        Err(_) => core.AddWebResourceRequestedFilter(&filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL),
+    };
+    if filtered.is_err() {
+        return false;
+    }
+    let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        let request = args.Request()?;
+        let mut uri = windows_core::PWSTR::null();
+        request.Uri(&mut uri)?;
+        let uri = take_pwstr(uri);
+        let Some(rest) = uri.strip_prefix(prefix.as_str()) else {
+            return Ok(());
+        };
+        let mut body = Vec::new();
+        if let Ok(content) = request.Content() {
+            let mut buffer = vec![0u8; 1 << 20];
+            loop {
+                let mut read = 0u32;
+                if content.Read(buffer.as_mut_ptr().cast(), buffer.len() as u32, Some(&mut read)).is_err() || read == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buffer[..read as usize]);
+            }
+        }
+        let response = match on(rest, body) {
+            Answer::Taken => environment.CreateWebResourceResponse(None, 204, w!("No Content"), w!(""))?,
+            Answer::Refused => environment.CreateWebResourceResponse(None, 409, w!("Conflict"), w!(""))?,
+            Answer::Bytes(bytes) => {
+                let stream = SHCreateMemStream(Some(&bytes)).ok_or_else(windows_core::Error::from_thread)?;
+                // Kept out of the cache, which is on disk
+                environment.CreateWebResourceResponse(&stream, 200, w!("OK"), w!("Cache-Control: no-store"))?
+            }
+        };
+        args.SetResponse(&response)?;
+        Ok(())
+    }));
+    let mut token = 0;
+    core.add_WebResourceRequested(&handler, &mut token).is_ok()
 }
 
 /// Memory shared with a tab's page, which it can write to and Ligma read
@@ -841,6 +858,110 @@ mod tests {
                 false => Err("Ligma doesn't see it".into()),
             }
         }
+    }
+
+    /// What image_files.js reads back, as Figma's engine waits for it: how
+    /// long that takes, and that nothing's stuck where Ligma's main thread is
+    /// busy, making another tab or closing this one. From Figma's own address,
+    /// though nothing's asked of it: Ligma answers for the page too
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn a_page_reads_files_back_as_it_waits() {
+        use crate::native_renderer::image_files;
+        use sha2::Digest;
+        const PREFIX: &str = "https://www.figma.com/__ligma_native/test/";
+        // As image_files.js does
+        const READ: &str = "const ask = (key) => { const request = new XMLHttpRequest(); request.open('GET', '/__ligma_native/test/file-' + key, false);
+                request.overrideMimeType('text/plain; charset=x-user-defined'); request.send(); return request; };
+            chrome.webview.addEventListener('sharedbufferreceived', (event) => (window.memory = { bytes: new Uint8Array(event.getBuffer()), number: event.additionalData.ligmaFiles }));
+            window.text = (hash) => { const from = performance.now(), { status, responseText: text } = ask(hash);
+                const array = new Uint8Array(text.length); for (let i = 0; i < array.length; i++) array[i] = text.charCodeAt(i);
+                window.last = array; return [status, array.length, Math.round((performance.now() - from) * 10) / 10]; };
+            window.read = (hash, bytes) => { const from = performance.now(), array = new Uint8Array(bytes); let status;
+                for (let at = 0; at < bytes; at += memory.bytes.length) { status = ask(`${hash}-${memory.number}-${at}`).status; array.set(memory.bytes.subarray(0, bytes - at), at); }
+                window.last = array; return [status, array.length, Math.round((performance.now() - from) * 10) / 10]; }";
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.unwrap();
+        let folder = std::env::temp_dir().join(format!("ligma-test-webview2-files-{}", std::process::id()));
+        let page = Page::open(&folder);
+        // In KB, the first as most are
+        let sizes = [70u32, 1000, 10_000, 40_000];
+        let mut digests = serde_json::Map::new();
+        for size in sizes {
+            let bytes: Vec<u8> = (0..size * 1000).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+            let digest: String = sha2::Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+            digests.insert(format!("image{size}"), digest.into());
+            std::fs::write(folder.join(format!("image{size}")), bytes).unwrap();
+        }
+        let (files, core, environment) = (folder.clone(), page.core.clone(), page.environment.clone());
+        let on = move |key: &str, body: Vec<u8>| match key {
+            "page" => Answer::Bytes(b"<!doctype html><title>test</title>".to_vec()),
+            "files" => image_files::ask("test", &body, |hash| Some(files.join(hash)), || {
+                unsafe { post(&core, &environment, "test files", image_files::PART_BYTES, "ligmaFiles") }.unwrap();
+            }),
+            _ => key.strip_prefix("file-").map_or(Answer::Refused, |asked| image_files::read("test", asked, |number| shared_with("test files", image_files::PART_BYTES, number))),
+        };
+        unsafe {
+            assert!(answer(&page.core, page.environment.clone(), PREFIX.into(), on));
+            page.core.Navigate(&windows_core::HSTRING::from(format!("{PREFIX}page"))).unwrap();
+        }
+        let till = |script: &str, said: &str| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while page.run(script) != said {
+                assert!(Instant::now() < until, "{script} never was {said}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        till("document.title", "\"test\"");
+        page.run(READ);
+        let body = serde_json::json!({ "page": "1", "files": digests }).to_string();
+        page.run(&format!("window.body = {}", serde_json::to_string(&body).unwrap()));
+        till("fetch('/__ligma_native/test/files', { method: 'POST', body }).then((answer) => answer.json()).then((has) => (window.has = has.length)); window.has", "4");
+        till("window.memory?.bytes.length", &image_files::PART_BYTES.to_string());
+        let mut said = Vec::new();
+        for size in sizes {
+            let hash = format!("image{size}");
+            for (how, status) in [("read", 204.0), ("text", 200.0)] {
+                let took: Vec<f64> = (0..3)
+                    .map(|_| {
+                        let answer: [f64; 3] = serde_json::from_str(&page.run(&format!("{how}('{hash}', {size}e3)"))).unwrap();
+                        assert_eq!(answer[..2], [status, size as f64 * 1e3]);
+                        answer[2]
+                    })
+                    .collect();
+                page.run("window.digest = null; crypto.subtle.digest('SHA-256', last).then((digest) => (window.digest = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')))");
+                till("window.digest", &digests[&hash].to_string());
+                said.push(format!("{size} KB as {how} in {took:?} ms"));
+            }
+        }
+        assert_eq!(page.run("[ask('another').status, ask(`another-${memory.number}-0`).status, ask(`image70-${memory.number + 1}-0`).status, ask(`image70-${memory.number}-70001`).status]"), "[409,409,409,409]");
+        let trips = "(() => { const took = Array.from({ length: 40 }, () => { const from = performance.now(); ask('another'); return performance.now() - from; }).sort((a, b) => a - b); return [took[0], took[20], took[39]].map((ms) => Math.round(ms * 10) / 10); })()";
+        said.push(format!("{} ms to be told no, the least, median and most", page.run(trips)));
+        // The main thread making another tab meanwhile, whose wait has it answer
+        page.run("window.got = null; setTimeout(() => (window.got = read('image10000', 10e6)), 30)");
+        let began = Instant::now();
+        let other = Page::open(&folder);
+        said.push(format!("another tab made in {} ms", began.elapsed().as_millis()));
+        till("window.got?.[1]", "10000000");
+        said.push(format!("10 MB beside that in {} ms", page.run("got[2]")));
+        // Or busy with something else, and then closing the tab that waits
+        page.run("setTimeout(() => text('image40000'), 0)");
+        std::thread::sleep(Duration::from_millis(300));
+        let began = Instant::now();
+        unsafe { page.controller.Close() }.unwrap();
+        assert_eq!(other.run("1 + 1"), "2");
+        said.push(format!("closed as it waited in {} ms", began.elapsed().as_millis()));
+        assert!(began.elapsed() < Duration::from_secs(5), "{said:?}");
+        let mut browser = 0;
+        unsafe {
+            other.core.BrowserProcessId(&mut browser).unwrap();
+            let process = OpenProcess(PROCESS_SYNCHRONIZE, false, browser).unwrap();
+            other.controller.Close().unwrap();
+            WaitForSingleObject(process, 10_000);
+        }
+        image_files::page_gone("test");
+        KEPT.lock().unwrap().retain(|(label, ..)| label != "test files");
+        std::fs::remove_dir_all(&folder).unwrap();
+        println!("read back: {}", said.join(", "));
     }
 
     /// Encoded in strips, a picture is the very one it is encoded in one
