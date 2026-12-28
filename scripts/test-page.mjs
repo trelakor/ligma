@@ -984,6 +984,43 @@ await check("which nodes are animated is worked out as the scene or page changes
     page.dispatchEvent = dispatchEvent;
   }
 }));
+await check("components that read a context are told of its changes, and not held once they're off the page", () => {
+  const contexts = page.__ligmaContexts;
+  const context = {};
+  const provider = { tag: 10, type: { _context: context } };
+  const component = () => ({ tag: 0, lanes: 0, return: provider, alternate: null, dependencies: { lanes: 0, firstContext: { context, next: null } } });
+  const [kept, other] = [component(), component()];
+  contexts.begin(provider, context);
+  for (let i = 0; i < 600; i++) contexts.step({ tag: 0 });
+  contexts.found(kept);
+  contexts.finish();
+  const idle = [];
+  page.requestIdleCallback = (run) => idle.push(run);
+  try {
+    const readers = context.__ligmaReaders;
+    let most = 0;
+    for (let i = 0; i < 50000; i++) {
+      const gone = component();
+      readers.add(gone);
+      most = Math.max(most, readers.size);
+      // As React leaves them
+      gone.return = gone.dependencies = null;
+      if (i % 1000 === 999) idle.splice(0).forEach((run) => run());
+    }
+    // One that reads nothing for now, and one being made again
+    const [empty, remade] = [component(), Object.assign(component(), { return: null, dependencies: null, alternate: kept })];
+    empty.dependencies = null;
+    for (const reader of [other, empty, remade]) readers.add(reader);
+    while (!idle.length) readers.add({ return: null, dependencies: null, alternate: null });
+    is([idle.length, readers.size > 4000], [1, true], "asked for once, and nothing gone as they're added");
+    idle.pop()();
+    is([most <= 6000, readers.size, readers.has(empty), readers.has(remade)], [true, 4, true, true], "held");
+    const scheduled = [];
+    is([contexts.tell(provider, context, 4, (at) => scheduled.push(at)), kept.lanes, other.lanes, scheduled.length], [true, 4, 4, 2], "told");
+  } finally {
+    delete page.requestIdleCallback;
+  }
+});
 // What each frame costs the page by what's going on, with layout guides shown,
 // as they are at first: reads of Figma's plugin API and the layers it makes for
 // them, both slow, searches and layouts, bytes copied and made, and time.

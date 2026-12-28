@@ -1463,6 +1463,25 @@ onmessage = async (event) => {
   // told them. Contexts read by classes, which are told differently, or
   // with parts rendered on a server under them, are left to the walk
   const BIG_WALK = 500;
+  // The components that read a context. React clears those it's taken off
+  // the page, but in here they'd be held for as long as their context is
+  // but for `tell`, and one that never changes is never told of
+  const READERS_MOST = 4000;
+  class Readers extends Set {
+    most = READERS_MOST;
+    add(reader) {
+      super.add(reader);
+      if (this.size > this.most) {
+        this.most = Infinity;
+        const prune = () => {
+          for (const at of this) if (!at.return && !at.dependencies && !at.alternate) this.delete(at);
+          this.most = Math.max(READERS_MOST, this.size * 2);
+        };
+        window.requestIdleCallback ? requestIdleCallback(prune) : setTimeout(prune);
+      }
+      return this;
+    }
+  }
   window.__ligmaContexts = {
     walked: new WeakSet(),
     walk: null,
@@ -1485,7 +1504,7 @@ onmessage = async (event) => {
     begin(provider, context) {
       this.finish();
       if (context.__ligmaWalkOnly) return;
-      context.__ligmaReaders ??= new Set();
+      context.__ligmaReaders ??= new Readers();
       this.walk = { provider, context, steps: 0, readers: [], unsafe: false };
     },
     step(fiber) {
