@@ -187,15 +187,10 @@ const PAGE_JS: &str = r##"(() => {
     }
     return null;
   };
-  // The image picker's sliders on screen: the smallest box around their
-  // labels (`image_settings_modal--colorAdjustLabel`), around seven
+  // The image picker's sliders on screen: the smallest box around seven
   // sliders, or around the first and last of Figma's English labels
-  const LABEL = '[class*="image_settings_modal--colorAdjustLabel"]';
   const SLIDER = '[role="slider"], input[type="range"]';
   const adjustments = () => {
-    const label = [...document.querySelectorAll(LABEL)].find(visible);
-    const box = label && around(label, (node) => node.querySelectorAll(LABEL).length >= FILTERS.length);
-    if (box) return box;
     for (const slider of document.querySelectorAll(SLIDER)) {
       if (!visible(slider)) continue;
       const box = around(slider, (node) => node.querySelectorAll(SLIDER).length >= FILTERS.length);
@@ -319,12 +314,9 @@ const PAGE_JS: &str = r##"(() => {
   // A button left of the image picker's Rotate 90º, in its look, that opens
   // the menu. Not for videos, which share the picker but have no sliders
   const PICKER = '[data-testid="paint-picker-v2-modal"]';
-  const BUTTONS = '[class*="image_settings_modal--settingsButtons"]';
-  // Figma's newer picker doesn't name them: they end the row above the image
+  // Rotate and what's beside it end the row above the image
   const PREVIEW = '[class*="image_settings_modal--imageContainer--"]';
   const buttonsOf = (picker) => {
-    const named = picker.querySelector(BUTTONS);
-    if (named) return named;
     const row = picker.querySelector(PREVIEW)?.previousElementSibling;
     const last = [...(row?.querySelectorAll("button[data-tooltip]:not([data-ligma-adjustments])") ?? [])].at(-1);
     return last?.closest("span")?.parentElement ?? null;
