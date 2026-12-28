@@ -920,9 +920,6 @@ impl Vello {
     /// such level
     pub fn picture(&mut self, key: &str, img: &Img, level: u32) -> Option<ImageData> {
         let _span = super::span::span("vello picture");
-        if skia_images() {
-            return None;
-        }
         let id = img.image.unique_id();
         let at = (key.to_string(), level);
         if let Some(picture) = self.pictures.get(&at).filter(|picture| picture.id == id) {
@@ -1223,9 +1220,6 @@ impl Vello {
     /// What Vello takes of `img`'s texture, where it can draw it: its
     /// mipmap levels and size
     pub fn drawable(img: &Img) -> Option<Drawable> {
-        if skia_images() {
-            return None;
-        }
         let (backend, origin) = skia_safe::gpu::images::get_backend_texture_from_image(&img.image, false)?;
         let info = backend.d3d_texture_resource_info()?;
         if origin != skia_safe::gpu::SurfaceOrigin::TopLeft || info.format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM || info.sample_count > 1 {
@@ -2772,11 +2766,6 @@ impl Kept {
     pub fn at(id: u64, again: bool, x: f32, y: f32) -> Kept {
         Kept { id, again, view: [1.0, 0.0, 0.0, 1.0, x, y], one_off: false, parts: [[0; 4]; 8] }
     }
-}
-
-/// Dev tools: images as Skia draws them
-fn skia_images() -> bool {
-    super::switched!("LIGMA_NATIVE_VELLO_SKIA_IMAGES")
 }
 
 /// Dev switches read while encoding, read once as there are many encoded
