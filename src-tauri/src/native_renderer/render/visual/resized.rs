@@ -17,7 +17,12 @@ pub(super) struct Editing;
 
 impl Editing {
     pub fn new() -> Editing {
-        EDITS_LAST.lock().unwrap().replace(Instant::now());
+        Editing::since(Instant::now())
+    }
+
+    /// With what's come since `from` the edits
+    pub fn since(from: Instant) -> Editing {
+        EDITS_LAST.lock().unwrap().replace(from);
         Editing
     }
 }

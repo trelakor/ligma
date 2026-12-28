@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use super::super::{pace, FITS, NO_SLICE, SEEMS_SLOW, SLICES, TILE};
 use super::bursts::{Cards, ACROSS, APART, GRAY};
 use super::picture::Picture;
+use super::resized::Editing;
 use super::stage::{Look, Stage, Till};
 
 const SIZE: (u32, u32) = (900, 500);
@@ -169,4 +170,37 @@ fn images_left_alone_in_a_drag() {
     println!("gone over {still} times with the view still, {moved} once it moved");
     assert!(still <= 1, "gone over {still} times with the view still");
     assert!(moved > 0, "not gone over once the view moved");
+}
+
+/// A view drawn a part at a time is begun again where an edit's come since it
+/// was, not while one's only said to be going on, as tests do for as long as
+/// they take: it was begun again after each part then, and never done. In the
+/// app an edit's as long ago as it is, so either comes to the same
+#[test]
+fn drawn_in_parts_though_still_edited() {
+    let look = Look::new(-20.0, -20.0, SCALE, SIZE).on_pixels();
+    let between = look.moved(0.37, 0.41);
+    super::close();
+    let mut cards = Cards::new();
+    let group = cards.group(300, 0, GRAY, 0);
+    cards.show(&[group]);
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    // On whole pixels first, where tiles are all there is of it, as edits are
+    // drawn into a view drawn whole where there is one
+    let mut open = |stage: &mut Stage, name: &str| {
+        stage.tab(name).send(&cards.page.whole(), |header| look.put(header));
+        stage.still();
+    };
+    open(&mut stage, "at rest");
+    stage.look(between);
+    let drawn = stage.still();
+    open(&mut stage, "still edited");
+    // Opening it isn't an edit, so it's as if the last was before
+    let _editing = Editing::since(Instant::now() - Duration::from_secs(60));
+    stage.look(between);
+    let began = Instant::now();
+    while stage.shown().rgba != drawn.rgba {
+        assert!(began.elapsed() < Duration::from_secs(10), "never drawn between whole pixels while it's edited");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

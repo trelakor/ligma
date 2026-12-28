@@ -3971,7 +3971,7 @@ impl Painter {
         let between = phase != (0.0, 0.0);
         // Drawn a part at a time once tiles show it all exactly, as they
         // draw what's missing sooner, and would be drawn twice
-        if self.chunked.as_ref().is_some_and(|chunked| chunked.at != (ox, oy, pxb) || (chunked.tex.width, chunked.tex.height) != (width, height) || chunked.phase != phase || self.since_edit() < chunked.started.elapsed() || chunked.edits != self.edits || !still) {
+        if self.chunked.as_ref().is_some_and(|chunked| chunked.at != (ox, oy, pxb) || (chunked.tex.width, chunked.tex.height) != (width, height) || chunked.phase != phase || self.edited > chunked.started || chunked.edits != self.edits || !still) {
             if let Some(chunked) = self.chunked.take() {
                 self.retire(chunked.tex);
             }
