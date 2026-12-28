@@ -368,18 +368,12 @@ fn set_toml(text: &str, on: bool) -> String {
     text
 }
 
-/// Writes the file whole or not at all
 fn write(path: &Path, text: &str) -> Result<(), String> {
     let fail = |error: std::io::Error| format!("Couldn't save {}: {error}", path.display());
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(fail)?;
     }
-    let temp = path.with_extension("ligma-tmp");
-    std::fs::write(&temp, text).map_err(fail)?;
-    std::fs::rename(&temp, path).map_err(|error| {
-        let _ = std::fs::remove_file(&temp);
-        fail(error)
-    })
+    crate::whole::write(path, text).map_err(fail)
 }
 
 #[cfg(test)]

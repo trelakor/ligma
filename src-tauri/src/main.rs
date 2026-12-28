@@ -71,6 +71,7 @@ mod webview2;
 #[cfg(target_os = "macos")]
 mod web_auth;
 mod whats_new;
+mod whole;
 #[cfg(target_os = "macos")]
 mod wkwebview;
 #[cfg(target_os = "linux")]

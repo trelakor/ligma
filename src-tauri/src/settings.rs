@@ -351,8 +351,7 @@ pub fn load(app: &AppHandle) -> Settings {
 fn save(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("settings.json"), serde_json::to_string_pretty(settings).unwrap())
-        .map_err(|e| e.to_string())
+    crate::whole::write(&dir.join("settings.json"), &serde_json::to_string_pretty(settings).unwrap()).map_err(|e| e.to_string())
 }
 
 /// Opens the settings window, or focuses it if it's already open

@@ -328,7 +328,7 @@ pub fn set_hidden(app: &AppHandle, key: &str, hidden: bool) {
     };
     if let Ok(dir) = app.path().app_data_dir() {
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join(HIDDEN_FILE), json);
+        let _ = crate::whole::write(&dir.join(HIDDEN_FILE), &json);
     }
 }
 

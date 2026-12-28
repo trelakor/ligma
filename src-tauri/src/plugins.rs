@@ -148,7 +148,7 @@ fn save(app: &AppHandle, entries: &[Entry]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    std::fs::write(path, serde_json::to_string_pretty(entries).unwrap()).map_err(|e| e.to_string())?;
+    crate::whole::write(&path, &serde_json::to_string_pretty(entries).unwrap()).map_err(|e| e.to_string())?;
     push(app);
     // Settings, if open, lists them too
     if let Some(window) = app.get_webview_window(crate::settings::WINDOW) {
