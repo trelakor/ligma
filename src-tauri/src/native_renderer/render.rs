@@ -1045,6 +1045,9 @@ fn level_up(px: f32) -> f32 {
 
 /// How long fragments no view used are kept
 const FRAGMENTS_KEPT: Duration = Duration::from_secs(3);
+/// Has them all kept while drawing
+#[cfg(test)]
+static FRAGMENTS_STAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Time a view drawn while the zoom changes spends at most encoding units
 /// at its level, past which those encoded at a level near it stand in
@@ -6240,6 +6243,8 @@ impl Painter {
         if self.swept.elapsed() >= FRAGMENTS_KEPT / 8 {
             self.swept = Instant::now();
             let since = self.swept.checked_sub(FRAGMENTS_KEPT);
+            #[cfg(test)]
+            let since = since.filter(|_| !FRAGMENTS_STAY.load(std::sync::atomic::Ordering::Relaxed));
             let gone: Vec<Encoded> = fragments.extract_if(|_, encoded| since.is_some_and(|since| encoded.used <= since)).map(|(_, encoded)| encoded).collect();
             if gone.len() > 64 {
                 super::pool::later(move || drop(gone));

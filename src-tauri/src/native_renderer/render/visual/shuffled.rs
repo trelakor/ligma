@@ -15,7 +15,7 @@ use super::super::{super::rt::Value, SLICE_IN_TEST};
 use super::page::{Fields, Page};
 use super::picture::LINE;
 use super::stage::{Fixture, Stage, PACE};
-use super::{data, left, Allow, Look, Set, MADE_OF};
+use super::{data, left, within, Allow, Look, Set, MADE_OF};
 
 /// The scenes things are pasted from
 const PASTED: [&str; 5] = ["text", "blurs", "photos", "masks", "layouts"];
@@ -424,7 +424,7 @@ fn arriving(name: &str, seed: u64, times: usize, split: Option<u32>) -> Vec<Stri
         // drawn, which is seconds in where the processor draws
         if held && random.below(4) > 0 {
             let since = Instant::now();
-            while stage.images.requests.queue.lock().unwrap().is_empty() && since.elapsed() < Duration::from_secs(20) {
+            while stage.images.requests.queue.lock().unwrap().is_empty() && since.elapsed() < within(20) {
                 std::thread::sleep(Duration::from_micros(200));
             }
             done.push("one asked for".into());
@@ -541,7 +541,7 @@ fn images_come_as_edited() {
             let mut edited = Edited::new(Page::read(&fixture.frames[0]));
             stage.tab(&format!("edited {time}")).send(&edited.page.whole(), |header| look.put(header));
             let since = Instant::now();
-            while stage.images.requests.queue.lock().unwrap().is_empty() && since.elapsed() < Duration::from_secs(20) {
+            while stage.images.requests.queue.lock().unwrap().is_empty() && since.elapsed() < within(20) {
                 std::thread::sleep(Duration::from_micros(200));
             }
             let (mut done, mut held) = (Vec::new(), true);

@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use super::stage::DECODED;
-use super::{all_packed, approved, check, near, open, view, views, Look};
+use super::{all_packed, approved, check, near, open, view, views, within, Look};
 
 /// As approved
 fn looks_right(scene: &str, at: &str) {
@@ -183,7 +183,7 @@ fn emoji_had_once() {
         stage.add_images(&recorded);
         let since = Instant::now();
         while !stage.still().apart(&whole, 1).within(&near("emoji")) {
-            assert!(since.elapsed() < Duration::from_secs(20), "{LOST} isn't drawn though it can be had again");
+            assert!(since.elapsed() < within(20), "{LOST} isn't drawn though it can be had again");
             std::thread::sleep(Duration::from_millis(100));
         }
         stage.images.missing.lock().unwrap().clear();

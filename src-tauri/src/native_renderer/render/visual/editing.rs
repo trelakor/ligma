@@ -28,7 +28,7 @@ use super::memory::gpu_used;
 use super::page::{Fields, Page};
 use super::picture::Picture;
 use super::stage::{Fixture, Stage, Till, BUSY};
-use super::{check, data, Allow, Look, RAN_OUT};
+use super::{check, data, within, Allow, Look, RAN_OUT};
 
 const STEP: Duration = Duration::from_millis(5);
 const SIZE: (u32, u32) = (1600, 1000);
@@ -384,7 +384,7 @@ fn shown_till_rest(stage: &Stage) -> Vec<(Instant, u64)> {
     let start = Instant::now();
     let last = || CHANGES_SHOWN.lock().unwrap().as_ref().and_then(|shown| shown.last().map(|(.., serial)| *serial));
     while last() != Some(HANDED_OVER.load(Ordering::SeqCst)) {
-        assert!(start.elapsed() < Duration::from_secs(5), "the last drawn is never shown");
+        assert!(start.elapsed() < within(5), "the last drawn is never shown");
         std::thread::sleep(Duration::from_millis(1));
     }
     SHOWN.lock().unwrap().take();

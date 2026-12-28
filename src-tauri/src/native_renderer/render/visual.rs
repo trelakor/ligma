@@ -329,6 +329,12 @@ fn software() -> bool {
     std::env::var_os("LIGMA_VISUAL_SOFTWARE").is_some()
 }
 
+/// How long to wait at most for what comes within `seconds` with a GPU: where
+/// the processor draws, other tests keep it busy too
+fn within(seconds: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(if software() { seconds * 10 } else { seconds })
+}
+
 fn accepting() -> bool {
     std::env::var_os("LIGMA_VISUAL_ACCEPT").is_some()
 }

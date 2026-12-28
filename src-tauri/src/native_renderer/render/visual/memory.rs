@@ -25,7 +25,7 @@ use super::super::super::vello::{gpus, luid, queue_of, Encoder, Paths, HELD};
 use super::super::{Gpu, EFFECTS_RUN, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, INPUTS_HELD, LATER_HELD, LEVELS_DRAWN, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
 use super::page::{Fields, Page};
 use super::stage::{Till, BUSY, DECODED};
-use super::{check, data, fail, near, open, Allow, Fixture, Look, Set, SAMPLED};
+use super::{check, data, fail, near, open, within, Allow, Fixture, Look, Set, SAMPLED};
 
 /// Bytes it may keep once nothing's drawn, as its atlases and what it
 /// uploads through stay
@@ -88,7 +88,7 @@ fn whats_over_the_scene() {
             eprintln!("round {round}: {} KB", CACHED.load(Ordering::Relaxed) >> 10);
         }
         let still = Instant::now();
-        while CACHED.load(Ordering::Relaxed) > LEFT && still.elapsed() < Duration::from_secs(5) {
+        while CACHED.load(Ordering::Relaxed) > LEFT && still.elapsed() < within(5) {
             std::thread::sleep(Duration::from_millis(50));
         }
         let left = CACHED.load(Ordering::Relaxed);
@@ -221,7 +221,7 @@ fn left(stage: &super::Stage, what: &str) -> usize {
 
 /// Waits for the renderer to have no more than `most` of `what`
 fn down_to(stage: &super::Stage, what: &str, most: usize) {
-    let until = Instant::now() + Duration::from_secs(30);
+    let until = Instant::now() + within(30);
     while left(stage, what) > most {
         assert!(Instant::now() < until, "{} {what} are left", left(stage, what));
         std::thread::sleep(Duration::from_millis(5));
@@ -239,7 +239,7 @@ fn shaders_zoomed_in_on_as_they_run() {
     let test = "memory::shaders_zoomed_in_on_as_they_run";
     let [out, close] = [0.1, 2.0].map(|scale| Look::new(-10.0, -10.0, scale, (1100, 900)));
     let held = |times: usize| {
-        let until = Instant::now() + Duration::from_secs(30);
+        let until = Instant::now() + within(30);
         while HELD_TIMES.load(Ordering::SeqCst) < times {
             assert!(Instant::now() < until, "{test}: nothing's run");
             std::thread::sleep(Duration::from_millis(1));
@@ -339,7 +339,7 @@ fn shaders_of_a_group_run_together() {
         // How many run or wait to with none let go on, once there are more
         // than `past` and no more have come for a while
         let come = |stage: &super::Stage, past: usize| {
-            let until = Instant::now() + Duration::from_secs(10);
+            let until = Instant::now() + within(10);
             let mut last = (0, Instant::now());
             while (last.0 <= past || last.1.elapsed() < Duration::from_secs(1)) && Instant::now() < until {
                 let now = left(stage, "effects running");
@@ -454,12 +454,12 @@ fn stand_ins_are_not_asked_for() {
         let before = given();
         stage.later(Duration::from_secs(31));
         let since = Instant::now();
-        while given() < before + 2 && since.elapsed() < Duration::from_secs(5) {
+        while given() < before + 2 && since.elapsed() < within(5) {
             std::thread::sleep(Duration::from_millis(10));
         }
         let given = given() - before;
-        let still = stage.ask(Till::Still).recv_timeout(Duration::from_secs(20));
-        println!("{test}: given back {given} times, still {}, with {:?} left", still.is_ok(), BUSY.lock().unwrap());
+        println!("{test}: given back {given} times, with {:?} left", BUSY.lock().unwrap());
+        stage.rest(Till::Still);
         let whole = page.whole();
         let stage = open.tab();
         stage.forget();
@@ -468,7 +468,6 @@ fn stand_ins_are_not_asked_for() {
         // As `edits::REDRAWN`, and by another sample for what's moved
         check(test, &shown, "as the page opens", &opened, &Allow { most: 32, some: 1000, line: 2 });
         assert!(given >= 2, "{test}: memory was given back {given} times at rest, not 2");
-        assert!(still.is_ok(), "{test}: never still");
     });
 }
 
@@ -747,7 +746,6 @@ fn shaders_made_smaller_as_they_run() {
     if super::software() {
         return;
     }
-    let test = "memory::shaders_made_smaller_as_they_run";
     // Tiles for zooming in are drawn at almost twice this
     let (out, close) = (Look::new(-10.0, -10.0, 0.13, (1100, 900)), Look::new(-10.0, -10.0, 2.0, (1100, 900)));
     open("scenes/shaders", true, |open| {
@@ -766,8 +764,7 @@ fn shaders_made_smaller_as_they_run() {
         // Past `IDLE`
         std::thread::sleep(Duration::from_millis(3800));
         effects::HELD.store(false, Ordering::SeqCst);
-        let still = stage.ask(Till::Still).recv_timeout(Duration::from_secs(20));
-        assert!(still.is_ok(), "{test}: never still, with {} left", BUSY.lock().unwrap());
+        stage.rest(Till::Still);
     });
 }
 
@@ -1217,8 +1214,7 @@ fn shaders_put_off_zooming_in() {
         // What was put off is sent at once, and comes a little after
         down_to(stage, "effects to run later", 0);
         std::thread::sleep(Duration::from_millis(500));
-        let still = stage.ask(Till::Still).recv_timeout(Duration::from_secs(20));
-        assert!(still.is_ok(), "{test}: never still, with {} left", BUSY.lock().unwrap());
+        stage.rest(Till::Still);
         let shown = stage.still();
         stage.rerun();
         check(test, &shown, "run again close up", &stage.still(), &Allow { most: 1, some: 0, line: 0 });
@@ -1245,16 +1241,15 @@ fn shaders_on_images_that_never_come() {
             }
             *open.stage.images.lost.lock().unwrap() = true;
             let stage = open.start(look);
-            let still = stage.ask(Till::Still).recv_timeout(Duration::from_secs(20));
+            stage.rest(Till::Still);
             let asked = stage.images.asked.load(Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(1500));
             let more = stage.images.asked.load(Ordering::SeqCst) - asked;
             *stage.images.lost.lock().unwrap() = false;
-            assert!(still.is_ok(), "{test}: never still, small copies here: {small}, with {} left", BUSY.lock().unwrap());
             assert!(more == 0, "{test}: {more} images asked for again at rest, small copies here: {small}");
             assert!(left(stage, "images failed") > 0, "{test}: no image was missing");
             // Asked for again as more is drawn, once a while has gone by
-            let until = Instant::now() + Duration::from_secs(20);
+            let until = Instant::now() + within(20);
             while left(stage, "images failed") > 0 {
                 assert!(Instant::now() < until, "{test}: the images weren't asked for again, small copies here: {small}");
                 stage.look(Look::new(40.0, 40.0, 1.0, (1100, 900)));
@@ -1330,7 +1325,7 @@ fn shaders_on_images_shown_small() {
         open.stage.come(150.0);
         open.stage.images.hold(true);
         let stage = open.start(look);
-        let until = Instant::now() + Duration::from_secs(20);
+        let until = Instant::now() + within(20);
         while left(stage, "effects waiting") == 0 {
             assert!(Instant::now() < until, "{test}: no shader waited");
             std::thread::sleep(Duration::from_millis(5));
@@ -1339,8 +1334,7 @@ fn shaders_on_images_shown_small() {
         std::thread::sleep(Duration::from_millis(500));
         stage.lessen();
         stage.images.hold(false);
-        let still = stage.ask(Till::Still).recv_timeout(Duration::from_secs(20));
-        assert!(still.is_ok(), "{test}: never still, with {} left", BUSY.lock().unwrap());
+        stage.rest(Till::Still);
         check(test, &stage.still(), "with none here before", &shown, &Allow { most: 1, some: 0, line: 0 });
     });
 }
@@ -1355,7 +1349,7 @@ fn images_of_shaders_come_first() {
         open.stage.forget();
         open.stage.images.hold(true);
         let stage = open.start(look);
-        let until = Instant::now() + Duration::from_secs(20);
+        let until = Instant::now() + within(20);
         while left(stage, "effects waiting") == 0 {
             assert!(Instant::now() < until, "{test}: no shader waited");
             std::thread::sleep(Duration::from_millis(5));
@@ -1384,7 +1378,7 @@ fn shaders_put_off_keep_their_images() {
         open.stage.forget();
         open.stage.images.hold(true);
         let stage = open.start(look);
-        let until = Instant::now() + Duration::from_secs(20);
+        let until = Instant::now() + within(20);
         while left(stage, "effects waiting") == 0 {
             assert!(Instant::now() < until, "{test}: no shader waited");
             std::thread::sleep(Duration::from_millis(5));
@@ -1394,7 +1388,7 @@ fn shaders_put_off_keep_their_images() {
         LATER_HELD.store(true, Ordering::SeqCst);
         stage.images.hold(false);
         // Those that run on what others draw wait on
-        let until = Instant::now() + Duration::from_secs(20);
+        let until = Instant::now() + within(20);
         while left(stage, "effects to run later") == 0 || !stage.images.idle() {
             assert!(Instant::now() < until, "{test}: no shader was put off");
             std::thread::sleep(Duration::from_millis(5));
@@ -1593,7 +1587,7 @@ fn images_made_smaller_as_they_come() {
                 let _budget = Budget::of(64 << 10);
                 let since = Instant::now();
                 // Drawn before there was no room, it's only fitted `NEEDED_FOR` later
-                while bytes() > SMALL && since.elapsed() < Duration::from_secs(30) {
+                while bytes() > SMALL && since.elapsed() < within(30) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -1787,7 +1781,7 @@ fn tiles_moved_off() {
         let mut after = rested(stage);
         // Drawing in software, it may only come to rest a while later
         let since = Instant::now();
-        while after > before + 10 && since.elapsed() < Duration::from_secs(20) {
+        while after > before + 10 && since.elapsed() < within(20) {
             after = rested(stage);
         }
         println!("{test}: {before} MB of tiles at rest, and {after} MB after a pan away and back, {:.1} s later", since.elapsed().as_secs_f64());
@@ -1819,7 +1813,7 @@ fn images_coming(each: impl FnOnce(&mut super::Stage, Look, Vec<(Instant, f32)>)
         let stage = open.start(look);
         // Till a level is there besides the furthest, however long that takes
         let (began, mut last, mut since) = (Instant::now(), 0, Instant::now());
-        while (drawn().1 < 2 || since.elapsed() < Duration::from_secs(2)) && began.elapsed() < Duration::from_secs(20) {
+        while (drawn().1 < 2 || since.elapsed() < Duration::from_secs(2)) && began.elapsed() < within(20) {
             stage.come_unshown(other);
             std::thread::sleep(Duration::from_millis(50));
             if drawn().0 > last {
@@ -1873,7 +1867,7 @@ fn levels_not_held_by_theirs() {
         LEVELS_DRAWN.lock().unwrap().replace(Vec::new());
         // Quiet for as long as it takes for the first to be drawn
         let began = Instant::now();
-        while further().is_empty() && began.elapsed() < Duration::from_secs(10) {
+        while further().is_empty() && began.elapsed() < within(10) {
             std::thread::sleep(Duration::from_millis(1));
         }
         let first = further().len();
@@ -1900,7 +1894,7 @@ fn zoomed_as_images_come() {
         COARSE_SHOWN.lock().unwrap().replace(Vec::new());
         stage.look(look.zoomed(look.scale / 1.9).on_pixels());
         let since = Instant::now();
-        while SHOWN.lock().unwrap().as_ref().unwrap().is_empty() && since.elapsed() < Duration::from_secs(5) {
+        while SHOWN.lock().unwrap().as_ref().unwrap().is_empty() && since.elapsed() < within(5) {
             std::thread::sleep(Duration::from_millis(1));
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -1984,7 +1978,7 @@ fn heap_given_back_edited() {
         let settled = |stage: &mut super::Stage| {
             stage.still();
             let since = Instant::now();
-            while super::super::GIVING.load(Ordering::SeqCst) > 0 && since.elapsed() < Duration::from_secs(20) {
+            while super::super::GIVING.load(Ordering::SeqCst) > 0 && since.elapsed() < within(20) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         };
@@ -2039,6 +2033,8 @@ fn heap_given_back_edited() {
 fn heap_given_back_in_parts() {
     let test = "memory::heap_given_back_in_parts";
     let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
+    // Drawn over longer than those unused are kept, the first would be gone
+    let _all = Set::to(&super::super::FRAGMENTS_STAY, true);
     open("scenes/dense", true, |open| {
         let stage = open.start(look);
         stage.still();
@@ -2046,7 +2042,7 @@ fn heap_given_back_in_parts() {
         super::super::LET_GO.lock().unwrap().clear();
         stage.sleep();
         let since = Instant::now();
-        while super::super::GIVING.load(Ordering::SeqCst) > 0 && since.elapsed() < Duration::from_secs(20) {
+        while super::super::GIVING.load(Ordering::SeqCst) > 0 && since.elapsed() < within(20) {
             std::thread::sleep(Duration::from_millis(1));
         }
         let parts = super::super::LET_GO.lock().unwrap().clone();
@@ -2073,7 +2069,7 @@ fn heap_not_given_back_moving() {
             let before = asked();
             stage.sleep();
             let since = Instant::now();
-            while asked() < before + 3 && since.elapsed() < Duration::from_secs(5) {
+            while asked() < before + 3 && since.elapsed() < within(5) {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let tries = asked() - before;
@@ -2091,7 +2087,7 @@ fn heap_not_given_back_moving() {
             let given = super::super::GIVEN_BACK.load(Ordering::SeqCst);
             stage.later(Duration::from_secs(31));
             let since = Instant::now();
-            while super::super::GIVEN_BACK.load(Ordering::SeqCst) == given && since.elapsed() < Duration::from_secs(5) {
+            while super::super::GIVEN_BACK.load(Ordering::SeqCst) == given && since.elapsed() < within(5) {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let again = super::super::GIVEN_BACK.load(Ordering::SeqCst) - given;
@@ -2131,7 +2127,7 @@ fn heap_given_back_off() {
     super::close();
     let since = std::time::Instant::now();
     let mut after = usize::MAX;
-    while since.elapsed() < Duration::from_secs(10) && after > before / 2 {
+    while since.elapsed() < within(10) && after > before / 2 {
         // Looking holds the heap, and none of it's given back meanwhile
         std::thread::sleep(Duration::from_secs(2));
         after = free();
@@ -2151,7 +2147,7 @@ fn heap_not_given_back_on_again() {
     let before = asked();
     super::close();
     let since = Instant::now();
-    while asked() == before && since.elapsed() < Duration::from_secs(10) {
+    while asked() == before && since.elapsed() < within(10) {
         std::thread::sleep(Duration::from_millis(5));
     }
     let off = asked() - before;
@@ -2249,7 +2245,7 @@ fn closed_tab_let_go() {
                 };
                 // Past `IDLE`, and till the present thread's looked
                 let since = Instant::now();
-                while since.elapsed() < Duration::from_secs(10) && (textures() > 0 || !left(stage).is_empty()) {
+                while since.elapsed() < within(10) && (textures() > 0 || !left(stage).is_empty()) {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 println!("{test}: {scene}: {opened} MB of textures, then {}, {gpu_opened} MB on the GPU, then {}, {:.1} s after it's closed", textures(), super::opening::used().0, since.elapsed().as_secs_f64());
@@ -2292,7 +2288,7 @@ fn hidden_tab_closed_last() {
             stage.sizes().into_iter().filter(|(what, left)| *left > had(what)).map(|(what, left)| format!("{what}: {}, then {left}", had(what))).collect::<Vec<_>>()
         };
         let since = Instant::now();
-        while since.elapsed() < Duration::from_secs(10) && !left(stage).is_empty() {
+        while since.elapsed() < within(10) && !left(stage).is_empty() {
             std::thread::sleep(Duration::from_millis(100));
         }
         let left = left(stage);
@@ -2406,7 +2402,7 @@ fn closed_tab_let_go_at_rest() {
             stage.later(Duration::from_secs(60));
             std::thread::sleep(Duration::from_millis(100));
             let images = left(stage, "images");
-            if since.elapsed() > Duration::from_secs(2) && enough(images) || since.elapsed() > Duration::from_secs(10) {
+            if since.elapsed() > Duration::from_secs(2) && enough(images) || since.elapsed() > within(10) {
                 return images;
             }
         }
@@ -3047,7 +3043,7 @@ fn gpu_done_event_stays() {
     let event = gpu.done.as_ref().unwrap().0;
     drop(messages);
     let done = gpu.signal();
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + within(5);
     while gpu.passed() < done && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(1));
     }

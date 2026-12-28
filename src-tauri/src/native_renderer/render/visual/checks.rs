@@ -71,7 +71,7 @@ impl Behind {
         let later = SendFence(fence.clone());
         std::thread::spawn(move || {
             let later = later;
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::thread::sleep(super::within(2));
             unsafe { later.0.Signal(1) }.unwrap();
         });
         Behind(fence)
@@ -250,7 +250,9 @@ fn images_let_go_of_under_way() {
     };
     // Each in heaps of another size, enough of them for a heap left empty to
     // be let go of
-    for (side, had, lost) in [(32, false, false), (256, false, false), (32, true, false), (256, true, false), (32, true, true)] {
+    for (at, (side, had, lost)) in [(32, false, false), (256, false, false), (32, true, false), (256, true, false), (32, true, true)].into_iter().enumerate() {
+        // Each their own, as the last of those before may still be going
+        let textures_gone = &GONE[at];
         let mut images: HashMap<String, Img> = (0..40).map(|at| (at.to_string(), smaller(&mut gpu, side))).collect();
         let mut scene = vello::Scene::new();
         let mut pictures = Vec::new();
@@ -268,11 +270,10 @@ fn images_let_go_of_under_way() {
             }
             let _ = gpu.context.flush_submit_and_sync_cpu();
         }
-        GONE.store(0, Ordering::Relaxed);
         for img in images.values() {
             let (backend, _) = skia_safe::gpu::images::get_backend_texture_from_image(&img.image, false).unwrap();
             let notifier = backend.d3d_texture_resource_info().unwrap().resource.cast::<ID3DDestructionNotifier>().unwrap();
-            unsafe { notifier.RegisterDestructionCallback(Some(gone), std::ptr::null()) }.unwrap();
+            unsafe { notifier.RegisterDestructionCallback(Some(gone), std::ptr::from_ref(textures_gone).cast()) }.unwrap();
         }
         let behind = Behind::hold(&gpu);
         if lost {
@@ -289,7 +290,7 @@ fn images_let_go_of_under_way() {
         surface.canvas().clear(skia_safe::Color::WHITE);
         let _ = gpu.context.flush_and_submit();
         committed::trim();
-        let early = GONE.load(Ordering::Relaxed);
+        let early = textures_gone.load(Ordering::Relaxed);
         assert!(behind.holds(), "checks::images_let_go_of_under_way: the GPU was waited for");
         let found = behind.found(&mut gpu);
         assert_eq!(early, 0, "checks::images_let_go_of_under_way: {side} pixels wide, had {had}, lost {lost}: gone before the GPU was done with them");
@@ -297,22 +298,21 @@ fn images_let_go_of_under_way() {
         // Gone since, or nothing would have been checked
         vello.release(&images);
         gpu.context.purge_unlocked_resources(skia_safe::gpu::PurgeResourceOptions::AllResources);
-        // Vello's go on a thread of their own
-        let until = Instant::now() + Duration::from_secs(10);
-        while GONE.load(Ordering::Relaxed) < 40 && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
+        // One after another on a thread of their own, see `let_go_aside`
+        let until = Instant::now() + super::within(20);
+        while textures_gone.load(Ordering::Relaxed) <= 30 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
             vello.collect();
         }
-        println!("checks::images_let_go_of_under_way: {side} pixels wide, {} gone", GONE.load(Ordering::Relaxed));
-        assert!(GONE.load(Ordering::Relaxed) > 30, "checks::images_let_go_of_under_way: {side} pixels wide, had {had}, lost {lost}: still held");
+        assert!(textures_gone.load(Ordering::Relaxed) > 30, "checks::images_let_go_of_under_way: {side} pixels wide, had {had}, lost {lost}: still held");
     }
 }
 
-/// Textures gone, of those told to say so
-static GONE: AtomicUsize = AtomicUsize::new(0);
+/// Textures gone, of those told to say so to each
+static GONE: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
 
-unsafe extern "system" fn gone(_: *mut c_void) {
-    GONE.fetch_add(1, Ordering::Relaxed);
+unsafe extern "system" fn gone(count: *mut c_void) {
+    unsafe { &*count.cast::<AtomicUsize>() }.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Vello, started on `gpu`

@@ -3,7 +3,7 @@
 //! apart, which the scenes are too small to be, so they're split here as
 //! small as they can be
 
-use super::{super::{SCENES_GREW, SLICE_IN_TEST, VELLO_PACE}, check, near, open, open_split, picture::Allow, scenes, view, Set};
+use super::{super::{SCENES_GREW, SLICE_IN_TEST, VELLO_PACE}, check, near, open, open_split, picture::Allow, scenes, view, within, Set};
 use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
@@ -58,7 +58,7 @@ fn images_between_passes() {
             let slice = Set::to(most, 1);
             let stage = open.start(look);
             let begun = Instant::now();
-            while stage.images.requests.queue.lock().unwrap().is_empty() && begun.elapsed() < Duration::from_secs(20) {
+            while stage.images.requests.queue.lock().unwrap().is_empty() && begun.elapsed() < within(20) {
                 std::thread::yield_now();
             }
             let (from, mut last) = (stopped.load(Ordering::Relaxed), (0, Instant::now()));
