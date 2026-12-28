@@ -52,14 +52,7 @@ pub const PAGE_JS: &str = r#"(() => {
   };
   Object.defineProperty(window, "__ligmaUnfinished", { value: { keep, done } });
 
-  const api = () => {
-    try {
-      const figma = window.__ligmaFigma();
-      return figma?.currentPage && figma.editorType === "figma" ? figma : null;
-    } catch {
-      return null;
-    }
-  };
+  const api = window.__ligmaFigma.design;
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   // What pages that aren't there any more had kept of this file
   const left = async () => {

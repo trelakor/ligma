@@ -22,6 +22,9 @@
 /// over all of what's in a layer or page at once, as what `findAll` calls gets
 /// too. Those aren't kept
 ///
+/// `__ligmaFigma.design()` is the API in a Figma Design file, or null in
+/// others
+///
 /// `__ligmaFigma.away()` says whether there's no API only for now, as a
 /// plugin starts, when nothing can be made or put back. What's open waits
 /// then, rather than close, and `__ligmaFigma.back()` is for when it's over
@@ -215,6 +218,14 @@ pub const PAGE_JS: &str = r#"(() => {
     last = performance.now();
     where = file();
     return figma;
+  };
+  there.design = () => {
+    try {
+      const api = there();
+      return api?.currentPage && api.editorType === "figma" ? api : null;
+    } catch {
+      return null;
+    }
   };
   there.of = unwrap;
   there.away = () => !window.figma && where === file() && performance.now() - last < AWAY;

@@ -7,15 +7,7 @@
     if (stored?.session === state.session && stored.rev > state.rev) state = stored;
   } catch {}
 
-  // The plugin API, if the file can be edited
-  const api = () => {
-    const figma = window.__ligmaFigma();
-    try {
-      return figma?.currentPage && figma.editorType === "figma" ? figma : null;
-    } catch {
-      return null;
-    }
-  };
+  const api = window.__ligmaFigma.design;
   const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
   const notify = (figma, message, timeout = 3000) => {
     try {

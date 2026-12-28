@@ -77,15 +77,7 @@ const PAGE_JS: &str = r##"(() => {
     if (value?.armed) keep({ ...value, armed: false });
   };
 
-  // The plugin API, if the file can be edited
-  const api = () => {
-    const figma = window.__ligmaFigma();
-    try {
-      return figma?.currentPage && figma.editorType === "figma" ? figma : null;
-    } catch {
-      return null;
-    }
-  };
+  const api = window.__ligmaFigma.design;
   // Video fills have no sliders
   const adjustable = (paint) => paint?.type === "IMAGE";
   // Text with mixed fills has none to adjust

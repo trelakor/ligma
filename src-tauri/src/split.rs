@@ -110,14 +110,7 @@ pub const PAGE_JS: &str = r#"(() => {
 /// `focus-target` input, which its copy and paste listen on
 pub const CARRY_JS: &str = r#"(() => {
   if (window.top !== window) return;
-  const api = () => {
-    try {
-      const figma = window.__ligmaFigma();
-      return figma?.currentPage && figma.editorType === "figma" ? figma : null;
-    } catch {
-      return null;
-    }
-  };
+  const api = () => window.__ligmaFigma?.design() ?? null;
   const inside = (r, x, y) => r && x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
   const canvasMiddle = () => {
     let best = null;

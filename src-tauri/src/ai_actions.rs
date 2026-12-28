@@ -72,15 +72,7 @@ const PAGE_JS: &str = r##"(() => {
     return /^free$/i.test(dom.find(BADGE)?.textContent.trim() ?? "");
   };
 
-  // The plugin API, if the file can be edited
-  const api = () => {
-    const figma = window.__ligmaFigma();
-    try {
-      return figma?.currentPage && figma.editorType === "figma" ? figma : null;
-    } catch {
-      return null;
-    }
-  };
+  const api = window.__ligmaFigma.design;
   // Text with mixed fills has none to change
   const fillsOf = (node) => {
     try {

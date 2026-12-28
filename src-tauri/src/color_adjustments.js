@@ -7,15 +7,7 @@
     if (stored?.rev > state.rev) state = stored;
   } catch {}
 
-  // The plugin API, if the file can be edited
-  const api = () => {
-    const figma = window.__ligmaFigma();
-    try {
-      return figma?.currentPage && figma.editorType === "figma" ? figma : null;
-    } catch {
-      return null;
-    }
-  };
+  const api = window.__ligmaFigma.design;
   const paintsOf = (node, list) => {
     try {
       return Array.isArray(node[list]) ? node[list] : [];
