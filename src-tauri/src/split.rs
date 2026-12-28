@@ -152,8 +152,13 @@ pub const CARRY_JS: &str = r#"(() => {
   // before it moves it
   let press = null;
   // What's in a layer that someone else may change while it's carried, but
-  // for where it is, which the drag does
-  const contents = (layer) => JSON.stringify([window.__ligmaFigma.of(layer)].flatMap((node) => [node, ...(node.findAll?.(() => true) ?? [])]).map((n) => [n.id, n.characters, n.width, n.height]));
+  // for where it is, which the drag does, and what color a variable has
+  // there. Only the first of it for one with very many layers
+  const contents = (layer) => {
+    const nodes = [window.__ligmaFigma.of(layer)].flatMap((node) => [node, ...(node.findAll?.(() => true) ?? [])]);
+    const looks = (n) => (nodes.length > 1000 ? [] : [n.name, n.visible, n.opacity, n.fills, n.strokes, n.effects]);
+    return JSON.stringify(nodes.map((n) => [n.id, n.characters, n.width, n.height, ...looks(n)]), (_, value) => (Object.keys(value?.boundVariables ?? {}).length ? value.boundVariables : value));
+  };
   let out = null;
   let held = false;
   addEventListener("pointerdown", (e) => {

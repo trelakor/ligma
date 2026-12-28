@@ -896,9 +896,12 @@ const CHECKS = async () => {
         ["moved, as the drag does", (frame) => (frame.x += 50), 0],
         ["with a layer someone's put in it", (frame) => frame.children.push({ id: "6:3", type: "RECTANGLE", width: 1, height: 1 }), 1],
         ["with its text changed", (frame) => (frame.children[0].characters = "new"), 1],
+        ["with its text colored", (frame) => (frame.children[0].fills = [{ type: "SOLID", color: { r: 1, g: 0, b: 0 } }]), 1],
+        ["renamed", (frame) => (frame.name = "new"), 1],
+        ["with a variable's color another where it's dragged", (frame) => (frame.children[0].strokes = [{ type: "SOLID", color: { r: 1, g: 0, b: 0 }, boundVariables: { color: { type: "VARIABLE_ALIAS", id: "v" } } }]), 0],
       ]) {
         const box = canvas.getBoundingClientRect();
-        const text = { id: "6:2", type: "TEXT", characters: "old", width: 5, height: 5 };
+        const text = { id: "6:2", type: "TEXT", characters: "old", width: 5, height: 5, fills: [], strokes: [{ type: "SOLID", color: { r: 0, g: 0, b: 0 }, boundVariables: { color: { type: "VARIABLE_ALIAS", id: "v" } } }] };
         const frame = {
           id: "6:1", type: "FRAME", x: -1e5, y: -1e5, width: 2e5, height: 2e5, removed: false, children: [text],
           get absoluteBoundingBox() { return { x: this.x, y: this.y, width: this.width, height: this.height }; },
