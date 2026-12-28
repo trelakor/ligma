@@ -16,6 +16,9 @@ const CLOSE: u32 = 2;
 const PING: u32 = 3;
 const PONG: u32 = 4;
 
+/// Discord's own frames are 64 KB at most
+const MOST: usize = 1 << 20;
+
 #[cfg(windows)]
 type Socket = std::fs::File;
 #[cfg(unix)]
@@ -119,6 +122,9 @@ impl Ipc {
     fn read_body(&mut self, header: [u8; 8]) -> io::Result<(u32, Value)> {
         let op = u32::from_le_bytes(header[..4].try_into().unwrap());
         let len = u32::from_le_bytes(header[4..].try_into().unwrap());
+        if len as usize > MOST {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let mut body = vec![0; len as usize];
         self.socket.read_exact(&mut body)?;
         Ok((op, serde_json::from_slice(&body).unwrap_or(Value::Null)))
@@ -177,5 +183,20 @@ impl Ipc {
         };
         self.socket.read_exact(&mut header[read..])?;
         Ok(Some(header))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// As from something else that took Discord's pipe
+    #[test]
+    fn no_room_made_for_what_is_not_a_frame() {
+        let path = std::env::temp_dir().join(format!("ligma-discord-test-{}", std::process::id()));
+        std::fs::write(&path, [FRAME.to_le_bytes(), (64u32 << 20).to_le_bytes(), *b"{}  "].concat()).unwrap();
+        let read = Ipc { socket: std::fs::File::open(&path).unwrap() }.read_frame();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 }
