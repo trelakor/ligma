@@ -1167,6 +1167,8 @@ macro_rules! once {
 once! {
     /// The tab bar was made again under the tabs
     bar_back_in_place: "webview2";
+    /// Each half covered the window, taken for placed already
+    halves_back_after_sleep: "panels 0; open 0; open 1; split 0 1; rest; wake";
     /// Laid out only once its size changed, which it needn't
     another_scale_as_large: "open 0; screen 0 5; screen 0 3";
     /// A tab was cut to its half after the split had ended

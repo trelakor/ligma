@@ -635,6 +635,17 @@ pub fn forget_placed() {
     PLACED.lock().unwrap().take();
 }
 
+/// Forgets what tab `id`'s webview was clipped to and where it was placed, as
+/// it has another, which fills where tabs go
+pub fn made_again(id: u32) {
+    if let Some(applied) = APPLIED.lock().unwrap().as_mut() {
+        applied.remove(&id);
+    }
+    if let Some(placed) = PLACED.lock().unwrap().as_mut() {
+        placed.remove(&id);
+    }
+}
+
 /// Unclips tab `id`, which left a split, and stops treating its page as
 /// the other half
 pub fn unclip(id: u32, webview: &Webview) {

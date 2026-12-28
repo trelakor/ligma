@@ -1203,6 +1203,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     }
     let builder = builder.bounds(tab_bounds(app, &window)?);
     let webview = add_child(&window, builder)?;
+    crate::split::made_again(id);
     #[cfg(target_os = "macos")]
     crate::wkwebview::set_background(&webview, background);
     webview.set_zoom(scale(app))?;
