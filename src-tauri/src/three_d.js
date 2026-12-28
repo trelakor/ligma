@@ -4140,7 +4140,10 @@
     try {
       if (!node.removed && node.getSharedPluginData(PLUGIN, HIDDEN) !== hash) node.setSharedPluginData(PLUGIN, HIDDEN, hash);
     } catch {}
-    if (!hash) return;
+    // Shown again if the tab's closed meanwhile
+    const key = `3d ${node.id}`;
+    if (!hash) return window.__ligmaUnfinished?.done(key);
+    window.__ligmaUnfinished?.keep(key, { image: node.id });
     hiddenOnce.delete(node);
     hiddenOnce.add(node);
     if (hiddenOnce.size > 20) hiddenOnce.delete(hiddenOnce.values().next().value);

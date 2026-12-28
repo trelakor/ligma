@@ -17,7 +17,8 @@
 ///   `holder` is the layer an effect's in, where those with a made layer's
 ///   role go, but not the `made` that were there before, and `layers` are
 ///   put back as they were. With `wrapped` it's a group made for the effect,
-///   and goes too, what others put in it left in its place
+///   and goes too, what others put in it left in its place. `image` is a 3D
+///   layer whose image is hidden while its model's drawn over it
 pub const PAGE_JS: &str = r#"(() => {
   if (location.hostname !== "www.figma.com" || window.top !== window || !navigator.locks) return;
   const PREFIX = "ligma-unfinished:";
@@ -65,8 +66,14 @@ pub const PAGE_JS: &str = r#"(() => {
     return keys.filter((key) => !there.has(PREFIX + key.slice(start.length).split(":")[0]));
   };
   // Whether it was an effect that's put back
-  const putBack = async (figma, { temp = [], holder: id, wrapped, layers, made }) => {
+  const putBack = async (figma, { temp = [], image, holder: id, wrapped, layers, made }) => {
     for (const each of temp) (await figma.getNodeByIdAsync(each))?.remove();
+    const model = image && (await figma.getNodeByIdAsync(image));
+    const hidden = model && model.getSharedPluginData(PLUGIN, "3d-hidden");
+    if (hidden) {
+      model.fills = model.fills.map((paint) => (paint.imageHash === hidden ? { ...paint, visible: true } : paint));
+      model.setSharedPluginData(PLUGIN, "3d-hidden", "");
+    }
     const holder = id && (await figma.getNodeByIdAsync(id));
     // Its group taken apart or used since, it's been seen to
     if (!holder || (wrapped && holder.getSharedPluginDataKeys(PLUGIN).length)) return false;

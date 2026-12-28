@@ -93,7 +93,8 @@ const scriptsOf = (all, states = statesOf(all)) => [
     if (hasty === source && !ref) throw new Error("LOOK_AGAIN isn't where it was in three_d.js");
     // An image can be given in place of the one it draws, as a browser without
     // a GPU has none
-    source = hasty.replace("await renderer.png(scene, settings, ...imageSize(width", "window.__modelImage ?? $&");
+    source = hasty.replace("await renderer.png(scene, settings, ...imageSize(width", "window.__modelImage ?? $&")
+      .replace("renderer.draw(current.scene, current.settings, width, height, 1, { quick: moving })", "window.__modelImage ? new ImageData(width, height) : $&");
   }
   // As `lean` in tabs.rs leaves them
   if (read("src-tauri/src/tabs.rs").includes("fn lean(")) source = lean(source);
@@ -1857,7 +1858,7 @@ const FILE_CHECKS = async () => {
     mode("BLACK_AND_WHITE");
     is(vector.fills, [{ ...red, opacity: 0.5, color: { r: 0, g: 0, b: 0 } }], "in black and white once that's undone");
   });
-  await check("a 3D layer's image leaves one put there by hand alone", async () => {
+  await check("a 3D layer's image leaves one put there by hand alone, and is never left hidden", async () => {
     const bytes = new TextEncoder().encode("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
     const header = new TextEncoder().encode(JSON.stringify({ main: "a.obj", files: [["a.obj", bytes.length]] }));
     const size = new Uint8Array(4);
@@ -1906,6 +1907,20 @@ const FILE_CHECKS = async () => {
       else await wait(1500);
       is(hashes(node), [[expected, true]], what);
     }
+    // Hidden while the model's drawn over it, as it's turned, and shown again
+    // if the tab's closed then
+    const kept = () => Object.keys(localStorage).filter((key) => key.startsWith("ligma-unfinished:"));
+    const node = model([own("a")]);
+    const turned = turn(node);
+    await until(() => node.fills[0].visible === false, "its image shows through");
+    const [during, was] = [kept().map((key) => localStorage.getItem(key)), node.fills];
+    await turned;
+    is([during, kept(), hashes(node)], [[JSON.stringify({ image: node.id })], [], [["image", true]]], "kept while it's hidden, and after");
+    Object.assign(node, { fills: was, data: { ...node.data, "3d-hidden": "a" } });
+    localStorage.setItem("ligma-unfinished:test:gone:0", during[0]);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await until(() => !kept().length, "it's never put back");
+    is([hashes(node), node.data["3d-hidden"]], [[["a", true]], undefined], "once the file's opened again");
     delete window.__modelImage;
   });
   await check("a copy a turned layer's read from is taken out if the tab's closed meanwhile", async () => {
