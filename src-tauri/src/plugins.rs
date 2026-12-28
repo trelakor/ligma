@@ -354,7 +354,7 @@ pub const FIND_HOST_JS: &str = r#"() => {
     chunks?.push([[Symbol("ligma")], {}, (r) => { require = r; }]);
   } catch {}
   if (!require?.m) return null;
-  const id = Object.keys(require.m).find((id) => String(require.m[id]).includes("Did not close the previous plugin"));
+  const id = Object.keys(require.m).find((id) => String(require.m[id].__ligmaFactory ?? require.m[id]).includes("Did not close the previous plugin"));
   if (id == null) return null;
   const fns = Object.values(require(id)).filter((v) => typeof v === "function");
   const text = (fn) => Function.prototype.toString.call(fn);

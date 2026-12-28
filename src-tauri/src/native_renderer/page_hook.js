@@ -1378,7 +1378,7 @@ onmessage = async (event) => {
       {
         // Flushes the store's listeners, which Figma calls each frame: the
         // export that takes nothing, as seen on 2026-11-13
-        match: (source) => source.includes("BeforeReactRender") && source.includes("AfterReactRender") && source.includes("subscribeImmediate"),
+        match: ["BeforeReactRender", "AfterReactRender", "subscribeImmediate"],
         getter: (value) =>
           typeof value !== "function" || value.length !== 0
             ? value
@@ -1397,7 +1397,7 @@ onmessage = async (event) => {
         // whatever else is queued by then. A click that selects queued its
         // frame behind the side panels' update, 85 to 115 ms. Frames Ligma
         // takes don't reach the worker, so they're sent as they're made
-        match: (source) => source.includes("queueCanvasFrameToRenderWorker(") && source.includes('"sendCanvasFrameToRenderWorker"'),
+        match: ["queueCanvasFrameToRenderWorker(", '"sendCanvasFrameToRenderWorker"'],
         source: (source) =>
           source.replace(
             /(\.request\("sendCanvasFrameToRenderWorker",[\w$]+,([\w$]+)\)\),\2,)!0\)/,
@@ -1406,7 +1406,7 @@ onmessage = async (event) => {
       },
       {
         // Which nodes have animated custom effects (see `playbackNodes`)
-        match: (source) => source.includes("getPlaybackNodes(){") && source.includes("hasAnimatedCustomEffectOrDescendant"),
+        match: ["getPlaybackNodes(){", "hasAnimatedCustomEffectOrDescendant"],
         source: (source) =>
           source.replace(
             "getPlaybackNodes(){",
@@ -1418,7 +1418,7 @@ onmessage = async (event) => {
         // Chrome gives each row a layer of its own. Moved in 2D
         // they're drawn in the panel's layer
         many: true,
-        match: (source) => source.includes("translate3d(0px, ${") && /--selection-height|--object-row-height|objects_panel--|object_row--/.test(source),
+        match: ["translate3d(0px, ${", /--selection-height|--object-row-height|objects_panel--|object_row--/],
         source: (source) => source.replace(/translate3d\(0px, (\$\{[^`]*?\})px, 0\)/g, "translate(0px, $1px)"),
       },
       {
@@ -1428,7 +1428,7 @@ onmessage = async (event) => {
         // opens, which held the main thread up and hundreds of MB of video
         // memory. They're marked as not yet handed over, so Figma hands
         // them all over when its worker draws again (see `worker`)
-        match: (source) => source.includes("_attemptPublish(") && source.includes("_publishWhenDecoded(") && source.includes("abandonInFlightDecodes(){"),
+        match: ["_attemptPublish(", "_publishWhenDecoded(", "abandonInFlightDecodes(){"],
         source: (source) =>
           source.replace(
             /_attemptPublish\(([\w$]+),([\w$]+),([\w$]+)\)\{/,
@@ -1438,7 +1438,7 @@ onmessage = async (event) => {
       },
       {
         // Listeners some of which may run later
-        match: (source) => source.includes("deferrableListeners") && source.includes("runDeferredListeners"),
+        match: ["deferrableListeners", "runDeferredListeners"],
         getter: (value) =>
           typeof value !== "function" || !value.prototype?.runDeferredListeners
             ? value
@@ -1558,7 +1558,7 @@ onmessage = async (event) => {
       // React's own: where it reads a context and where it walks for those
       // that read one (see `__ligmaContexts`). Left as it is unless each
       // part is found once
-      match: (source) => source.includes("memoizedValue:") && source.includes("firstContext:") && source.includes("._currentValue"),
+      match: ["memoizedValue:", "firstContext:", "._currentValue"],
       source: (source) => {
         const read = source.match(/function ([\w$]+)\(([\w$]+)\)\{var ([\w$]+)=\2\._currentValue;if\(([\w$]+)!==\2\)if\(\2=\{context:\2,memoizedValue:\3,next:null\},null===([\w$]+)\)\{if\(null===([\w$]+)\)throw/);
         const walk = source.match(/\}else for\(null!==\(([\w$]+)=([\w$]+)\.child\)&&\(\1\.return=\2\);null!==\1;\)\{var ([\w$]+)=\1\.dependencies;if\(null!==\3\)\{([\w$]+)=\1\.child;for\(var ([\w$]+)=\3\.firstContext;null!==\5;\)\{if\(\5\.context===([\w$]+)\)\{/);
@@ -2577,7 +2577,7 @@ onmessage = async (event) => {
       {
         // The worker Figma decodes images in, of which it has two kinds
         many: true,
-        match: (source) => source.includes("importScripts(") && source.includes("workerUnavailable") && source.includes("this.worker.onmessage="),
+        match: ["importScripts(", "workerUnavailable", "this.worker.onmessage="],
         source: (source) => {
           const starts = source.match(/new Blob\(\[`(?=[^`]*?try \{\s*importScripts\()/);
           const answers = source.match(/this\.worker\.onmessage=([\w$]+)=>\{/);
@@ -2590,12 +2590,12 @@ onmessage = async (event) => {
       {
         // Figma copies each image it decodes for its worker, all of its
         // pixels, on the main thread, which is let go of while Ligma draws
-        match: (source) => /publishDecodedImage\([^)]*\)\{[^}]*\?structuredClone\(/.test(source),
+        match: ["publishDecodedImage(", /publishDecodedImage\([^)]*\)\{[^}]*\?structuredClone\(/],
         source: (source) => source.replace(/(publishDecodedImage\([^)]*\)\{[^}]*\?)structuredClone\(([\w$]+)\)/, "$1(window.__ligmaHook?.copyOf?.($2)??structuredClone($2))"),
       },
       {
         // The most pixels across Figma's viewer takes, as its decoder's told
-        match: (source) => /\(\(\)=>[\w$]+\.[\w$]+\?\.maxImageDecodeSizeForViewer\(\)\)/.test(source),
+        match: ["?.maxImageDecodeSizeForViewer())", /\(\(\)=>[\w$]+\.[\w$]+\?\.maxImageDecodeSizeForViewer\(\)\)/],
         source: (source) =>
           source.replace(
             /\((\(\)=>[\w$]+\.[\w$]+\?\.maxImageDecodeSizeForViewer\(\))\)/,
@@ -2603,21 +2603,21 @@ onmessage = async (event) => {
           ),
       },
       {
-        match: (source) => source.includes("decodeImage(") && source.includes("decodeAsync(") && source.includes("cancelCurrentImageWorkers("),
+        match: ["decodeImage(", "decodeAsync(", "cancelCurrentImageWorkers("],
         getter: (value) => hook.imageIo(value),
       },
       {
         // Where Figma's bindings hand it to its wasm, as its own module may
         // come with the page, before any patch can take it
         many: true,
-        match: (source) => /ImageIo:\(\)=>[\w$]+\.[\w$]+,/.test(source),
+        match: ["ImageIo:()=>", /ImageIo:\(\)=>[\w$]+\.[\w$]+,/],
         source: (source) => source.replace(/ImageIo:\(\)=>([\w$]+\.[\w$]+),/, "ImageIo:()=>window.__ligmaHook?.imageIo?.($1)??$1,"),
       },
       {
         // Figma's exports of a layer, for plugins and its own tools, from
         // before its images are loaded till it's done or has failed
         many: true,
-        match: (source) => /\basync loadImagesAndExport\([\w$]+\)\{/.test(source),
+        match: ["async loadImagesAndExport(", /\basync loadImagesAndExport\([\w$]+\)\{/],
         source: (source) =>
           source.replace(
             /\basync (loadImagesAndExport(?:WithMetadata)?)\(([\w$]+)\)\{/g,
@@ -2626,7 +2626,7 @@ onmessage = async (event) => {
       },
       {
         // The same for layers exported by what Figma's image tools call
-        match: (source) => source.includes('Error("exportNodesWithBrowserCompression: no export settings provided")'),
+        match: ['Error("exportNodesWithBrowserCompression: no export settings provided")'],
         source: (source) =>
           source.replace(
             /\basync function ([\w$]+)\(([\w$]+),([\w$]+)\)\{(?=let [\w$]+=\3\.exportSettings\[0\];if\(![\w$]+\)throw Error\("exportNodesWithBrowserCompression:)/,
@@ -2636,7 +2636,7 @@ onmessage = async (event) => {
       {
         // What Figma calls once its Export button's files are handed over,
         // and once a copy as PNG is made
-        match: (source) => source.includes("onDirectExportCompleted(){"),
+        match: ["onDirectExportCompleted(){"],
         source: (source) =>
           source
             .replace("onDirectExportCompleted(){", '$&window.__ligmaHook?.exported?.("export-selected-exportables-direct");')
@@ -2644,7 +2644,7 @@ onmessage = async (event) => {
       },
       {
         // One its export window runs, till it's done or has failed
-        match: (source) => /\bthis\.exportItemsWithFullscreen=async\(/.test(source),
+        match: ["this.exportItemsWithFullscreen=async(", /\bthis\.exportItemsWithFullscreen=async\(/],
         source: (source) =>
           source.replace(
             /\bthis\.exportItemsWithFullscreen=async\(/,
@@ -2653,7 +2653,7 @@ onmessage = async (event) => {
       },
       {
         // One cancelled as its images came
-        match: (source) => source.includes('"File Export V1 Canceled",{attemptId:'),
+        match: ['"File Export V1 Canceled",{attemptId:'],
         source: (source) => {
           const reason = source.match(/\bnodesToLoad:[\w$]+,reason:([\w$]+),savePartialCopy:/)?.[1];
           return reason ? source.replace(/\(0,[\w$]+\.[\w$]+\)\("File Export V1 Canceled",/, `window.__ligmaHook?.exported?.(${reason},true),$&`) : source;
@@ -2661,7 +2661,7 @@ onmessage = async (event) => {
       },
       {
         // Before Figma draws layers for an export or a thumbnail
-        match: (source) => source.includes("loadAllImagesUnder(") && source.includes("unresolvedImagesUnder(") && source.includes("findImagesUnder("),
+        match: ["loadAllImagesUnder(", "unresolvedImagesUnder(", "findImagesUnder("],
         source: (source) => {
           const bindings = source.match(/([\w$]+\.[\w$]+)\?\.findImagesUnder\(/)?.[1];
           const documents = source.match(/([\w$]+\.[\w$]+)\?\.getMutableActiveDocument\(\)/)?.[1];
@@ -2681,7 +2681,7 @@ onmessage = async (event) => {
         // Figma downloads image fills 3 at a time, so a file opened with a
         // thousand in view keeps its loading screen up for minutes, waiting
         // on a round trip each. Its image host takes many more at once
-        match: (source) => source.includes("this.MAX_REQUESTS=3,this.SINATRA_BATCH_SIZE="),
+        match: ["this.MAX_REQUESTS=3,this.SINATRA_BATCH_SIZE="],
         source: (source) => source.replace("this.MAX_REQUESTS=3,this.SINATRA_BATCH_SIZE=", "this.MAX_REQUESTS=12,this.SINATRA_BATCH_SIZE="),
       },
       {
@@ -2689,7 +2689,7 @@ onmessage = async (event) => {
         // smaller on a canvas and reads it back. Drawn on the GPU, each
         // whole image goes to video memory first, 300 MB more for a few
         // large images, so it's drawn on the CPU
-        match: (source) => source.includes("decodeAsync(") && source.includes("scaleImageBitmap("),
+        match: ["decodeAsync(", "scaleImageBitmap("],
         source: (source) =>
           source.replace(
             /(let ([\w$]+)=document\.createElement\("canvas"\);function [\w$]+\([\w$]+\)\{[\w$]+=[\w$]+\}let [\w$]+=)\2\.getContext\("2d"\)/,
@@ -3310,7 +3310,7 @@ onmessage = async (event) => {
     {
       // Figma's manager of its workers, the canvas's among them, as it
       // starts one
-      match: (source) => source.includes("restartWorker(") && source.includes("spawnWorker(") && source.includes("_role"),
+      match: ["restartWorker(", "spawnWorker(", "_role"],
       source: (source) =>
         source.replace(
           /\bspawnWorker\(\)\{/,

@@ -7,12 +7,13 @@
 // up or memory for longer than it's needed: files of images already decoded,
 // all of a wide frame's layers at once, or work while nothing's traced or the
 // tab's hidden. Then what each frame Figma sends costs its page, by what's
-// going on, is counted. Takes another page_hook.js, page.js and
-// stats_panel.js to run instead, to compare with
+// going on, is counted. Takes another page_hook.js, page.js,
+// stats_panel.js and modules.rs to run instead, to compare with
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import vm from "node:vm";
 
 if (!globalThis.gc) {
   const { status } = spawnSync(process.execPath, ["--expose-gc", "--max-semi-space-size=256", ...process.argv.slice(1)], { stdio: "inherit" });
@@ -26,6 +27,7 @@ const hookCode = read(process.argv[2] ?? path.join(from, "page_hook.js"));
 const rowsCode = hookCode.includes("ligma-native-rows") ? "" : read(path.join(from, "rows.js"));
 const pageCode = read(process.argv[3] ?? path.join(from, "page.js"));
 const statsCode = read(process.argv[4] ?? path.join(from, "stats_panel.js"));
+const modulesCode = read(process.argv[5] ?? path.join(from, "../modules.rs")).match(/pub const PAGE_JS: &str = r##"([\s\S]*?)"##;/)[1];
 
 const page = globalThis;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -691,6 +693,80 @@ await check("Show stats times what Figma's renderer draws, and doesn't wake the 
   await shown(20);
   is(await shown(5), 0, "woken once it's gone");
 });
+// A page of Figma's with modules.rs's script and a bundler as Figma's, which
+// has each module run as it's first asked for. `chunk` has made-up modules
+// come, `looked` is how many times any's source has been read
+const bundled = () => {
+  const page = vm.createContext({ location: { hostname: "www.figma.com" }, document: { addEventListener() {} }, sessionStorage: { getItem: () => "1", removeItem() {} }, performance, setTimeout: () => 0 });
+  vm.runInContext("window = top = this", page);
+  vm.runInContext(modulesCode, page);
+  return vm.runInContext(`(() => {
+    const { toString } = Function.prototype;
+    let looked = 0;
+    Function.prototype.toString = function () { looked++; return toString.call(this); };
+    const cache = {};
+    const require = (id) => {
+      if (cache[id]) return cache[id].exports;
+      const module = (cache[id] = { exports: {} });
+      require.m[id].call(module.exports, module, module.exports, require);
+      return module.exports;
+    };
+    require.m = {};
+    require.d = (exports, getters) => { for (const key in getters) Object.defineProperty(exports, key, { enumerable: true, get: getters[key] }); };
+    return {
+      modules: window.__ligmaModules,
+      require,
+      looked: () => looked,
+      // The bundler's own push, once a first chunk has come
+      start: () => { rspackChunk_figma_web_bundler.push = ([, modules, then]) => { Object.assign(require.m, modules); then?.(require); }; },
+      chunk: (code) => { const chunk = [["a chunk"], eval("(" + code + ")")]; rspackChunk_figma_web_bundler.push(chunk); rspackChunk_figma_web_bundler[rspackChunk_figma_web_bundler.length] = chunk; },
+    };
+  })()`, page);
+};
+await check("each of Figma's modules is looked at as it's first run, and none that isn't", () => {
+  const { modules, require, looked, start, chunk } = bundled();
+  const loaded = [];
+  modules.patch([
+    { match: ["a needle", /needle \d/], source: (source) => source.replace("needle 1", "pin 1") },
+    { match: ["a needle"], many: true, loaded: (exports) => loaded.push(exports.name) },
+    { match: ["value of"], getter: (value) => `Ligma's ${value}` },
+    { match: ["(a) [b]{c}$"], loaded: () => loaded.push("symbols") },
+  ]);
+  modules.take(["is taken"]);
+  start();
+  const others = Array.from({ length: 1000 }, (_, i) => `${i + 100}(e,t,n){t.id=${i + 100}}`).join();
+  chunk(`{${others},
+    1(e,t,n){t.name="a needle",t.others=[n(2).name,n(100).id]},
+    2(e,t,n){t.name="a needle 1"},
+    3(e,t,n){let a="value of Figma's";n.d(t,{it:()=>a})},
+    4(e,t,n){e.exports={these:this===t,given:arguments.length,text:"is taken"}},
+    5(e,t,n){throw new Error("Figma's own")},
+    6(e,t,n){t.text="(a) [b]{c}$"},
+    7(e,t,n){t.text="comes later"},
+    8(e,t,n){t.text="never run, a needle 1"}}`);
+  is(looked(), 0, "looked at as they came");
+  is([require(1).name, [...require(1).others]], ["a needle", ["a pin 1", 100]], "run");
+  is([loaded.splice(0), looked() <= 6], [["a pin 1", "a needle"], true], `patched, ${looked()} looks`);
+  is([require(3).it, { ...require(4) }, modules.taken.get("is taken") === require(4)], ["Ligma's value of Figma's", { these: true, given: 3, text: "is taken" }, true], "an export and one taken");
+  let error;
+  try { require(5); } catch (thrown) { error = thrown.message; }
+  require(6);
+  is([error, loaded.splice(0)], ["Figma's own", ["symbols"]], "one that throws, and a text of symbols");
+  // Run already and as it was, not run yet, and patched
+  is([["t.id=100"], ["t.id=500"], ["value of"]].map((match) => modules.arrived(match)), [true, false, false], "too late for a patch");
+  // One asked for once its module's there, though not run
+  modules.patch([{ match: ["comes later"], source: (source) => source.replace("later", "in time") }]);
+  is(require(7).text, "comes in time", "patched late");
+  // Read as they'll run, not as what waits to look at them
+  const seen = {};
+  modules.look((source, id) => { seen[id] = source; }).now();
+  is([seen[500], seen[8], seen[7].includes("in time")], ["500(e,t,n){t.id=500}", '8(e,t,n){t.text="never run, a needle 1"}', true], "read");
+  is(modules.sourceOf(require.m[100]), "100(e,t,n){t.id=100}", "one's source");
+});
+await check("each of page_hook.js's patches has a text to look for its module by", () => {
+  const without = patches.filter(({ match }) => !match.some((part) => typeof part === "string" && part.length > 5));
+  is([without.length, patches.length > 15], [0, true], "without");
+});
 // Another tab's page with its own page_hook.js, `at` the start of it changed
 // to stand for another version of Figma. What Ligma's sent, and what Figma's
 // worker is
@@ -915,7 +991,7 @@ await check("memory the browser takes back has frames come as requests", async (
 });
 await check("which nodes are animated is worked out as the scene or page changes, and else only between frames with the view still", () => anotherTab(async (tab) => {
   // As Figma's is, `hasAnimatedCustomEffectOrDescendant` in it
-  const patch = patches.findLast(({ match }) => match("getPlaybackNodes(){ hasAnimatedCustomEffectOrDescendant"));
+  const patch = patches.findLast(({ match }) => match.includes("getPlaybackNodes(){"));
   const Manager = (0, eval)(`(${patch.source("class { _codeComponents = new Map(); getPlaybackNodes(){ return this.walk() } }")})`);
   let [walks, animated, inFrame, walkedInFrame, resized] = [0, ["1:1"], false, 0, 0];
   const manager = Object.assign(new Manager(), { walk: () => (walks++, inFrame && walkedInFrame++, animated.map((guid) => ({ guid }))) });

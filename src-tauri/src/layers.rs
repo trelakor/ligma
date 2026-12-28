@@ -47,14 +47,13 @@ const PAGE_JS: &str = r##"(() => {
     // Picks Figma's newer layers panel. It used to sit behind the
     // `exp_layers_panel_v2` experiment, now it's whenever the file is in
     // Design mode
-    choice: (source) =>
-      source.includes(".selectedView)===") && source.includes(".DESIGN&&") && /\{return!0===[\w$]+\(\)\}/.test(source),
+    choice: [".selectedView)===", ".DESIGN&&", /\{return!0===[\w$]+\(\)\}/],
     // How the older layers panel builds its rows
-    rows: (source) => source.includes("orderedLayersPanelChildren") && source.includes('"0:-2"==='),
+    rows: ["orderedLayersPanelChildren", '"0:-2"==='],
     // The layers panel's looks
-    looks: (source) => source.includes("showVisualLayerIcons:!0"),
+    looks: ["showVisualLayerIcons:!0"],
     // The layers panel
-    panel: (source) => source.includes('label:"ObjectsPanel"'),
+    panel: ['label:"ObjectsPanel"'],
   };
 
   // Wraps them as they arrive (see the top and `modules.rs`)

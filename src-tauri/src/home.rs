@@ -40,7 +40,7 @@ const PAGE_JS: &str = r##"(() => {
   // ("exp_fb_plan_scoped_ia");return(0,n.useCallback)(()=>...||e().get(
   // "is_plan_scoped",!1),[e])}`. It hands out a function that says whether
   // the account has the newer layout
-  const MODULE = (source) => source.includes('"exp_fb_plan_scoped_ia"') && source.includes('"is_plan_scoped"');
+  const MODULE = ['"exp_fb_plan_scoped_ia"', '"is_plan_scoped"'];
   const never = () => false;
 
   let patched = false;

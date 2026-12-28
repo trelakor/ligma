@@ -205,7 +205,7 @@ const PAGE_JS: &str = r##"(() => {
     if (!modules) return false;
     for (const id of Object.keys(modules)) {
       if (seen.has(id)) continue;
-      visit(Function.prototype.toString.call(modules[id]), id);
+      visit(Function.prototype.toString.call(modules[id].__ligmaFactory ?? modules[id]), id);
     }
     return ESSENTIAL.every((name) => found[name]);
   };

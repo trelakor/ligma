@@ -69,12 +69,12 @@ const PAGE_JS: &str = r##"(() => {
   // t,activeMode:n,onModeSwitch:l,...}=e;...}`, its only export. Each mode
   // is `{ mode, icon, label }`, `mode` one of "illustration" (Draw),
   // "design", "metronome" (Motion) and "handoff" (Dev Mode)
-  const MODULE = (source) => source.includes('"toolbelt-mode-segmented-control"');
+  const MODULE = ['"toolbelt-mode-segmented-control"'];
   // The quick toggle's module: atoms, among them the modes the picker
   // lists, most recently used first (so the one you're in first), derived
   // from the others: `(0,r.eU)(e=>{...return e(a).filter(e=>"metronome"===
   // e?t:...)})`
-  const QUICK_TOGGLE = (source) => source.includes('"design","illustration","handoff"') && source.includes("visibleModeCount");
+  const QUICK_TOGGLE = ['"design","illustration","handoff"', "visibleModeCount"];
 
   let patched = false;
   const install = () => {

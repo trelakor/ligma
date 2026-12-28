@@ -3,16 +3,20 @@
 //! code)
 //!
 //! Figma's modules export through getters that can't be redefined once
-//! loaded, so `PAGE_JS` wraps a module's factory when its chunk arrives,
-//! found by what its source contains. That means reading every module's
-//! source as it loads (about 60 ms over a file's load), so features only
-//! ask for it in pages loaded with them on
+//! loaded, so `PAGE_JS` wraps a module's factory before it runs, found by
+//! what its source contains. Each is looked at as Figma first asks for it.
+//! All those of a chunk at once, as it arrived, held the page up for 150 ms
+//! for the biggest, most of it for modules that weren't about to run. It's
+//! still some microseconds for each, so features only ask for it in pages
+//! loaded with them on
 
 /// Runs in Figma tabs, before the features' own scripts. Sets
 /// `window.__ligmaModules`:
 ///
-/// - `patch(patches)` wraps, from now on, the first module whose source
-///   `patch.match(source)` accepts, for each patch. `patch.getter(value,
+/// - `patch(patches)` wraps, for each patch, the first module to run from
+///   now on whose source has all of `patch.match` in it, a list of texts
+///   and expressions. At least one is a text, as those of all patches are
+///   looked for in one go, before anything else. `patch.getter(value,
 ///   React)` replaces each of its exports, read as the module's getters
 ///   are; `patch.loaded(exports, React)` sees them once it has run. `React`
 ///   is what the module imports, or null. `patch.source(source)` instead
@@ -20,8 +24,10 @@
 ///   if it throws or the code doesn't parse, the module runs as it was.
 ///   Patches that take the same module all apply, rewrites first. One
 ///   with `many` takes every module it matches, not only the first
-/// - `arrived(match)` says whether a module `match` accepts has already
-///   loaded, so it's too late to patch it
+/// - `arrived(match)` says whether a module with all of `match` in it has
+///   already run without a patch, so it's too late for one
+/// - `sourceOf(factory)` is a module's source, by what's in `require.m`,
+///   which may be Ligma's own function around it
 /// - `take(markers)` keeps, in the map `taken`, the exports of the first
 ///   module with each of these texts in it, as Figma runs it. For what's
 ///   only read of modules Figma runs as it starts, where `look` came to
@@ -105,28 +111,54 @@ pub const PAGE_JS: &str = r##"(() => {
     }
   };
 
+  const sourceOf = (factory) => Function.prototype.toString.call(factory.__ligmaFactory ?? factory);
+  const has = (source, match) => match.every((part) => (typeof part === "string" ? source.includes(part) : part.test(source)));
+
+  // The longest text of each patch's, any of them: one look at a module
+  // instead of one for each patch, as most are for none
+  let any = null;
+  const anyOf = () => {
+    const texts = patches.map(({ match }) => match.filter((part) => typeof part === "string").reduce((a, b) => (b.length > a.length ? b : a), ""));
+    return new RegExp(texts.map((text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"));
+  };
+
+  const patched = (factory) => {
+    if (patches.every((patch) => patch.done)) return factory;
+    const source = Function.prototype.toString.call(factory);
+    if (!(any ??= anyOf()).test(source)) return factory;
+    // Rewrites first, as they need the factory's own source
+    const matched = patches.filter((patch) => !patch.done && has(source, patch.match)).sort((a, b) => !!b.source - !!a.source);
+    let next = factory;
+    let nextSource = source;
+    for (const patch of matched) {
+      patch.done = !patch.many;
+      if (patch.source) {
+        next = rewrite(next, patch, nextSource);
+        nextSource = Function.prototype.toString.call(next);
+      } else next = wrapFactory(next, patch, nextSource);
+    }
+    return next;
+  };
+
+  // `factory`, but looked at as it's first run
+  const lazily = (factory) => {
+    const run = function (module, exports, require) {
+      if (!run.__ligmaRan) {
+        run.__ligmaRan = true;
+        run.__ligmaFactory = patched(factory);
+      }
+      return run.__ligmaFactory.call(this, module, exports, require);
+    };
+    run.__ligmaFactory = factory;
+    return run;
+  };
+
   const patchChunk = (chunk) => {
     const modules = Array.isArray(chunk) ? chunk[1] : null;
-    if (!modules || typeof modules !== "object" || !patches.some((patch) => !patch.done)) return;
+    if (!modules || typeof modules !== "object") return;
     for (const id of Object.keys(modules)) {
       const factory = modules[id];
-      if (typeof factory !== "function") continue;
-      const source = Function.prototype.toString.call(factory);
-      const matched = patches.filter((patch) => !patch.done && patch.match(source));
-      if (!matched.length) continue;
-      // Rewrites first, as they need the factory's own source
-      matched.sort((a, b) => !!b.source - !!a.source);
-      let next = factory;
-      let nextSource = source;
-      for (const patch of matched) {
-        patch.done = !patch.many;
-        if (patch.source) {
-          next = rewrite(next, patch, nextSource);
-          nextSource = Function.prototype.toString.call(next);
-        } else next = wrapFactory(next, patch, nextSource);
-      }
-      modules[id] = next;
-      if (!patches.some((patch) => !patch.done)) return;
+      if (typeof factory === "function" && !factory.__ligmaFactory) modules[id] = lazily(factory);
     }
   };
 
@@ -214,7 +246,7 @@ pub const PAGE_JS: &str = r##"(() => {
       seen.add(id);
       let again = false;
       try {
-        again = visit(Function.prototype.toString.call(loaded.m[id]), id, loaded) === false;
+        again = visit(sourceOf(loaded.m[id]), id, loaded) === false;
       } catch {}
       if (again) seen.delete(id);
     };
@@ -267,6 +299,7 @@ pub const PAGE_JS: &str = r##"(() => {
 
   const patch = (more) => {
     patches.push(...more);
+    any = null;
     if (!hooked) hook();
   };
   const taken = new Map();
@@ -275,13 +308,14 @@ pub const PAGE_JS: &str = r##"(() => {
     look,
     slices,
     patch,
+    sourceOf,
     taken,
-    take: (markers) => patch(markers.map((marker) => ({ match: (source) => source.includes(marker), loaded: (exports) => taken.set(marker, exports) }))),
+    take: (markers) => patch(markers.map((marker) => ({ match: [marker], loaded: (exports) => taken.set(marker, exports) }))),
     arrived: (match) =>
       (window[GLOBAL] ?? []).some((chunk) => {
         const modules = Array.isArray(chunk) ? chunk[1] : null;
         return Object.values((modules && typeof modules === "object" && modules) || {}).some(
-          (factory) => typeof factory === "function" && match(Function.prototype.toString.call(factory)),
+          (factory) => typeof factory === "function" && (factory.__ligmaRan || !factory.__ligmaFactory) && has(sourceOf(factory), match),
         );
       }),
   };
