@@ -141,6 +141,9 @@ impl View {
     }
 }
 
+/// What the window showed and what it does drawn again, RGBA, and their size
+pub type Redrawn = (Vec<u8>, Vec<u8>, u32, u32);
+
 pub enum Msg {
     /// A frame of Figma's render tree
     Frame(Box<Frame>),
@@ -190,10 +193,9 @@ pub enum Msg {
     /// Draw `view` whole, `width` by `height` pixels, and send back its
     /// pixels, RGBA, and how many images it's still waiting for
     Render { view: View, width: u32, height: u32, reply: Sender<Option<(Vec<u8>, usize)>> },
-    /// The window's view as it shows now, from the tiles it has, then drawn
-    /// again from nothing: any difference is a tile left out of date. Sends
-    /// back both, RGBA, and the size
-    Live(Sender<Option<(Vec<u8>, Vec<u8>, u32, u32)>>),
+    /// The window's view as it shows now, then drawn again from nothing: any
+    /// difference is something left out of date
+    Live(Sender<Option<Redrawn>>),
     /// What the window shows right now, as it would be drawn
     Shown(Sender<Option<(Vec<u8>, u32, u32)>>),
     /// What Figma sent for the layers in an area of the canvas, as text
@@ -2800,6 +2802,9 @@ pub struct Painter {
     /// What's come of `Results::answered`
     #[cfg(test)]
     effects_answered: u64,
+    /// What was shown before all of it's drawn again, of what view and as of
+    /// how many edits, and who wants both, see `live`
+    redrawing: Option<(Vec<u8>, View, u64, Sender<Option<Redrawn>>)>,
     /// Who's waiting for there to be nothing left to draw
     #[cfg(test)]
     rests: Vec<visual::Rest>,
@@ -3199,6 +3204,7 @@ impl Painter {
             kept,
             #[cfg(test)]
             effects_answered: 0,
+            redrawing: None,
             #[cfg(test)]
             rests: Vec::new(),
         }
@@ -3592,6 +3598,7 @@ impl Painter {
                 }
             }
             self.dirty = next == Some(Duration::ZERO);
+            self.redrawn(next);
             drawing = busy.elapsed().saturating_sub(on_frames);
             #[cfg(test)]
             if let Some(counted) = COUNTED.lock().unwrap().as_mut().filter(|_| !on_frames.is_zero()) {
@@ -7569,10 +7576,8 @@ impl Painter {
         }
     }
 
-    /// Lets go of what's drawn of the tab drawn before, for another's
-    fn leave_tab(&mut self) {
-        self.tree = None;
-        self.whole_sum = None;
+    /// Lets go of all that's drawn of the tab
+    fn forget_drawn(&mut self) {
         self.clear_tiles();
         if self.last_whole.is_some() {
             self.drop_last_whole();
@@ -7589,6 +7594,13 @@ impl Painter {
         self.finer = Finer::default();
         self.fragments.clear();
         self.between.clear();
+    }
+
+    /// Lets go of what's drawn of the tab drawn before, for another's
+    fn leave_tab(&mut self) {
+        self.tree = None;
+        self.whole_sum = None;
+        self.forget_drawn();
         self.sharpened.clear();
         self.versions.clear();
         self.image_units.clear();
@@ -8110,7 +8122,7 @@ impl Painter {
                 self.dirty = true;
             }
             Msg::Live(reply) => {
-                let _ = reply.send(self.live());
+                self.live(reply);
                 self.release();
                 self.dirty = true;
             }
@@ -12265,26 +12277,40 @@ impl Painter {
         }
     }
 
-    /// What the window shows now, and the same view drawn again from
-    /// nothing: any difference is something out of date in what it shows.
-    /// Both without what Figma draws over them
-    fn live(&mut self) -> Option<(Vec<u8>, Vec<u8>, u32, u32)> {
-        let view = self.view.clone()?;
-        let (width, height) = (self.gpu.size.0, self.gpu.size.1);
-        let shown = self.snapshot_at(&view)?;
-        self.check_layers(&view);
-        self.clear_tiles();
+    /// Has what the window shows drawn again from nothing, as whichever
+    /// renderer's in use draws it once it rests, and `reply` sent what it
+    /// showed and shows then: any difference is something out of date in what
+    /// it showed. Both without what Figma draws over them
+    fn live(&mut self, reply: Sender<Option<Redrawn>>) {
+        let Some((view, shown)) = self.view.clone().and_then(|view| self.snapshot_at(&view).map(|shown| (view, shown))) else {
+            let _ = reply.send(None);
+            return;
+        };
+        if self.vello.is_none() {
+            self.check_layers(&view);
+        }
+        self.forget_drawn();
         self.pictures.clear();
         self.thumbs.clear();
         self.clear_rasters();
-        let mut target = self.gpu.surface(width as i32, height as i32, 1)?;
-        self.compose(&mut target, &view);
-        let info = ImageInfo::new((width as i32, height as i32), ColorType::RGBA8888, AlphaType::Unpremul, None);
-        let mut fresh = vec![0u8; (width * height * 4) as usize];
-        if !target.canvas().read_pixels(&info, &mut fresh, (width * 4) as usize, (0, 0)) {
-            return None;
+        if let Some(tree) = &self.tree {
+            tree.forget_patterns(None);
         }
-        Some((shown, fresh, width, height))
+        self.redrawing = Some((shown, view, self.edits, reply));
+    }
+
+    /// Sends what `live` was asked for once it's drawn, or nothing where the
+    /// view moved or something was edited meanwhile
+    fn redrawn(&mut self, next: Option<Duration>) {
+        let drawing = next.is_some() || self.dirty || self.whole_busy() || self.unchecked.is_some() || !self.drawn_tiles.is_empty() || !self.images_later.is_empty();
+        if self.redrawing.is_none() || drawing {
+            return;
+        }
+        if let Some((shown, view, edits, reply)) = self.redrawing.take() {
+            let same = self.view.as_ref() == Some(&view) && self.edits == edits;
+            let fresh = same.then(|| self.shown()).flatten();
+            let _ = reply.send(fresh.map(|(fresh, width, height)| (shown, fresh, width, height)));
+        }
     }
 
     /// The nodes under `point`, the topmost at each level

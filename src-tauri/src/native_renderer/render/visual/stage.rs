@@ -869,6 +869,14 @@ impl Stage {
         Picture { width, height, rgba }
     }
 
+    /// What it showed and what it does drawn again from nothing
+    pub fn redrawn(&self) -> (Picture, Picture) {
+        let (reply, both) = channel();
+        self.tell(Msg::Live(reply));
+        let (shown, fresh, width, height) = take(&both).expect("something shown");
+        (Picture { width, height, rgba: shown }, Picture { width, height, rgba: fresh })
+    }
+
     /// What a picture of tab `name` has of its canvas, if it's shown
     pub fn canvas(&self, name: &str) -> Option<Picture> {
         let Canvas { rgba, size: (width, height), .. } = take(&self.hub.ask(name)?);
