@@ -2290,6 +2290,22 @@ fn put_in(app: &AppHandle, webview: &Webview, window: &Window) -> tauri::Result<
     Ok(())
 }
 
+/// Closes the webviews of `window`, which is about to go. The runtime closes
+/// those there still with its list of windows held, and WebView2 hands over
+/// what's asked of a page as that goes, which ended Ligma where the answer had
+/// it look in the list
+fn close_webviews(window: &Window) {
+    for webview in window.webviews() {
+        let _ = webview.close();
+    }
+}
+
+/// Closes `window` without a word to it
+fn destroy(window: &Window) {
+    close_webviews(window);
+    let _ = window.destroy();
+}
+
 /// Closes window `label`, and says so, if it has no tabs, as when the one it
 /// was made for was closed on its way there
 fn close_if_empty(app: &AppHandle, label: &str) -> bool {
@@ -2302,7 +2318,7 @@ fn close_if_empty(app: &AppHandle, label: &str) -> bool {
         empty
     };
     if let Some(window) = app.get_window(label).filter(|_| empty) {
-        let _ = window.destroy();
+        destroy(&window);
     }
     empty
 }
@@ -3695,6 +3711,11 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
                 sync_theme(&handle);
             }
         }
+        WindowEvent::CloseRequested { .. } => {
+            if let Some(window) = handle.get_window(&label) {
+                close_webviews(&window);
+            }
+        }
         WindowEvent::Destroyed => forget_window(&handle, &label),
         _ => {}
     });
@@ -3727,7 +3748,7 @@ fn forget_window(app: &AppHandle, label: &str) {
 /// Closes every window with tabs but the main one, for when that goes
 pub fn close_other_windows(app: &AppHandle) {
     for window in tab_windows(app).into_iter().filter(|window| window.label() != MAIN) {
-        let _ = window.destroy();
+        destroy(&window);
     }
 }
 
@@ -4416,6 +4437,39 @@ mod tests {
         });
         app.run_return(|_, _| {});
         assert_eq!(said.join().unwrap(), (true, true));
+    }
+
+    /// Pages are asked things as their window closes, and each answer has the
+    /// size of one asked for, as split view's has
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn a_window_closes_with_its_pages_still_to_answer() {
+        let _alone = ends_webview2();
+        let app = crate::test_app::build(|_| {});
+        build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
+        let handle = app.handle().clone();
+        std::thread::spawn(move || {
+            for number in 0..6 {
+                let name = format!("{WINDOW_PREFIX}{number}");
+                let window = build_window(&handle, &name, LogicalSize::new(900.0, 700.0), false).unwrap();
+                let bar = handle.get_webview(&name).unwrap();
+                for _ in 0..200 {
+                    let asked = bar.clone();
+                    bar.eval_with_callback("1", move |_| drop(asked.size())).unwrap();
+                }
+                // By Ligma, and as someone does
+                match number % 2 {
+                    0 => destroy(&window),
+                    _ => window.close().unwrap(),
+                }
+                while handle.get_window(&name).is_some() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            handle.exit(0);
+        });
+        app.run_return(|_, _| {});
     }
 
     /// Windows webviews are in, in window `MAIN`
