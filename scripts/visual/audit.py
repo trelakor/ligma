@@ -24,7 +24,8 @@ import cv2, numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.normpath(os.path.join(HERE, "..", "..", "src-tauri", "tests", "visual"))
 BUILT = os.path.normpath(os.path.join(HERE, "..", "..", "src-tauri", "target", "visual"))
-OUT = os.path.join(BUILT, "audit")
+# Another for each that runs at the same time, as the parts of the tests may
+OUT = os.path.join(BUILT, os.environ.get("LIGMA_VISUAL_AUDIT") or "audit")
 TESTS = os.environ.get("LIGMA_VISUAL_TESTS") or os.path.join(BUILT, "bin", "renderer-tests.exe")
 # How many of each picture's blocks are off, at most
 RECORD = os.path.join(DATA, "audit.json")
@@ -231,6 +232,9 @@ def ours(asked):
     os.makedirs(OUT, exist_ok=True)
     path = os.path.join(OUT, "asked.json")
     with open(path, "w") as f: json.dump(asked, f)
+    # One that isn't drawn is found missing, not taken for the last run's
+    for one in asked:
+        if os.path.exists(one["to"]): os.remove(one["to"])
     done = subprocess.run([TESTS, "native_renderer::render::visual::figma::draws", "--exact", "--ignored", "--nocapture", "--test-threads=1"], env={**os.environ, "LIGMA_VISUAL_DRAW": path}, capture_output=True, text=True, creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS)
     if done.returncode: raise SystemExit(done.stdout[-3000:] + done.stderr[-3000:])
 

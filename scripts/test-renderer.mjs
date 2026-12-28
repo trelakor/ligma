@@ -388,7 +388,7 @@ const audited = [...new Set(names.map(folder).filter((parts) => parts[0] === "fi
 if (audited.length && software) console.log("Not audited against Figma's pictures, as that's only drawn by a GPU");
 else if (audited.length && stuck < STUCK) {
   const audit = spawnSync("python", [path.join(root, "scripts/visual/audit.py"), "--check", ...(accept ? ["--accept"] : []), ...audited], {
-    env: { ...env, LIGMA_VISUAL_TESTS: exe },
+    env: { ...env, LIGMA_VISUAL_TESTS: exe, LIGMA_VISUAL_AUDIT: parts > 1 ? `audit-${part}` : "audit" },
     encoding: "utf8",
     maxBuffer: 1 << 26,
   });
