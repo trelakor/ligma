@@ -101,7 +101,6 @@ fn build(app: &AppHandle, label: &str) -> tauri::Result<()> {
         .map(|open| open.content.title.clone())
         .unwrap_or_default();
     let main = crate::tabs::focused_window(app);
-    #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("prompt.html".into()))
         .title(title)
         .inner_size(360.0, 140.0)

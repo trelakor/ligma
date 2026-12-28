@@ -25,9 +25,8 @@
 //! setting, and `LIGMA_NATIVE_DEV=1` offers the dev tools in `run::action`,
 //! which write what they find to Ligma's log folder
 
-#![cfg_attr(not(windows), allow(dead_code))]
-
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 use std::sync::{Mutex, OnceLock};
 
 use tauri::{AppHandle, Webview};
@@ -116,6 +115,7 @@ mod vello_glass;
 static ON: AtomicBool = AtomicBool::new(false);
 
 /// Whether the renderer's meant to be running, as it's turned on or off
+#[cfg(windows)]
 pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }
@@ -124,6 +124,7 @@ pub fn on() -> bool {
 /// Ligma's renderer or Figma's
 static SHOW_STATS: AtomicBool = AtomicBool::new(false);
 
+#[cfg(windows)]
 pub fn show_stats() -> bool {
     SHOW_STATS.load(Ordering::Relaxed)
 }
@@ -205,6 +206,7 @@ fn cores() -> usize {
 
 /// In a dev build, logs `what` with the milliseconds since the renderer
 /// started, a timeline of loading
+#[cfg(windows)]
 pub fn mark(what: impl FnOnce() -> String) {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     let start = *START.get_or_init(std::time::Instant::now);
@@ -219,6 +221,7 @@ pub fn mark(what: impl FnOnce() -> String) {
 /// What a Figma tab runs as it starts while the renderer is on, so Ligma can
 /// take over Figma's canvas renderer in it (see page_hook.js), with
 /// `findSchema` (rt_schema.js) in its scope
+#[cfg(windows)]
 pub const PAGE_HOOK_JS: &str = concat!(
     "(() => {\nconst findSchema = ",
     include_str!("native_renderer/rt_schema.js"),
@@ -228,6 +231,7 @@ pub const PAGE_HOOK_JS: &str = concat!(
 );
 
 /// Counts what Figma's own renderer holds in GPU memory, for the stats
+#[cfg(windows)]
 pub const GPU_COUNT_JS: &str = include_str!("native_renderer/gpu_count.js");
 
 /// Whether Figma tabs opened now are made ready for the renderer to take
@@ -301,6 +305,7 @@ fn start(_app: &AppHandle) {
 fn stop() {}
 
 /// For Show stats and the dev tools
+#[cfg(windows)]
 #[derive(Default)]
 pub struct Stats {
     /// In the last frame: nodes drawn, and those of them only drawn close to
@@ -334,6 +339,7 @@ pub struct Stats {
     pub last_frame: Option<(std::time::Instant, bool)>,
 }
 
+#[cfg(windows)]
 impl Stats {
     /// Whether the frame just shown has parts of the view not drawn yet
     pub fn holes(&mut self, holes: bool) {
@@ -355,6 +361,7 @@ impl Stats {
     }
 }
 
+#[cfg(windows)]
 pub fn stats() -> &'static Mutex<Stats> {
     static STATS: OnceLock<Mutex<Stats>> = OnceLock::new();
     STATS.get_or_init(Mutex::default)

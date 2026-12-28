@@ -98,7 +98,6 @@ pub fn show(app: &AppHandle) -> tauri::Result<()> {
 
 fn build(app: &AppHandle, owner: &tauri::Window) -> tauri::Result<WebviewWindow> {
     let (nav_app, popup_app) = (app.clone(), app.clone());
-    #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::External(crate::new_home::launcher_url()))
         .title("New Tab")
         .inner_size(880.0, 560.0)

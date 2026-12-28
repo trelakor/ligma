@@ -99,7 +99,6 @@ pub fn show(app: &AppHandle, tab: u32, items: Vec<Item>, extras: Extras, pick: P
     }
     // The page fetches the items once it has loaded
     let main = owner;
-    #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("menu.html".into()))
         .title(TITLE)
         .inner_size(200.0, 100.0)

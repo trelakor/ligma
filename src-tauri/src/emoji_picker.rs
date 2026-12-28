@@ -107,7 +107,6 @@ fn show(app: &AppHandle, tab: u32, left: f64, current: String) -> tauri::Result<
     }
     // The page asks for the tab's emoji once it has loaded
     let main = owner;
-    #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("emoji.html".into()))
         .title("Emoji")
         .inner_size(288.0, 360.0)

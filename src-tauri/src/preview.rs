@@ -60,7 +60,6 @@ fn show(app: &AppHandle, tab: u32, left: f64) -> tauri::Result<()> {
     }
     // The page fetches the card once it has loaded
     let main = owner;
-    #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("preview.html".into()))
         .title(TITLE)
         .inner_size(264.0, 220.0)

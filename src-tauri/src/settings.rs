@@ -390,7 +390,6 @@ pub fn open_window_at(app: &AppHandle, section: Option<&str>) -> tauri::Result<(
     }
     let size = window_size(app);
     // Shown by `get_settings`, once the page is at the interface scale
-    #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("settings.html".into()))
         .title("Settings")
         .inner_size(size.width, size.height)

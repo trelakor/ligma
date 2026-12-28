@@ -1083,7 +1083,6 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     // Ligma's home page, which Home may load whatever the setting was when
     // it was made, as may a new tab
     let home_page = id == HOME_ID || crate::new_home::is_url(&url);
-    #[allow(unused_mut)]
     let mut builder = WebviewBuilder::new(label(id), WebviewUrl::External(url))
         // Let Figma receive HTML5 drag-and-drop (image/file imports)
         .disable_drag_drop_handler()
@@ -1421,7 +1420,6 @@ fn tab_title(title: &str, kind: &str) -> String {
 /// Makes tab `id` the active one of its window, and that window the
 /// focused one
 pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let (window, previous, wake, resume, snapshot, split, unsplit) = {
         let mut state = app.state::<Tabs>().inner().0.lock().unwrap();
         // Previews keep snapshots too; only `reloadSnapshots` shows them here
@@ -3415,7 +3413,6 @@ fn window_background(app: &AppHandle) -> tauri::window::Color {
 /// Makes a window for tabs, `size` within. Its own webview is the tab bar;
 /// tabs are added as child webviews below it
 pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visible: bool) -> tauri::Result<Window> {
-    #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
         .title("Ligma")
         .inner_size(size.width, size.height)

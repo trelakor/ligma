@@ -755,7 +755,6 @@ pub fn show_hint(app: &AppHandle, owner: &Window, rect: Rect) {
     let window = match app.get_webview_window(HINT) {
         Some(window) => window,
         None => {
-            #[allow(unused_mut)]
             let mut builder = WebviewWindowBuilder::new(app, HINT, WebviewUrl::App("split-hint.html".into()))
                 .title("Split View")
                 .visible(false)
