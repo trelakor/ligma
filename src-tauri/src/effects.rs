@@ -14464,7 +14464,11 @@ const PAGE_JS: &str = r##"(() => {
     return h;
   };
   const followed = new Map();
-  const follows = (group, sig, made) => followed.set(group.id, { sig, changed: 0, wait: 0, built: null, mine: false, undone: null, made: new Map([[sig, made]]), makes: new Map(), last: made, lastAt: 0 });
+  // What's been made for it before is still what it was made for, once undone
+  const follows = (group, sig, made) => {
+    const known = followed.get(group.id);
+    followed.set(group.id, { sig, changed: 0, wait: 0, built: null, mine: false, undone: null, made: new Map([...(known?.made ?? []), [sig, made]]), makes: known?.makes ?? new Map(), last: made, lastAt: 0 });
+  };
   // Once Ligma makes an effect again itself, in its panel or by making the
   // stack again, what it made is new to the follower, which would otherwise
   // take its new layers, under the same group, frame or component, for an

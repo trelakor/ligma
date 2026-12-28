@@ -1600,6 +1600,35 @@ const FILE_CHECKS = async (half) => {
         Object.assign(figma, { commitUndo, triggerUndo });
       }
     });
+  await check("a change under a shadow, undone, brings back the shadow that was there", async () => {
+    const [page] = file.pages;
+    const { commitUndo, triggerUndo } = figma;
+    try {
+      const { group, source, layers } = effect("longShadow", "Long Shadow", { length: 40 }, ["made", "source"], page, "FRAME");
+      source.remove();
+      const under = effect("repeater", "Repeater", { copies: 1 }, ["copy", "source"], group);
+      under.group.data["repeater-role"] = "source";
+      const steps = history();
+      page.selection = [group];
+      await settled();
+      await press("Edit Repeater");
+      await until(() => under.group.children.length > 2, "no preview");
+      await apply();
+      await until(() => layers[0].removed, "not made again");
+      page.selection = [group];
+      await settled();
+      const now = () => group.children.map(({ id }) => id);
+      const after = now();
+      steps.undo();
+      await settled();
+      is(now(), [layers[0].id, under.group.id], "undone");
+      steps.redo();
+      await settled();
+      is(now(), after, "done again");
+    } finally {
+      Object.assign(figma, { commitUndo, triggerUndo });
+    }
+  });
   await check("undoing a shadow made for another's change leaves your own steps", async () => {
     const { random } = Math;
     Math.random = () => 0;
