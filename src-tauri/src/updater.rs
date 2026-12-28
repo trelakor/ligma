@@ -88,14 +88,15 @@ fn built_here() -> bool {
 }
 
 /// Why this build doesn't update itself, if it doesn't. A debug build would
-/// replace itself with the release build, and on Linux a build that isn't a
-/// package (`tauri build --no-bundle`, say) is taken for an AppImage, which
-/// the update would overwrite it with. A release build run from where cargo
-/// built it would be replaced too
+/// replace itself with the release build. So would one that isn't a package
+/// (`tauri build --no-bundle`, say), wherever it's run from: on Linux it's
+/// taken for an AppImage, which the update would overwrite it with, and on
+/// Windows the installer would go over the Ligma that's installed. On macOS
+/// a build doesn't say whether it's packaged, only where it's run from does
 fn updates_off() -> Option<&'static str> {
     if cfg!(debug_assertions) {
         Some("Updates are off in debug builds")
-    } else if cfg!(target_os = "linux") && tauri::utils::platform::bundle_type().is_none() {
+    } else if cfg!(not(target_os = "macos")) && tauri::utils::platform::bundle_type().is_none() {
         Some("Updates are off in builds that aren't installed from a package")
     } else if built_here() {
         Some("Updates are off in builds run from where they were built")
