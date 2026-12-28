@@ -264,6 +264,14 @@ pub fn gpus(luid: LUID, compiler: wgpu::Dx12Compiler) -> Vec<wgpu::Adapter> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::DX12;
     desc.flags = instance_flags();
+    // The oldest that all it takes run, as none need a newer one. Left to
+    // itself it's the newest the GPU, its driver and Windows have, and
+    // programs for another than the ones that come with the app were
+    // compiled on each of those
+    if matches!(compiler, wgpu::Dx12Compiler::StaticDxc) {
+        // SAFETY: any GPU that runs what DXC makes has it
+        desc.backend_options.dx12.force_shader_model = unsafe { wgpu::ForceShaderModelToken::with_shader_model(wgpu::DxcShaderModel::V6_0) };
+    }
     desc.backend_options.dx12.shader_compiler = compiler;
     pollster::block_on(wgpu::Instance::new(desc).enumerate_adapters(wgpu::Backends::DX12))
 }
@@ -365,7 +373,7 @@ fn open<T: Interface>(device: &ID3D12Device, handle: HANDLE) -> Result<T, String
 /// wgpu's checks only with D3D12's, as LIGMA_NATIVE_D3D_DEBUG turns on.
 /// Left to itself it turns them on in debug builds, and D3D12's debug layer
 /// turned on once Skia's device is made removes that device
-fn instance_flags() -> wgpu::InstanceFlags {
+pub fn instance_flags() -> wgpu::InstanceFlags {
     match std::env::var_os("LIGMA_NATIVE_D3D_DEBUG").is_some() && super::dev() {
         true => wgpu::InstanceFlags::debugging(),
         false => wgpu::InstanceFlags::empty(),

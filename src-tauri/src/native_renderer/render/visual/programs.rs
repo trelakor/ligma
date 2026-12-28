@@ -10,7 +10,7 @@ use super::super::super::draw::Kit;
 use super::super::super::packed;
 use super::super::super::present::Device;
 use super::super::super::shader_cache::{Made, MADE};
-use super::super::super::vello::start;
+use super::super::super::vello::{instance_flags, start};
 use super::super::Gpu;
 use super::{all_packed, open, scenes, view};
 
@@ -21,6 +21,19 @@ fn watch() -> MutexGuard<'static, ()> {
     let one = ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     MADE.lock().unwrap().replace(Vec::new());
     one
+}
+
+/// They run on any card, driver and Windows that runs Vello, for those that
+/// come with the app to be of use there, not only where they were made
+#[test]
+fn of_vello_run_anywhere() {
+    for made in vello_starts() {
+        let read = |at: usize| u32::from_le_bytes(made.program[at..at + 4].try_into().unwrap());
+        // Its parts, each of a name, a size and what's in it
+        let at = (0..read(28) as usize).map(|part| read(32 + part * 4) as usize).find(|&at| made.program[at..].starts_with(b"DXIL")).expect("DXC made it");
+        let version = read(at + 8);
+        assert_eq!((version >> 4 & 15, version & 15), (6, 0), "the shader model of {}", made.what);
+    }
 }
 
 /// Leaves what's compiled to be packed, for `npm run programs`
@@ -127,6 +140,12 @@ fn vello_starts() -> Vec<Made> {
 /// the app has compiled already
 #[test]
 fn of_vello() {
+    // With D3D12's checks they're compiled to be looked into, not as the
+    // app has them
+    if !instance_flags().is_empty() {
+        println!("programs::of_vello: not with checks");
+        return;
+    }
     let made = vello_starts();
     let missing: Vec<&str> = made.iter().filter(|made| packed::vello(made.key).as_ref() != Some(&made.program)).map(|made| made.what.as_str()).collect();
     assert!(missing.is_empty(), "{} of {} aren't in the app as they're compiled now, which `npm run programs` puts there: {missing:?}", missing.len(), made.len());
