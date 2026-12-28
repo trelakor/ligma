@@ -30,10 +30,9 @@ pub struct Ipc {
 
 #[cfg(windows)]
 fn open(i: u32) -> io::Result<Socket> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(format!(r"\\?\pipe\discord-ipc-{i}"))
+    // Never the user's own in tests
+    let name = if cfg!(test) { format!("ligma-tests-{}-{i}", std::process::id()) } else { format!("discord-ipc-{i}") };
+    std::fs::OpenOptions::new().read(true).write(true).open(format!(r"\\?\pipe\{name}"))
 }
 
 /// Where Discord puts its socket: the runtime folder, or on Linux the

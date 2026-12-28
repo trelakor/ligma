@@ -360,6 +360,9 @@ pub fn start(app: &AppHandle, settings: &crate::settings::Settings) -> Presence 
 /// Discord's own RPC library does. Joining while Ligma runs goes straight
 /// to it instead
 fn register_launch(_app: &AppHandle) {
+    if cfg!(test) {
+        return;
+    }
     #[cfg(windows)]
     {
         use windows_registry::CURRENT_USER;

@@ -211,6 +211,18 @@ async fn check(app: &AppHandle) -> tauri_plugin_updater::Result<bool> {
     Ok(true)
 }
 
+/// Has the version `url` tells of be there to install, or none
+#[cfg(all(test, windows))]
+pub fn offer(app: &AppHandle, url: Option<tauri::Url>) -> tauri_plugin_updater::Result<()> {
+    let update = match url {
+        Some(url) => tauri::async_runtime::block_on(builder(app).endpoints(vec![url])?.build()?.check())?,
+        None => None,
+    };
+    *app.state::<Pending>().0.lock().unwrap() = update.map(|update| (update, Vec::new()));
+    crate::tabs::refresh_bars(app);
+    Ok(())
+}
+
 fn ask_to_restart(app: &AppHandle) {
     let Some(version) = ready_version(app) else {
         return;

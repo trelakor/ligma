@@ -127,7 +127,9 @@ const STEPS: &[(&str, usize, &[usize])] = &[
     ("pin", 3, &[8]),
     ("out", 5, &[8]),
     ("into", 5, &[8, 4]),
+    ("there", 4, &[8, 4]),
     ("split", 9, &[8, 8]),
+    ("swap", 4, &[4]),
     ("unsplit", 2, &[4]),
     ("ratio", 4, &[4, 100]),
     ("press", 4, &[4]),
@@ -146,8 +148,14 @@ const STEPS: &[(&str, usize, &[usize])] = &[
     ("renderer", 4, &[2]),
     ("lost", 1, &[]),
     ("crash", 2, &[8]),
-    ("webview2", 1, &[]),
+    ("webview2", 1, &[400]),
     ("shut", 2, &[4]),
+    ("scheme", 2, &[2]),
+    ("theme", 2, &[3]),
+    ("font", 2, &[3]),
+    ("sleeps", 2, &[]),
+    ("discord", 3, &[3]),
+    ("update", 2, &[2]),
 ];
 
 impl fmt::Display for Step {
@@ -208,6 +216,10 @@ fn shuffled(seed: u64, count: usize) -> Vec<Step> {
         let &(what, _, most) = STEPS.iter().find(|(_, often, _)| at.checked_sub(*often).map(|left| at = left).is_none()).unwrap();
         let with = most.iter().map(|&most| random.below(most) as i64).collect();
         steps.push(Step { what, with, at_once: random.below(5) == 0 });
+        // In the middle of it
+        if random.below(25) == 0 {
+            steps.push(Step { what: "webview2", with: vec![random.below(400) as i64], at_once: true });
+        }
     }
     steps
 }
@@ -219,7 +231,7 @@ fn shuffled(seed: u64, count: usize) -> Vec<Step> {
 const DONE_IN: Duration = Duration::from_secs(20);
 const ANSWERS_IN: Duration = Duration::from_secs(4);
 const MAKES_IN: Duration = Duration::from_secs(20);
-const MAKES: [&str; 11] = ["open", "go", "out", "select", "home", "press", "close", "wake", "webview2", "crash", "split"];
+const MAKES: [&str; 13] = ["open", "go", "out", "select", "home", "press", "close", "wake", "webview2", "crash", "split", "there", "swap"];
 /// Longest till all's as it should be after: Figma's renderer takes a tab
 /// back 4 s after Ligma's hasn't asked for it
 const RIGHT_IN: Duration = Duration::from_secs(12);
@@ -243,6 +255,9 @@ fn nth_window(app: &AppHandle, number: i64) -> Option<Window> {
     (!windows.is_empty()).then(|| windows[number as usize % windows.len()].clone())
 }
 
+/// Interface fonts, Inter first
+const FONTS: [&str; 3] = ["", "Georgia", "Verdana"];
+
 /// How big windows are that were minimized since
 static MINIMIZED: Mutex<BTreeMap<String, PhysicalSize<u32>>> = Mutex::new(BTreeMap::new());
 
@@ -252,8 +267,103 @@ fn change_settings(app: &AppHandle, change: impl FnOnce(&mut crate::settings::Se
     let mut settings = crate::settings::current(app);
     change(&mut settings);
     crate::settings::put(app, &settings);
+    // As `settings::change` has them
     apply_settings(app, &settings);
+    crate::appearance::apply_settings(app, &settings);
+    crate::presence::apply_settings(app, &settings);
     renderer::apply_settings(app, &settings);
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateNamedPipeW(name: windows_core::PCWSTR, open: u32, mode: u32, most: u32, out: u32, into: u32, wait: u32, security: *const std::ffi::c_void) -> isize;
+    fn ConnectNamedPipe(pipe: isize, overlapped: *mut std::ffi::c_void) -> i32;
+}
+
+/// Whether there's a Discord to talk to
+static DISCORD: AtomicU64 = AtomicU64::new(1);
+
+/// A Discord of the test's own, which says yes to all it's told, and hangs up
+/// on the next once it's quit
+fn be_discord() {
+    use std::io::{Read, Write};
+    use std::os::windows::io::FromRawHandle;
+    let name = HSTRING::from(format!(r"\\.\pipe\ligma-tests-{}-0", std::process::id()));
+    let there = || DISCORD.load(Ordering::Relaxed) == 1;
+    loop {
+        if !there() {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        let pipe = unsafe { CreateNamedPipeW(windows_core::PCWSTR(name.as_ptr()), 3, 0, 255, 1 << 16, 1 << 16, 0, std::ptr::null()) };
+        unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) };
+        let mut pipe = unsafe { std::fs::File::from_raw_handle(pipe as _) };
+        let mut header = [0; 8];
+        while there() && pipe.read_exact(&mut header).is_ok() {
+            let mut body = vec![0; u32::from_le_bytes(header[4..].try_into().unwrap()) as usize];
+            let answer: &[u8] = br#"{"cmd":"DISPATCH","evt":"READY"}"#;
+            let answer = [&1u32.to_le_bytes(), &(answer.len() as u32).to_le_bytes(), answer].concat();
+            if pipe.read_exact(&mut body).is_err() || !there() || pipe.write_all(&answer).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Where there's a newer version to be had
+fn be_updates() -> Url {
+    static AT: OnceLock<Url> = OnceLock::new();
+    AT.get_or_init(|| {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}/latest.json", server.local_addr().unwrap()).parse().unwrap();
+        std::thread::spawn(move || {
+            for mut asked in server.incoming().map_while(Result::ok) {
+                use std::io::{Read, Write};
+                let _ = asked.read(&mut [0; 4096]);
+                let body = r#"{"version":"999.0.0","url":"http://127.0.0.1:9/none","signature":"none"}"#;
+                let _ = write!(asked, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            }
+        });
+        at
+    })
+    .clone()
+}
+
+/// Tells Ligma's windows and WebView2's what Windows does as the computer
+/// goes to sleep and is back, and no others
+fn sleep_and_wake(app: &AppHandle) {
+    const SUSPEND: usize = 4;
+    const RESUME_AUTOMATIC: usize = 18;
+    const RESUME: usize = 7;
+    struct Found(Vec<u32>, Vec<HWND>);
+    unsafe extern "system" fn add(hwnd: HWND, found: LPARAM) -> windows_core::BOOL {
+        let found = &mut *(found.0 as *mut Found);
+        let mut process = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut process));
+        if found.0.contains(&process) {
+            found.1.push(hwnd);
+        }
+        true.into()
+    }
+    let ours = [std::process::id()].into_iter().chain(tests::browser_of(app, MAIN)).collect();
+    let mut found = Found(ours, Vec::new());
+    unsafe {
+        let _ = EnumWindows(Some(add), LPARAM(&raw mut found as isize));
+        let mut last = None;
+        while let Ok(hwnd) = FindWindowExW(Some(HWND_MESSAGE), last, None, None) {
+            let _ = add(hwnd, LPARAM(&raw mut found as isize));
+            last = Some(hwnd);
+        }
+        let tell = |message: u32, what: usize| {
+            for &hwnd in &found.1 {
+                SendMessageTimeoutW(hwnd, message, WPARAM(what), LPARAM(0), SMTO_ABORTIFHUNG, 1000, None);
+            }
+        };
+        tell(WM_POWERBROADCAST, SUSPEND);
+        std::thread::sleep(Duration::from_millis(50));
+        tell(WM_POWERBROADCAST, RESUME_AUTOMATIC);
+        tell(WM_POWERBROADCAST, RESUME);
+    }
 }
 
 /// Does `step`, and says what's not as it should be right after it alone
@@ -269,8 +379,8 @@ fn act(app: &AppHandle, step: &Step) -> tauri::Result<Option<String>> {
             }
         }
         "home" => select(app, HOME_ID)?,
-        "size" | "minimize" | "restore" | "screen" | "press" | "ratio" | "unsplit" | "shut" | "into" => {
-            let Some(window) = nth_window(app, if step.what == "into" { n(1) } else { n(0) }) else { return Ok(None) };
+        "size" | "minimize" | "restore" | "screen" | "press" | "ratio" | "unsplit" | "swap" | "shut" | "into" | "there" => {
+            let Some(window) = nth_window(app, if step.what == "into" || step.what == "there" { n(1) } else { n(0) }) else { return Ok(None) };
             let label = window.label().to_string();
             let hwnd = window.hwnd()?;
             let small = MINIMIZED.lock().unwrap().contains_key(&label);
@@ -321,6 +431,19 @@ fn act(app: &AppHandle, step: &Step) -> tauri::Result<Option<String>> {
                     end_split(app, &label);
                     return wrong(with_state(app, |state| !state.splits.contains_key(&label)), "it's split still");
                 }
+                "swap" => {
+                    let split = with_state(app, |state| state.splits.get(&label).map(|&pair| (pair, state.active_in(&label))));
+                    if let Some(([first, second], active)) = split {
+                        split_pair(app, &label, second, first, active)?;
+                    }
+                }
+                // There and back before it's settled
+                "there" => {
+                    let Some(id) = nth_tab(app, n(0), false) else { return Ok(None) };
+                    let from = with_tab(app, id, |tab| tab.window.clone()).unwrap_or_default();
+                    move_to_window(app, id, &label, 0, false)?;
+                    move_to_window(app, id, &from, 0, false)?;
+                }
                 "shut" if label != MAIN => {
                     MINIMIZED.lock().unwrap().remove(&label);
                     window.close()?;
@@ -339,6 +462,21 @@ fn act(app: &AppHandle, step: &Step) -> tauri::Result<Option<String>> {
             settings.experimental = true;
             settings.native_renderer = n(0) == 1;
         }),
+        "scheme" => change_settings(app, |settings| {
+            use crate::settings::ColorScheme::*;
+            settings.color_scheme = [Light, Dark][n(0) as usize % 2];
+        }),
+        "theme" => change_settings(app, |settings| {
+            let theme = ["figma", "grove", "midnight"][n(0) as usize % 3];
+            (settings.light_theme, settings.dark_theme) = (theme.into(), theme.into());
+        }),
+        "font" => change_settings(app, |settings| settings.interface_font = FONTS[n(0) as usize % 3].into()),
+        "sleeps" => sleep_and_wake(app),
+        "discord" => match n(0) {
+            2 => _ = DISCORD.fetch_xor(1, Ordering::Relaxed),
+            on => change_settings(app, |settings| settings.discord_rich_presence = on == 1),
+        },
+        "update" => crate::updater::offer(app, (n(0) == 1).then(be_updates)).map_err(|error| tauri::Error::Io(std::io::Error::other(error.to_string())))?,
         "rest" => sleep_all(app),
         "wake" => wake_shown(app),
         "lost" => drop(renderer::lose_gpu()),
@@ -353,6 +491,7 @@ fn act(app: &AppHandle, step: &Step) -> tauri::Result<Option<String>> {
             rest_idle(app);
         }
         "webview2" => {
+            std::thread::sleep(Duration::from_millis(n(0) as u64));
             if let Some(browser) = tests::browser_of(app, MAIN) {
                 tests::end(browser);
             }
@@ -487,6 +626,8 @@ struct Told {
     canvas: bool,
     scene: bool,
     other: bool,
+    dark: bool,
+    font: String,
     hook: Option<Hook>,
 }
 
@@ -507,6 +648,8 @@ const TOLD_JS: &str = r#"(() => {
     width: innerWidth * devicePixelRatio,
     canvas: !!document.querySelector("canvas"),
     scene: !!window.madeUp?.scene,
+    dark: matchMedia("(prefers-color-scheme: dark)").matches,
+    font: getComputedStyle(document.body).fontFamily,
     other: document.documentElement.classList.contains("ligma-split-other"),
     hook: hook && { pushes: !!hook.pushTo, replacing: hook.replacing, resting: hook.resting, worker: hook.toWorker, error: hook.error },
   };
@@ -720,6 +863,12 @@ fn wrong(app: &AppHandle, meanwhile: Meanwhile) -> Vec<String> {
         if told.other != (split.is_some() && !tab.active && settings.uniform_split) {
             wrong.push(format!("{name}'s page takes itself for the other half: {}", told.other));
         }
+        if settings.color_scheme != crate::settings::ColorScheme::System && told.dark != (settings.color_scheme == crate::settings::ColorScheme::Dark) {
+            wrong.push(format!("{name}'s page is dark: {}", told.dark));
+        }
+        if told.canvas && !told.font.contains(if settings.interface_font.is_empty() { "Inter" } else { &settings.interface_font }) {
+            wrong.push(format!("{name}'s page is in {}, not {:?}", told.font, settings.interface_font));
+        }
         if shows(tab) && sizes.get(&tab.id).is_some_and(|size| size[2] > 0.0 && (told.width - size[2]).abs() > 4.0) {
             wrong.push(format!("{name}'s page is {} wide, not {}", told.width, sizes[&tab.id][2]));
         }
@@ -829,6 +978,8 @@ fn run(name: &str, steps: Vec<Step>, look: impl FnOnce(&AppHandle) -> Result<(),
     let app = crate::test_app::named(name, |_| {});
     let settings = crate::settings::Settings { restore_tabs: false, ..Default::default() };
     crate::settings::put(app.handle(), &settings);
+    crate::thread("discord-itself", be_discord);
+    app.manage(crate::presence::start(app.handle(), &settings));
     apply_settings(app.handle(), &settings);
     let window = build_window(app.handle(), MAIN, LogicalSize::new(1000.0, 760.0), false).unwrap();
     // As `setup` has it
@@ -847,6 +998,7 @@ fn run(name: &str, steps: Vec<Step>, look: impl FnOnce(&AppHandle) -> Result<(),
     crate::thread("each-second", move || loop {
         std::thread::sleep(Duration::from_secs(1));
         sync_theme(&handle);
+        crate::presence::sync(&handle);
         keep_session(&handle);
         rest_idle(&handle);
     });
@@ -926,7 +1078,7 @@ fn drive(app: &AppHandle, steps: &[Step], doing: &Mutex<String>) -> Result<(), S
         }
         let took = began.elapsed();
         let slow = now.iter().any(|step| ["webview2", "lost", "crash", "renderer"].contains(&step.what));
-        let right = settled(app, meanwhile, if slow { BACK_IN } else { RIGHT_IN }).map_err(|wrong| format!("after {said}:\n  {wrong}"))?;
+        let right = settled(app, meanwhile, if slow { BACK_IN + Duration::from_secs(1 << meanwhile.ended.min(5)) } else { RIGHT_IN }).map_err(|wrong| format!("after {said}:\n  {wrong}"))?;
         println!("did {said} in {} ms, right after {} ms", took.as_millis(), right.as_millis());
         at = together;
     }
@@ -939,6 +1091,25 @@ fn drive(app: &AppHandle, steps: &[Step], doing: &Mutex<String>) -> Result<(), S
 const TO_DO: &str = "LIGMA_SHUFFLED_STEPS";
 const NAMED: &str = "LIGMA_SHUFFLED_NAME";
 
+/// With `LIGMA_SHUFFLED_LOG` set, says all Ligma logs, and when
+fn say_log() {
+    struct Said(Instant);
+    impl log::Log for Said {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            if record.target().starts_with("ligma") {
+                println!("{:>6} {}", self.0.elapsed().as_millis(), record.args());
+            }
+        }
+        fn flush(&self) {}
+    }
+    if std::env::var_os("LIGMA_SHUFFLED_LOG").is_some() && log::set_boxed_logger(Box::new(Said(Instant::now()))).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+    }
+}
+
 /// Does `TO_DO`, for the others
 #[test]
 #[ignore = "run by the others, in a process of its own"]
@@ -950,6 +1121,7 @@ fn one() {
         println!("WRONG a panic: {}", info.to_string().replace('\n', " "));
         std::process::exit(3);
     }));
+    say_log();
     let (rounds, steps) = steps.split_once('|').unwrap_or(("1", &steps));
     let (rounds, steps) = (rounds.trim().parse::<usize>().unwrap(), read(steps));
     let again = steps.clone();
@@ -1173,7 +1345,7 @@ macro_rules! once {
 
 once! {
     /// The tab bar was made again under the tabs
-    bar_back_in_place: "webview2";
+    bar_back_in_place: "webview2 0";
     /// Each half covered the window, taken for placed already
     halves_back_after_sleep: "panels 0; open 0; open 1; split 0 1; rest; wake";
     /// Laid out only once its size changed, which it needn't
@@ -1189,7 +1361,7 @@ once! {
     /// Figma's renderer drew the hidden one, and Ligma was sent it too
     gpu_lost_with_a_tab_hidden: "renderer 1; open 0; open 1; lost";
     /// Its scene and tiles were kept while Home showed, for no tab
-    webview2_ended_with_home_shown: "renderer 1; open 0; home; webview2; select 0";
+    webview2_ended_with_home_shown: "renderer 1; open 0; home; webview2 0; select 0";
     /// And as it slept
     slept_with_home_shown: "renderer 1; open 0; home; later 1; select 0";
     /// The halves of no room were less than none
