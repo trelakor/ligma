@@ -1,6 +1,8 @@
 //! What a view at rest between whole pixels shows
 
-use super::super::TILE;
+use std::sync::atomic::Ordering;
+
+use super::super::{NO_SLICE, SLICES, TILE};
 use super::bursts::{Cards, ACROSS, APART, GRAY};
 use super::picture::Picture;
 use super::stage::{Look, Stage};
@@ -10,12 +12,12 @@ const SIZE: (u32, u32) = (900, 500);
 const SCALE: f64 = 0.61;
 
 /// Opened at `look`
-fn stage(look: Look) -> Stage {
+fn stage(vello: bool, look: Look) -> Stage {
     super::close();
     let mut cards = Cards::new();
     let group = cards.group(300, 0, GRAY, 0);
     cards.show(&[group]);
-    let mut stage = Stage::open(&cards.fixture, true, None);
+    let mut stage = Stage::open(&cards.fixture, vello, None);
     stage.tab("resting").send(&cards.page.whole(), |header| look.put(header));
     stage.still();
     stage
@@ -46,11 +48,29 @@ fn sharp_to_the_edge_of_a_tile() {
     // The view's drawn 2 pixels wider than it is
     let [x, y] = [(SIZE.0, 2), (SIZE.1, 1)].map(|(size, tiles)| (tiles * TILE - 2 - size as i32) as f64 / SCALE);
     let whole = Look::new(x, y, SCALE, SIZE);
-    let mut stage = stage(whole.moved(-9.0, 0.0));
+    let mut stage = stage(true, whole.moved(-9.0, 0.0));
     let look = whole.moved(0.37, 0.41);
     stage.look(look);
     let (soft, edges) = soft(&stage.still(), look);
     println!("edges soft: {soft} of {edges}");
     assert!(edges > 60);
     assert_eq!(soft, 0, "of {edges}");
+}
+
+/// Where Skia draws, each slice is drawn before the next is sent, or a pan
+/// begun meanwhile would wait for all that's sent
+#[test]
+fn one_slice_at_a_time() {
+    let whole = Look::new(-20.0, -20.0, SCALE, SIZE).on_pixels();
+    let mut stage = stage(false, whole);
+    let counted = || SLICES.each_ref().map(|count| count.load(Ordering::Relaxed));
+    NO_SLICE.store(true, Ordering::Relaxed);
+    let before = counted();
+    stage.look(whole.zoomed(SCALE * 1.31));
+    stage.still();
+    NO_SLICE.store(false, Ordering::Relaxed);
+    let [slices, ahead] = [0, 1].map(|at| counted()[at] - before[at]);
+    println!("{slices} slices, {ahead} sent before the last was drawn");
+    assert!(slices > 3, "{slices} slices");
+    assert_eq!(ahead, 0, "of {slices}");
 }

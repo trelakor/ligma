@@ -48,6 +48,7 @@ use super::tree::{Ahead, Drawer, Fitted, Frame, Place, Tree, WholeScene};
 use super::stats;
 
 mod matching;
+mod pace;
 #[cfg(test)]
 mod visual;
 #[cfg(test)]
@@ -1874,6 +1875,20 @@ fn config() -> Config {
 /// there is to do
 const TILE_SLICE: Duration = Duration::from_millis(4);
 
+/// Slices of exact tiles Skia drew, and those sent before the last was drawn
+#[cfg(test)]
+static SLICES: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+#[cfg(test)]
+static NO_SLICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn tile_slice() -> Duration {
+    #[cfg(test)]
+    if NO_SLICE.load(std::sync::atomic::Ordering::Relaxed) {
+        return Duration::ZERO;
+    }
+    TILE_SLICE
+}
+
 /// A tile partly drawn (see `Painter::step_tile`)
 struct Pending {
     key: TileKey,
@@ -2496,6 +2511,11 @@ pub struct Painter {
     scratch: Vec<(i32, i32, Surface)>,
     /// A tile partly drawn, to draw the rest of when there's nothing sooner
     pending: Option<Pending>,
+    /// The fence value the last slice Skia drew is done at, when it was sent
+    /// and last looked at, and of how many pictures it is
+    tiles_sent: Option<(u64, Instant, Instant, usize)>,
+    sliced: usize,
+    pace: pace::Pace,
     /// Tiles drawn, to time some of them
     made: u64,
     /// Units drawn into images of their own, by unit, picture level, whether
@@ -3063,6 +3083,9 @@ impl Painter {
             mismatched: Default::default(),
             scratch: Vec::new(),
             pending: None,
+            tiles_sent: None,
+            sliced: 0,
+            pace: Default::default(),
             made: 0,
             rasters: Default::default(),
             raster_bytes: 0,
@@ -4131,7 +4154,28 @@ impl Painter {
         let mut seen = std::collections::HashSet::new();
         order.retain(|item| seen.insert(*item));
         if let Some(&(key, exact)) = order.first() {
-            if let Some(tile) = self.draw_tile(key, exact, key.px != pxb && !self.pyramid.contains(&key.px)) {
+            // Not before what's sent is drawn, which a pan begun meanwhile
+            // would wait for, all of it. Where there's no GPU, the processor
+            // draws slower than this tells it what to
+            let skia = self.vello.is_none();
+            if let Some((sent, since, looked, count)) = self.tiles_sent.filter(|_| skia) {
+                if self.gpu.passed() < sent {
+                    self.tiles_sent = Some((sent, since, Instant::now(), count));
+                    return Some(Duration::from_millis(2));
+                }
+                // Else it may have been drawn long before
+                if looked.elapsed() < pace::LONGEST {
+                    self.pace.drew(count, since.elapsed());
+                }
+                self.tiles_sent = None;
+            }
+            let tile = self.draw_tile(key, exact, key.px != pxb && !self.pyramid.contains(&key.px));
+            if skia {
+                #[cfg(test)]
+                SLICES[1].fetch_add(self.tiles_sent.is_some_and(|(sent, ..)| self.gpu.passed() < sent) as usize, std::sync::atomic::Ordering::Relaxed);
+                self.tiles_sent = Some((self.gpu.signal(), Instant::now(), Instant::now(), std::mem::take(&mut self.sliced)));
+            }
+            if let Some(tile) = tile {
                 self.put_tile(key, tile);
                 self.verify_tile(key);
                 self.drew = true;
@@ -11827,11 +11871,16 @@ impl Painter {
         let began = Instant::now();
         let scale = pending.key.px() * pending.ss as f32;
         let mut groups = 0;
+        #[cfg(test)]
+        SLICES[0].fetch_add(pending.exact as usize, std::sync::atomic::Ordering::Relaxed);
+        self.sliced = 0;
+        let most = self.pace.most();
         while pending.next < pending.pictures.len() {
             if !pending.exact {
                 let at = Instant::now();
                 play(pending.scratch.canvas(), &pending.pictures, pending.offset, scale);
                 pending.next = pending.pictures.len();
+                self.sliced = pending.next;
                 pending.played += at.elapsed();
                 if pending.timing {
                     let at = Instant::now();
@@ -11840,14 +11889,14 @@ impl Painter {
                 }
                 break;
             }
-            if groups > 0 && began.elapsed() >= TILE_SLICE {
+            if groups > 0 && (self.sliced >= most || began.elapsed() >= tile_slice()) {
                 // What's drawn so far goes to the GPU meanwhile
                 self.gpu.context.submit(None);
                 pending.steps += 1;
                 self.pending = Some(pending);
                 return None;
             }
-            let end = (pending.next + pending.group).min(pending.pictures.len());
+            let end = (pending.next + pending.group.min(most - self.sliced)).min(pending.pictures.len());
             let at = Instant::now();
             play(pending.scratch.canvas(), &pending.pictures[pending.next..end], pending.offset, scale);
             let flushing = Instant::now();
@@ -11857,6 +11906,7 @@ impl Painter {
             let took = at.elapsed();
             pending.played += flushing - at;
             pending.flushed += flushing.elapsed();
+            self.sliced += end - pending.next;
             pending.next = end;
             pending.longest = pending.longest.max(took);
             groups += 1;
