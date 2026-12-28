@@ -199,7 +199,7 @@ const PAGE_JS: &str = r##"(() => {
     let some = !moved && performance.now() - looked < 1000;
     changed = new Set();
     moved = all = false;
-    const figma = window.figma;
+    const figma = window.__ligmaFigma();
     if (!state.on || !figma || !panel) {
       for (const row of document.querySelectorAll(`:is(${ROW})[${MARKED}]`)) clear(row);
       all = true;

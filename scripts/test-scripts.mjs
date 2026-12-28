@@ -57,7 +57,7 @@ const placeOf = ([module, name = "(?:page_js|PAGE_JS)"]) => {
 // As `tabs.rs` adds them
 const scriptsOf = (all, states = statesOf(all)) => [
   ["tabs", "BEFOREUNLOAD_JS"],
-  ...["dom", "unfinished"].filter((module) => !ref || read("src-tauri/src/main.rs").includes(`mod ${module};`)).map((module) => [module]),
+  ...["dom", "plugin_api", "unfinished"].filter((module) => !ref || read("src-tauri/src/main.rs").includes(`mod ${module};`)).map((module) => [module]),
   ["file_load"],
   ["figma_flags"],
   ["tabs", "NEW_WINDOW_JS"],
@@ -126,7 +126,7 @@ if (!browser) throw new Error("no Chromium browser found, set BROWSER to one");
 const BEFORE = () => {
   const counts = (window.__counts = { on: false, by: {} });
   // The last of Ligma's to be called, by the name each is given below
-  const caller = () => [...new Error().stack.matchAll(/ligma\/([\w.]+)\.js/g)].map(([, script]) => script).find((script, i, all) => script !== "tabs.BEFOREUNLOAD_JS" || i === all.length - 1);
+  const caller = () => [...new Error().stack.matchAll(/ligma\/([\w.]+)\.js/g)].map(([, script]) => script).filter((script) => script !== "plugin_api").find((script, i, all) => script !== "tabs.BEFOREUNLOAD_JS" || i === all.length - 1);
   const add = (what, script) => {
     if (!counts.on || !script) return;
     const by = (counts.by[what] ??= {});
@@ -206,9 +206,9 @@ const BEFORE = () => {
 
   const nodes = (window.__nodes = new Map());
   const looks = (window.__looks = new Map());
-  const layer = (id, model) => ({ id, type: "RECTANGLE", name: id, fills: [], getSharedPluginData: () => (model ? "{}" : ""), getPluginData: () => "", parent: null });
+  const layer = (id, model) => ({ id, type: "RECTANGLE", removed: false, name: id, fills: [], getSharedPluginData: () => (model ? "{}" : ""), getPluginData: () => "", parent: null });
   for (let i = 0; i < 400; i++) nodes.set(`1:${i}`, layer(`1:${i}`, i % 10 === 3));
-  const page = { id: "0:1", type: "PAGE", selection: [], findAllWithCriteria: () => [], children: [] };
+  const page = { id: "0:1", type: "PAGE", removed: false, selection: [], findAllWithCriteria: () => [], children: [] };
   window.__view = { x: 0, y: 0, zoom: 1 };
   window.figma = {
     editorType: "figma",
@@ -397,7 +397,67 @@ const FILE = () => {
   const told = { E5: (each) => (stepped.add(each), () => { stepped.delete(each); }), EA: () => stepped.clear() };
   const load = Object.assign((id) => (id == 1 ? { store } : told), { m: { 1: () => "This API is intended only for debugging", 2: () => "undoRedoListener threw" } });
   window.rspackChunk_figma_web_bundler = Object.assign([], { push: ([, , run]) => run?.(load) });
+  // Runs `run` with a plugin run as the `at`th thing asked of the plugin
+  // API is on its way: the API's closed, so everything of it and its layers
+  // throws from then on and nothing asked of it is answered, and there's
+  // another, with layers of its own, after `away` ms with none. As one from
+  // Figma's `menu` runs, that has no `getNodeById`. Gives how many things
+  // were asked
+  const across = async (at, run, { away = 0, menu = false } = {}) => {
+    let now = 0;
+    let asked = 0;
+    const raws = new WeakMap();
+    const raw = (value) => (Array.isArray(value) ? value.map(raw) : raws.get(value) ?? value);
+    const api = () => {
+      const born = ++now;
+      const made = new Map();
+      const open = () => {
+        if (now !== born) throw new Error("Attempted access to object created in plugin, but the plugin has already been closed");
+      };
+      const of = (value) => {
+        if (Array.isArray(value)) return value.some((each) => each instanceof Layer) ? value.map(of) : value;
+        if (value instanceof Promise) {
+          // Not by what looks at the layers all the time
+          if (!/ligma\/(frame_colors|three_d)\.js/.test(new Error().stack) && ++asked === at) {
+            // Between tasks, as it's always run
+            setTimeout(plugin);
+            return new Promise(() => {});
+          }
+          return new Promise((resolve, reject) => value.then((it) => now === born && resolve(of(it)), (error) => now === born && reject(error)));
+        }
+        if (!(value instanceof Layer || value === figma || (value?.getBytesAsync && !raws.has(value)))) return value;
+        if (!made.has(value)) {
+          const proxy = new Proxy(value, {
+            get: (target, key) => {
+              open();
+              if (menu && born > 1 && key === "getNodeById") throw new Error("Cannot call with documentAccess: dynamic-page. Use figma.getNodeByIdAsync instead");
+              const it = Reflect.get(target, key, target);
+              return typeof it === "function" && key !== "constructor" ? (...args) => (open(), of(it.apply(target, args.map((arg) => (typeof arg === "function" ? (...given) => arg(...given.map(of)) : raw(arg)))))) : of(it);
+            },
+            set: (target, key, to) => (open(), Reflect.set(target, key, raw(to), target)),
+          });
+          raws.set(proxy, value);
+          made.set(value, proxy);
+        }
+        return made.get(value);
+      };
+      return of(figma);
+    };
+    const plugin = () => {
+      now++;
+      window.figma = away ? undefined : api();
+      if (away) setTimeout(() => (window.figma = api()), away);
+    };
+    window.figma = api();
+    try {
+      await run(plugin);
+    } finally {
+      window.figma = figma;
+    }
+    return asked;
+  };
   const file = (window.__file = {
+    across,
     people: null,
     users: null,
     stepped,
@@ -1588,6 +1648,83 @@ const FILE_CHECKS = async (part, parts) => {
     await wait(1500);
   };
 
+  await check("a layer held is the same one though a plugin runs, and says when it's gone", async () => {
+    const [page, other] = file.pages;
+    const [node, gone, far] = [file.layer("held", page), file.layer("gone", page), file.layer("far", other)];
+    for (const menu of [false, true])
+      await file.across(-1, async (plugin) => {
+        const api = window.__ligmaFigma();
+        const held = [node, gone, far].map(({ id }) => window.figma.getNodeById && api.getNodeById(id));
+        const { children } = api.currentPage;
+        plugin();
+        is([held[0].name, held[0].removed, api.currentPage.children[0] === held[0], children[0] === held[0]], ["held", false, true, true], "what's held");
+        held[0].name = "named";
+        is([node.name, (await api.getNodeByIdAsync(node.id)) === held[0]], ["named", true], "what's changed");
+        node.name = "held";
+        // Nothing's taken as gone where that can't be told
+        let told;
+        try {
+          told = held[2].removed;
+        } catch {
+          told = "can't be told";
+        }
+        is(told, menu ? "can't be told" : false, "one on another page");
+        if (menu) return;
+        gone.remove();
+        plugin();
+        is([held[1].removed, held[1].id], [true, gone.id], "one that's gone");
+      }, { menu });
+  });
+  await check("what Figma never answers fails", async () => {
+    const node = file.layer("held");
+    node.exportAsync = () => new Promise(() => {});
+    const { setInterval } = window;
+    window.setInterval = (run) => setInterval(run, 1);
+    try {
+      const said = window.__ligmaFigma().getNodeById(node.id).exportAsync().catch(({ message }) => message);
+      is(await Promise.race([said, wait(4000)]), "Figma never answered", "what it says");
+    } finally {
+      window.setInterval = setInterval;
+    }
+  });
+  await check("an effect goes on though a plugin runs, and leaves no original hidden", async () => {
+    const page = figma.currentPage;
+    const tree = (node) => `${node.name.split(" ")[0]}${node.visible ? "" : " hidden"}${node.children ? `(${node.children.map(tree).join(", ")})` : ""}`;
+    const started = async (name, at, run, more) => {
+      const source = file.layer("source", page, { width: 60 });
+      page.selection = [source];
+      const asked = await file.across(at, async (plugin) => {
+        await press("Add a Ligma effect");
+        await say(name);
+        await button((each) => each.textContent === "Cancel", `${name}, a plugin run at ${at}`);
+        await run(plugin);
+      }, more);
+      const left = tree(page);
+      page.selection = [];
+      for (const each of [...page.children]) each.remove();
+      return [asked, left];
+    };
+    const closed = () => until(() => !document.querySelector("[data-ligma-effects-ui]"), "it's still open");
+    for (let at = 1, asked = at; asked >= at; at++) {
+      let left;
+      [asked, left] = await started("Bitcrush", at, async () => {
+        await wait(400);
+        await apply();
+        await closed();
+      }, { away: at % 2 && 100 });
+      is(left, "PAGE(Bitcrush(source hidden, source))", `applied, a plugin run at ${at}`);
+    }
+    for (const name of ["Repeater", "Bitcrush", "Long Shadow"])
+      for (const away of [0, 200]) {
+        const [, left] = await started(name, -1, async (plugin) => {
+          await wait(200);
+          plugin();
+          (await button((each) => each.textContent === "Cancel", "Cancel")).click();
+          await closed();
+        }, { away });
+        is(left, "PAGE(source)", `${name} cancelled as one starts`);
+      }
+  });
   await check("a shadow following its original leaves what's put beside it, and only takes back what it made", async () => {
     const { group, source, layers } = effect("longShadow", "Shadow", { length: 40 }, ["made", "source"]);
     const other = file.layer("theirs", group);
@@ -2368,6 +2505,26 @@ const FILE_CHECKS = async (part, parts) => {
   };
   const own = (hash, more) => ({ type: "IMAGE", imageHash: hash, scaleMode: "FILL", ...more });
   const theirs = { type: "SOLID", color: { r: 0, g: 1, b: 0 }, opacity: 1 };
+  await check("Ligma's tools finish though a plugin runs as they wait for anything of Figma's", async () => {
+    const page = figma.currentPage;
+    answer = (kind, job) => window.__ligmaJob.done(job, kind === "vectorize" ? JSON.stringify({ svg: '<svg width="1" height="1"></svg>', areas: {} }) : JSON.stringify({ png: btoa("png"), width: 80, height: 60 }));
+    for (const upscales of [false, true]) {
+      for (let at = 1, asked = at; asked >= at; at++) {
+        const node = file.layer("photo", page, { fills: [own("before")] });
+        page.selection = [node];
+        asked = await file.across(at, async () => {
+          await tool(upscales ? "data-ligma-upscale-image" : "data-ligma-vectorize");
+          if (upscales) for (const text of ["Upscale", "Apply"]) (await barButton((each) => each.textContent === text, `${text}, a plugin run at ${at}`)).click();
+          else await until(() => !node.visible, `it's not vectorized, a plugin run at ${at}`);
+          await wait(100);
+        }, { away: at % 2 && 100 });
+        is([node.fills.length, page.children.filter(({ name }) => name.startsWith("photo")).length], upscales ? [2, 1] : [1, 2], `its fills and layers, a plugin run at ${at}`);
+        page.selection = [];
+        for (const each of [...page.children]) each.remove();
+        await wait(100);
+      }
+    }
+  });
   await check("an upscale not kept, or closed on, leaves what someone's done to the layer's fills meanwhile", async () => {
     const node = file.layer("photo", undefined, { fills: [own("before")] });
     figma.currentPage.selection = [node];

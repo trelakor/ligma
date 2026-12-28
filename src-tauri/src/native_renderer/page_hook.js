@@ -3079,11 +3079,13 @@ onmessage = async (event) => {
     // does for Figma's downloads, and fails if one can't be had, rather than
     // draw it smaller. Previews don't wait for more than `RESTORE_WAIT` ms
     const RESTORE_WAIT = 15000;
+    // Figma's plugin API, as Ligma's own scripts have it (see plugin_api.rs)
+    const figmaNow = () => window.__ligmaFigma?.() ?? window.figma;
     // An image decoded again, whole, as a bitmap of `size`
     const again = async (decode, size) => {
       if (!io?.__ligmaDecode) return null;
       const hash = await decode.hash;
-      const bytes = await window.figma?.getImageByHash?.(hash)?.getBytesAsync?.();
+      const bytes = await figmaNow()?.getImageByHash?.(hash)?.getBytesAsync?.();
       if (!bytes) return null;
       const result = await io.__ligmaDecode.call(io, bytes, ...decode.rest);
       let bitmap = result?.bitmap;
@@ -3180,7 +3182,7 @@ onmessage = async (event) => {
         }
       };
       for (const id of ids ?? []) {
-        const layer = await window.figma?.getNodeByIdAsync?.(id);
+        const layer = await figmaNow()?.getNodeByIdAsync?.(id);
         if (!layer || !(loaded || layer.type === "SECTION" || layer.type === "SLICE")) continue;
         for (const area of new Set([layer.absoluteBoundingBox, loaded && layer.absoluteRenderBounds])) {
           if (!area) continue;
@@ -3196,7 +3198,7 @@ onmessage = async (event) => {
       return found;
     };
     // Figma loads the whole page for layers drawn with what's around them
-    const isPage = async (roots) => (await window.figma?.getNodeByIdAsync?.(roots?.[0]))?.type === "PAGE";
+    const isPage = async (roots) => (await figmaNow()?.getNodeByIdAsync?.(roots?.[0]))?.type === "PAGE";
     // The layers it's then for, or null if that can't be told
     const exportedOf = (reason, under) => (under.length ? under.flatMap((one) => (one.outside ? one.layers : [])) : reason === "export-selected-exportables-direct" ? window.figma.currentPage.selection.map((layer) => layer.id) : null);
     const imagesOf = (hashesUnder, layers, others) => new Set([...(hashesUnder([...layers, ...others.layers]) ?? []), ...others.images]);

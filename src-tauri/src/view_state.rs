@@ -57,7 +57,7 @@ pub const PAGE_JS: &str = r##"(() => {
   const wanted = opened && new URL(location.href).searchParams.get("viewport");
 
   const api = () => {
-    const figma = window.figma;
+    const figma = window.__ligmaFigma();
     try {
       return figma?.currentPage && figma.viewport ? figma : null;
     } catch {

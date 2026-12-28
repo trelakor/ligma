@@ -74,7 +74,7 @@ const PAGE_JS: &str = r##"(() => {
 
   // The plugin API, if the file can be edited
   const api = () => {
-    const figma = window.figma;
+    const figma = window.__ligmaFigma();
     try {
       return figma?.currentPage && figma.editorType === "figma" ? figma : null;
     } catch {
@@ -157,7 +157,7 @@ const PAGE_JS: &str = r##"(() => {
         },
         done: (result) => {
           finish();
-          resolve(result ?? parts.join(""));
+          window.__ligmaFigma.back().then(() => resolve(result ?? parts.join("")));
         },
         failed: (reason) => {
           finish();
@@ -296,7 +296,7 @@ const PAGE_JS: &str = r##"(() => {
       try {
         const bytes = await figma.getImageByHash(hash).getBytesAsync();
         const base64 = await handOff("background", bytes, show, "", controller.signal);
-        cut.set(hash, figma.createImage(Uint8Array.from(atob(base64), (char) => char.charCodeAt(0))).hash);
+        cut.set(hash, Uint8Array.from(atob(base64), (char) => char.charCodeAt(0)));
       } catch (reason) {
         if (reason === "cancelled") {
           cancelled = true;
@@ -317,10 +317,12 @@ const PAGE_JS: &str = r##"(() => {
         if (fills[index]?.imageHash !== hash) continue;
         // The original stays, hidden, under the cut-out
         const original = fills[index];
+        // Made only now, as Figma forgets one not yet used once a plugin runs
+        const { hash: imageHash } = figma.createImage(cut.get(hash));
         node.fills = [
           ...fills.slice(0, index),
           { ...original, visible: false },
-          { ...original, imageHash: cut.get(hash), visible: true },
+          { ...original, imageHash, visible: true },
           ...fills.slice(index + 1),
         ];
         images++;
@@ -732,7 +734,7 @@ const PAGE_JS: &str = r##"(() => {
   // Keeps the recolor bar above the toolbar, where Figma shows its bars,
   // and closes it once its vectors aren't what's selected
   const placeRecolor = () => {
-    if (!recolor) return;
+    if (!recolor || window.__ligmaFigma.away()) return;
     const figma = api();
     const selection = figma?.currentPage.selection ?? [];
     if (!selection.length || recolor.frames.some((frame) => frame.removed) || !selection.every((node) => recolor.ids.has(node.id))) {
@@ -1070,7 +1072,7 @@ const PAGE_JS: &str = r##"(() => {
   // Keeps the bar above the toolbar, and closes it once the image isn't
   // what's selected
   const placePicking = () => {
-    if (!picking) return;
+    if (!picking || window.__ligmaFigma.away()) return;
     const selection = api()?.currentPage.selection ?? [];
     if (!state.objects || picking.node.removed || selection.length !== 1 || selection[0] !== picking.node) {
       if (!picking.working) closePicking();
@@ -1747,7 +1749,7 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   const placeHealing = () => {
-    if (!healing) return;
+    if (!healing || window.__ligmaFigma.away()) return;
     const selection = api()?.currentPage.selection ?? [];
     if (!state.heal || healing.node.removed || selection.length !== 1 || selection[0] !== healing.node) {
       closeHealing();
@@ -2278,7 +2280,7 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   const placeUpscaling = () => {
-    if (!upscaling) return;
+    if (!upscaling || window.__ligmaFigma.away()) return;
     const selection = api()?.currentPage.selection ?? [];
     if (!state.upscale || upscaling.node.removed || selection.length !== 1 || selection[0] !== upscaling.node) {
       if (!upscaling.working) closeUpscaling();

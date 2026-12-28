@@ -57,7 +57,7 @@ const PAGE_JS: &str = r##"(() => {
 
   // The plugin API, if the file can be edited
   const api = () => {
-    const figma = window.figma;
+    const figma = window.__ligmaFigma();
     try {
       return figma?.currentPage && figma.editorType === "figma" ? figma : null;
     } catch {
@@ -2018,7 +2018,7 @@ const PAGE_JS: &str = r##"(() => {
               ? { ...paint, boundVariables: {}, color: { r: paint.color.r + (color.r - paint.color.r) * amount, g: paint.color.g + (color.g - paint.color.g) * amount, b: paint.color.b + (color.b - paint.color.b) * amount } }
               : paint,
           );
-    const figma = window.figma;
+    const figma = window.__ligmaFigma();
     const nodes = "findAll" in node ? [node, ...node.findAll(() => true)] : [node];
     for (const each of nodes) {
       try {
@@ -3433,6 +3433,7 @@ const PAGE_JS: &str = r##"(() => {
     current.placedAt = null;
   };
   const placeDrawn = async (current, drawn, k) => {
+    if (window.__ligmaFigma.away()) await window.__ligmaFigma.back();
     // Undone since, or taken out, there's one again
     if (drawn && current.result.removed && !current.source.removed && !current.closed) addResult(current);
     if (!drawn || current.result.removed) return;
@@ -9742,7 +9743,7 @@ const PAGE_JS: &str = r##"(() => {
   // A layer as a picture no more than `most` pixels across, its alpha, its
   // size and how many pixels a point, and where it is
   const readAlpha = async (node, most) => {
-    const reader = pictureReader(window.figma, node);
+    const reader = pictureReader(window.__ligmaFigma(), node);
     const box = reader.bounds;
     const scale = Math.min(4, most / Math.max(1, box.width, box.height));
     let bitmap;
@@ -10025,7 +10026,7 @@ const PAGE_JS: &str = r##"(() => {
   // A layer as a picture `most` pixels across at most, read from a copy
   // if it's hidden, as the shape under the preview is
   const pictureOf = async (node, most) => {
-    const reader = pictureReader(window.figma, node);
+    const reader = pictureReader(window.__ligmaFigma(), node);
     try {
       return await reader.read(Math.min(8, most / Math.max(1, reader.bounds.width, reader.bounds.height)));
     } finally {
@@ -10063,6 +10064,7 @@ const PAGE_JS: &str = r##"(() => {
     clearTimeout(current.settle);
     const version = current.fillVersion;
     current.settle = setTimeout(async () => {
+      if (window.__ligmaFigma.away()) await window.__ligmaFigma.back();
       if (filling !== current || current.busy) return;
       await sharpenFill(current);
       if (filling !== current || current.busy || current.placing || version !== current.fillVersion) return;
@@ -11032,7 +11034,7 @@ const PAGE_JS: &str = r##"(() => {
         // fills takes its first character's
         let fills = node.fills;
         let regions = null;
-        if (fills === window.figma.mixed) {
+        if (fills === window.__ligmaFigma().mixed) {
           try {
             if (node.type === "VECTOR") {
               regions = node.vectorNetwork.regions;
@@ -14414,7 +14416,7 @@ const PAGE_JS: &str = r##"(() => {
       add(node.type);
       if ("fillGeometry" in node) for (const g of node.fillGeometry) add(g.data);
       if ("strokeGeometry" in node) for (const g of node.strokeGeometry) add(g.data);
-      for (const key of ["fills", "strokes"]) if (key in node) add(node[key] === window.figma.mixed ? "mixed" : JSON.stringify(node[key]));
+      for (const key of ["fills", "strokes"]) if (key in node) add(node[key] === window.__ligmaFigma().mixed ? "mixed" : JSON.stringify(node[key]));
       add(roughly(multiply(base, node.absoluteTransform)));
       if ("children" in node && node.type !== "BOOLEAN_OPERATION") for (const child of node.children) {
         yield;
@@ -14797,7 +14799,7 @@ const PAGE_JS: &str = r##"(() => {
       // the component: one the component itself is in, as a Repeater
       // repeating it, isn't what the instance shows
       let found = null;
-      for (let at = window.figma.getNodeById(node.id.split(";").at(-1)); at && at.type !== "PAGE"; at = at.parent) {
+      for (let at = window.__ligmaFigma().getNodeById(node.id.split(";").at(-1)); at && at.type !== "PAGE"; at = at.parent) {
         if (at.removed) return null;
         if (!found && effectOf(at)) found = at;
         if (at.type === "COMPONENT") return at.remote ? null : found;

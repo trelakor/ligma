@@ -112,7 +112,8 @@ pub const CARRY_JS: &str = r#"(() => {
   if (window.top !== window) return;
   const api = () => {
     try {
-      return window.figma?.currentPage && window.figma.editorType === "figma" ? window.figma : null;
+      const figma = window.__ligmaFigma();
+      return figma?.currentPage && figma.editorType === "figma" ? figma : null;
     } catch {
       return null;
     }

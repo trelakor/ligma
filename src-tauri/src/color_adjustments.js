@@ -9,7 +9,7 @@
 
   // The plugin API, if the file can be edited
   const api = () => {
-    const figma = window.figma;
+    const figma = window.__ligmaFigma();
     try {
       return figma?.currentPage && figma.editorType === "figma" ? figma : null;
     } catch {
@@ -3481,6 +3481,7 @@
   };
 
   const decorate = () => {
+    if (window.__ligmaFigma.away()) return;
     const picker = window.__ligmaDom.find(PICKER);
     const figma = state.on && picker && api();
     const onImage = !!figma && !!picker.querySelector('fieldset[value="IMAGE"]');

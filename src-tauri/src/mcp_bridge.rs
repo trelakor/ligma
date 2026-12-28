@@ -818,7 +818,7 @@ pub const PANEL_JS: &str = r##"(() => {
   // Selects the layers and zooms to them, going to their page if need be,
   // as Figwright's panel does
   const reveal = async (ids) => {
-    const figma = window.figma;
+    const figma = window.__ligmaFigma();
     try {
       const found = await Promise.all(ids.map((id) => figma.getNodeByIdAsync(id).catch(() => null)));
       const nodes = found.filter((node) => node && !node.removed && node.type !== "PAGE" && node.type !== "DOCUMENT");

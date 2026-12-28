@@ -9,7 +9,7 @@
 
   // The plugin API, if the file can be edited
   const api = () => {
-    const figma = window.figma;
+    const figma = window.__ligmaFigma();
     try {
       return figma?.currentPage && figma.editorType === "figma" ? figma : null;
     } catch {
@@ -4329,6 +4329,10 @@
       current.again = true;
       return true;
     }
+    if (window.__ligmaFigma.away()) {
+      await window.__ligmaFigma.back();
+      return commit(current);
+    }
     const figma = api();
     const { node } = current;
     if (!figma || node.removed) return false;
@@ -4345,6 +4349,7 @@
       const [width, height] = [clamp(before * grow, 1, 100000), clamp(beforeHeight * grow, 1, 100000)];
       if (settings.fit) settings.fitScale = settings.scale;
       const png = await renderer.png(scene, settings, ...imageSize(width, height, settings.resolution));
+      await window.__ligmaFigma.back();
       if (node.removed) return false;
       if (!png) throw new Error("No image");
       // Resized while it was drawn: made again for the new size, rather
@@ -4536,6 +4541,7 @@
     if (!current?.preview) return;
     cancelAnimationFrame(current.previewFrame);
     current.previewFrame = requestAnimationFrame(() => {
+      if (window.__ligmaFigma.away()) return window.__ligmaFigma.back().then(drawPreview);
       const { preview, node } = current;
       const ratio = devicePixelRatio || 1;
       const box = preview.getBoundingClientRect();
@@ -5998,6 +6004,7 @@
   // Closes the editor once its layer isn't selected, takes in an undo or redo, and makes the image again once the
   // layer's resized
   const tick = () => {
+    if (window.__ligmaFigma.away()) return;
     const figma = state.on && api();
     if (!figma) {
       close();

@@ -40,7 +40,7 @@ const PAGE_JS: &str = r##"(() => {
 
   // The plugin API, if the file can be edited
   const api = () => {
-    const figma = window.figma;
+    const figma = window.__ligmaFigma();
     try {
       return figma?.currentPage && figma.editorType === "figma" ? figma : null;
     } catch {

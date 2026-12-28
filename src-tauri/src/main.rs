@@ -46,6 +46,7 @@ mod objects;
 mod page_avatars;
 #[cfg(windows)]
 mod patient;
+mod plugin_api;
 mod plugins;
 mod presence;
 mod preview;

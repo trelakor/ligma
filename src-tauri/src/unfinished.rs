@@ -54,7 +54,8 @@ pub const PAGE_JS: &str = r#"(() => {
 
   const api = () => {
     try {
-      return window.figma?.currentPage && window.figma.editorType === "figma" ? window.figma : null;
+      const figma = window.__ligmaFigma();
+      return figma?.currentPage && figma.editorType === "figma" ? figma : null;
     } catch {
       return null;
     }
@@ -142,6 +143,7 @@ pub const PAGE_JS: &str = r#"(() => {
       await wait(1000);
       // One tab at a time, as both halves of a split look at once
       await navigator.locks.request(`${PREFIX}look`, async () => {
+        await window.__ligmaFigma.back();
         const figma = api();
         const told = [];
         const keys = figma ? await left() : [];
