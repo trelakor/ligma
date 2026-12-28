@@ -496,6 +496,8 @@ const PAGE_JS: &str = r##"(() => {
       });
       frames = [];
     }
+    // Not those undone while the rest were traced
+    frames = frames.filter((frame) => !frame.removed);
     if (frames.length) {
       try {
         figma.commitUndo();
@@ -511,7 +513,7 @@ const PAGE_JS: &str = r##"(() => {
     hide();
     // The recolor bar says it worked, where Figma's toast would cover it
     if (frames.length) openRecolor(figma, frames, areas);
-    if (cancelled || frames.length === nodes.length) return;
+    if (cancelled || (!empty && !failed)) return;
     const message = frames.length
       ? `Vectorized ${plural(frames.length)}${empty ? `, nothing to trace in ${empty}` : ""}${failed ? `, ${failed} failed` : ""}`
       : empty && !failed

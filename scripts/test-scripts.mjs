@@ -2318,6 +2318,20 @@ const FILE_CHECKS = async (part, parts) => {
       node.fills = [own("before")];
     }
   });
+  await check("a layer vectorized and undone while the next is, leaves the bar for the rest", async () => {
+    const page = figma.currentPage;
+    const both = ["one", "two"].map((name) => file.layer(name, page, { fills: [own(name)] }));
+    page.selection = both;
+    let count = 0;
+    answer = (kind, job) => {
+      if (count++) [page.children.find(({ name }) => name.startsWith("one [")).remove(), (both[0].visible = true)];
+      window.__ligmaJob.done(job, JSON.stringify({ svg: '<svg width="1" height="1"></svg>', areas: {} }));
+    };
+    await tool("data-ligma-vectorize");
+    await until(() => !both[1].visible, "it's not vectorized");
+    await wait(100);
+    is([page.selection.map(({ name }) => name), !!document.querySelector("[data-ligma-recolor]")], [["two [Vectorized]"], true], "what's selected, and its bar");
+  });
   await check("vectorizing with another page shown leaves Ligma's tools working", async () => {
     const [page, other] = file.pages;
     const node = file.layer("photo", page, { fills: [own("photo")] });
