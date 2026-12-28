@@ -240,6 +240,8 @@ pub fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tau
 /// Undoes what Ligma started or borrowed, before it quits. Also run when an
 /// update's installer quits Ligma
 fn shut_down(app: &tauri::AppHandle) {
+    #[cfg(windows)]
+    report::got_by();
     if let Some(mut agent) = app.state::<FontAgent>().0.lock().unwrap().take() {
         let _ = agent.kill();
     }

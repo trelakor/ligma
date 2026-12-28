@@ -1,7 +1,8 @@
 //! Memory asked of Windows again for a moment where it has none left to give.
 //! Rust ends the whole app at the first time it's told no, though Windows
 //! grows its page file when it runs out, and what took it all, often another
-//! app, may let go of it as soon
+//! app, may let go of it as soon. What isn't given then is written down (see
+//! `report::out_of_memory`), as nothing else says what Ligma ended of
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::time::Duration;
@@ -23,6 +24,10 @@ fn till_given(size: usize, mut ask: impl FnMut() -> *mut u8) -> *mut u8 {
         std::thread::sleep(WAIT);
         given = ask();
         asked += 1;
+    }
+    #[cfg(windows)]
+    if given.is_null() {
+        crate::report::out_of_memory(size);
     }
     given
 }
