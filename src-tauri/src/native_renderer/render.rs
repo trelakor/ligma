@@ -942,8 +942,6 @@ const EFFECTS_SOON: Duration = Duration::from_millis(12);
 /// one that's slow isn't slower still
 const EFFECTS_SLOW: Duration = Duration::from_secs(2);
 
-/// Tiles a side Vello draws at most at once
-const VELLO_BLOCK: i32 = 1;
 /// Tiles across and down Vello draws at most at once, while they draw few
 /// units. What it draws them into is no bigger than the view's
 const BATCH_WIDE: usize = 4;
@@ -5073,11 +5071,8 @@ impl Painter {
             }
         }
         let started = Instant::now();
-        static BLOCK: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-        let block = *BLOCK.get_or_init(|| std::env::var("LIGMA_NATIVE_VELLO_BLOCK").ok().and_then(|n| n.parse().ok()).unwrap_or(VELLO_BLOCK).max(1));
-        let corner = |key: &TileKey| (key.x.div_euclid(block), key.y.div_euclid(block));
         let batch_span = super::span::span("batch");
-        let mine: Vec<TileKey> = if block > 1 { keys.iter().copied().filter(|key| key.px == first.px && corner(key) == corner(&first)).collect() } else { self.batch(first, keys) };
+        let mine: Vec<TileKey> = self.batch(first, keys);
         drop(batch_span);
         #[cfg(test)]
         if let Some(levels) = LEVELS_DRAWN.lock().unwrap().as_mut() {
@@ -6072,7 +6067,7 @@ impl Painter {
                 // Encoded by threads at once, each taking the next unit until
                 // there are none
                 let (paths, begun, next, slice) = (&self.vello_paths, Instant::now(), std::sync::atomic::AtomicUsize::new(0), self.slice);
-                let threads = std::env::var("LIGMA_NATIVE_VELLO_THREADS").ok().and_then(|n| n.parse().ok()).unwrap_or_else(|| super::cores().saturating_sub(1).clamp(1, super::pool::MOST)).min(jobs.len());
+                let threads = super::cores().saturating_sub(1).clamp(1, super::pool::MOST).min(jobs.len());
                 let mut worked: Vec<(Done, i64, usize)> = {
                     let (jobs, shown, next) = (&jobs, &shown, &next);
                     let work = move || {
