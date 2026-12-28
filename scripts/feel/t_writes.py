@@ -6,7 +6,7 @@
 # events, never the clipboard. Selects the tab it's in, and then the one that
 # was selected. With effects off in Settings, or not in this build, that part of
 # Ligma is added to the file's page from this checkout, and the page loaded
-# again after. About a minute, a line for each check, `BAD` where it's wrong
+# again after. About two minutes, a line for each check, `BAD` where it's wrong
 import itertools, json, os, re, sys, threading, time, websocket
 import cdp
 
@@ -235,6 +235,74 @@ const undone = await watch(3500);
 return { on, first, beside, before, after, alike, made, undone, last: state(), keptBeside, undos: counted ? undos : null };
 """
 
+# A shadow followed over steps on their own and some in quick succession, to be
+# undone and done again a step at a time. Figma's own undo and redo from its menu
+# are the same actions, run as its page runs them
+STEPS = r"""
+const t = window.__ligmaWrites;
+await t.show(t.a);
+t.look(9000, 2000);
+const last = t.rect(8800, 2200), source = t.rect(9000, 2000);
+const shadow = figma.createVector();
+shadow.vectorPaths = [{ windingRule: "NONZERO", data: "M 0 0 L 60 0 L 60 40 L 0 40 Z" }];
+shadow.x = 9020; shadow.y = 2020;
+const role = (node, value) => node.setSharedPluginData("ligma", "repeater-role", value);
+role(source, "source"); role(shadow, "made");
+const group = figma.group([shadow, source], t.a);
+group.setSharedPluginData("ligma", "longShadow", JSON.stringify({ angle: 45, length: 120, color: "#000000", opacity: 30, fade: 100, follow: true, editable: true }));
+last.name = "first";
+figma.commitUndo();
+const ids = () => group.children.filter((node) => node.getSharedPluginData("ligma", "repeater-role") === "made").map((node) => node.id).join();
+t.steps = () => group.removed || source.removed ? ["gone", "", ""] : [Math.round(source.width), ids(), last.name];
+t.touch = () => dispatchEvent(new Event("input"));
+figma.currentPage.selection = [source];
+t.touch();
+await t.wait(1600);
+const seen = [t.steps()];
+const slow = [];
+for (const widths of [[90], [120], [130, 140, 150]]) {
+  const was = ids();
+  for (const width of widths) {
+    source.resize(width, 40);
+    figma.commitUndo();
+    await t.wait(30);
+    seen.push(t.steps());
+  }
+  t.touch();
+  if (!(await t.until(() => ids() !== was && ids(), 5000))) slow.push(widths.at(-1));
+  await t.wait(600);
+  seen.push(t.steps());
+}
+last.name = "last";
+figma.commitUndo();
+await t.wait(300);
+seen.push(t.steps());
+const modules = { heard: [], run: null };
+window.__ligmaModules?.look((text, id, require) => {
+  const pick = (test) => Object.values(require(id)).find((value) => typeof value === "function" && test(Function.prototype.toString.call(value)));
+  if (text.includes("undoRedoListener threw")) t.undo.push(pick((it) => /\.add\(([\w$]+)\)[^]*\.delete\(\1\)/.test(it))((how) => modules.heard.push(how)));
+  if (text.includes('source:"cpp"') && text.includes(".reportUnregisteredTrigger(") && text.includes("triggerAction(")) modules.run = pick((it) => it.includes("reportUnregisteredTrigger"));
+}).now();
+t.modules = modules;
+return { seen, slow, on: !!document.querySelector("[data-ligma-effects-section]"), hears: t.undo.length, runs: !!modules.run };
+"""
+STEP = r"""
+const t = window.__ligmaWrites;
+const how = %s;
+t.modules.heard.length = 0;
+if (how) {
+  for (const type of ["pointerdown", "pointerup"]) document.body.dispatchEvent(new PointerEvent(type, { bubbles: true }));
+  t.modules.run(how, { source: "menu" });
+}
+else document.querySelector("input.focus-target").focus();
+return null;
+"""
+STEPPED = r"""
+const t = window.__ligmaWrites;
+await t.wait(%s);
+return { now: t.steps(), heard: [...t.modules.heard] };
+"""
+
 # What a tab closed with a new Long Shadow open leaves, put back as the tab's
 # shown again
 LEFT = r"""
@@ -369,6 +437,35 @@ try:
         told("what's done after it undone by itself", r["alike"] == r["after"], f"{short(r['after'])} to {short(r['alike'])}")
         told("a shadow made again", bool(new) and not set(new) & set(old) and r["after"]["step"] == "step 9" and r["keptBeside"], f"{short(old)} to {short(new)}, {short(r['made'])}")
         told("undone once", r["last"]["width"] == 60 and r["last"]["step"] == "step 9" and len(r["last"]["ids"]) == len(old), f"{short(r['undone'])}, undone by Ligma {'?' if r['undos'] is None else r['undos']} times")
+    r = run("steps", STEPS)
+    if r and r["on"]:
+        seen, top = r["seen"], r["seen"][-1]
+        told("a shadow made for each of the steps", not r["slow"], short(r["slow"] or seen))
+        shadows = {each[1] for each in seen}
+        # Steps till it's at `end`, and those that left a shadow there never was,
+        # which leaves nothing to be done again
+        def go(how, end, menu):
+            went, new, heard = [], [], []
+            while len(went) < len(seen) + 3 and (went or [None])[-1] != end:
+                page.eval(STEP % json.dumps(how if menu else None))
+                if not menu: page.key("Z" if how == "redo" else "z", "KeyZ", 90, 10 if how == "redo" else 2)
+                it = page.eval(STEPPED % 1400)
+                if went and it["now"] == went[-1] and not it["heard"]: break
+                went.append(it["now"])
+                heard += it["heard"]
+                if it["now"][1] not in shadows: new.append(it["now"])
+            return went, new, heard
+        for name, menu in (("by keys", False), ("from Figma's menu", True)):
+            if menu and not r["runs"]:
+                told(f"undone and done again {name}", None, "its actions weren't found")
+                continue
+            for how, end in (("undo", seen[0]), ("redo", top)):
+                went, new, heard = go(how, end, menu)
+                told(f"{'undone' if how == 'undo' else 'done again'} a step at a time {name}", bool(went) and went[-1] == end and not new, short(went))
+                told("  told of by Figma", how in heard, f"{len(heard)} times" if heard else "never")
+                if not went or went[-1] != end: break
+            else: continue
+            break
     r = run("what a closed tab left", LEFT)
     if r: told("what a closed tab left", None if "absent" in r else all(r.values()), "not in this build" if "absent" in r else short(r))
     r = run("who made a layer", ORIGIN) or {}
