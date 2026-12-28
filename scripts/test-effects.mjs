@@ -68,7 +68,7 @@ const tell = (type, event = {}) => listeners[type]?.forEach((run) => run(event))
 let committed = 0;
 const scope = {
   // No plugin runs here
-  window: { figma, __ligmaFigma: Object.assign(() => figma, { away: () => false, back: async () => {} }), requestIdleCallback: true },
+  window: { figma, __ligmaFigma: Object.assign(() => figma, { away: () => false, back: async () => {}, of: (layer) => layer }), requestIdleCallback: true },
   document: { visibilityState: "visible" },
   addEventListener: (type, run) => (listeners[type] ??= []).push(run),
   requestIdleCallback: (run) => setTimeout(timed(() => run({ timeRemaining: () => 40 })), 1),
@@ -76,7 +76,7 @@ const scope = {
   api: () => figma, state: { on: true }, HOLDERS: ["GROUP", "FRAME", "COMPONENT"], PLUGIN: "ligma", ROLE, EFFECTS: [effect],
   repeating: null, disintegrating: null, crushing: null, filtering: null, filling: null, vectoring: null, restacking: null,
   invert: (m) => m, multiply: (_, m) => m, isOff: () => false, effectOf: (node) => (effect.of(node) ? effect : null), sourceOf: (node) => node.children.find((child) => child.getSharedPluginData("ligma", ROLE) === "source") ?? null,
-  commitUndo: () => committed++, underOthers: () => false, shapesOf: () => [], fitHolder: () => {}, stackOf: () => [], restackAbove: () => {},
+  commitUndo: () => committed++, underOthers: () => false, shapesOf: () => [], fitHolder: () => {}, takeOut: (node) => node.remove(), stackOf: () => [], restackAbove: () => {},
   syncMade: (current) => {
     const { group } = current;
     const was = [...group.children];
