@@ -1817,7 +1817,7 @@ const FILE_CHECKS = async (half) => {
   };
   const own = (hash, more) => ({ type: "IMAGE", imageHash: hash, scaleMode: "FILL", ...more });
   const theirs = { type: "SOLID", color: { r: 0, g: 1, b: 0 }, opacity: 1 };
-  await check("an upscale not kept leaves what someone's done to the layer's fills meanwhile", async () => {
+  await check("an upscale not kept, or closed on, leaves what someone's done to the layer's fills meanwhile", async () => {
     const node = file.layer("photo", undefined, { fills: [own("before")] });
     figma.currentPage.selection = [node];
     answer = (kind, job) => window.__ligmaJob.done(job, JSON.stringify({ png: btoa("png"), width: 80, height: 60 }));
@@ -1834,8 +1834,12 @@ const FILE_CHECKS = async (half) => {
     await until(() => document.querySelector('[data-ligma-upscale="compare"]'), "it's not upscaled");
     is(node.fills.map(({ type }) => type), ["IMAGE", "IMAGE", "SOLID"], "its fills while compared");
     node.fills = [...node.fills, theirs];
-    await go("Cancel");
-    is(node.fills, [own("before", { visible: true }), theirs, theirs], "its fills");
+    // The tab closed on it leaves them as Cancel does
+    await reopened(async () => {
+      await go("Cancel");
+      is(node.fills, [own("before", { visible: true }), theirs, theirs], "its fills");
+    });
+    is(node.fills, [own("before", { visible: true }), theirs, theirs], "its fills, closed on the comparison");
   });
   await check("vectorizing with another page shown leaves Ligma's tools working", async () => {
     const [page, other] = file.pages;
@@ -1954,7 +1958,7 @@ const FILE_CHECKS = async (half) => {
     await until(() => node.fills[0].visible === false, "its image shows through");
     const [during, was] = [kept().map((key) => localStorage.getItem(key)), node.fills];
     await turned;
-    is([during, kept(), hashes(node)], [[JSON.stringify({ image: node.id })], [], [["image", true]]], "kept while it's hidden, and after");
+    is([during, kept(), hashes(node)], [[JSON.stringify({ model: node.id })], [], [["image", true]]], "kept while it's hidden, and after");
     Object.assign(node, { fills: was, data: { ...node.data, "3d-hidden": "a" } });
     localStorage.setItem("ligma-unfinished:test:gone:0", during[0]);
     document.dispatchEvent(new Event("visibilitychange"));

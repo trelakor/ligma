@@ -2319,6 +2319,7 @@ const PAGE_JS: &str = r##"(() => {
       // Tiles keep their size on the canvas
       if (original.scaleMode === "TILE") larger.scalingFactor = (original.scalingFactor ?? 1) * (size.width / reply.width);
       node.fills = [...fills.slice(0, index), { ...original, visible: false }, larger, ...fills.slice(index + 1)];
+      window.__ligmaUnfinished?.keep(current, { upscaled: node.id, image: original.imageHash, larger: hash });
       openCompare(current, [original, larger], beforeBytes, reply.width, reply.height);
       // Not needed again, as the bar closes after comparing
       current.bytes = null;
@@ -2408,6 +2409,7 @@ const PAGE_JS: &str = r##"(() => {
     const current = upscaling;
     const compare = current?.comparing;
     if (!compare) return;
+    window.__ligmaUnfinished?.done(current);
     const { figma, node } = current;
     if (!keep && !node.removed) {
       // Only its image taken out again, as the rest may have changed since

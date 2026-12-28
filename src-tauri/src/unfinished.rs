@@ -18,8 +18,9 @@
 ///   role go, but not the `made` that were there before, and `layers` are
 ///   put back as they were. With `wrapped` it's a group made for the effect,
 ///   and goes too, what others put in it left in its place. `places` are
-///   layers moved into or out of it, `from` the one they're to be found in. `image` is a 3D
-///   layer whose image is hidden while its model's drawn over it
+///   layers moved into or out of it, `from` the one they're to be found in. `model` is a 3D
+///   layer whose image is hidden while its model's drawn over it, and
+///   `upscaled` one whose `image` is compared with a `larger` one
 pub const PAGE_JS: &str = r#"(() => {
   if (location.hostname !== "www.figma.com" || window.top !== window || !navigator.locks) return;
   const PREFIX = "ligma-unfinished:";
@@ -66,18 +67,27 @@ pub const PAGE_JS: &str = r#"(() => {
     const there = new Set([...held, ...pending].map(({ name }) => name));
     return keys.filter((key) => !there.has(PREFIX + key.slice(start.length).split(":")[0]));
   };
-  // Whether it was an effect that's put back
-  const putBack = async (figma, { temp = [], image, holder: id, wrapped, name, layers, made, places = [] }) => {
+  const EFFECT = ["Undid an effect that was open when this file was closed", (count) => `Undid ${count} effects that were open when this file was closed`];
+  const UPSCALE = ["Put back an image whose upscale wasn't kept when this file was closed", (count) => `Put back ${count} images whose upscales weren't kept when this file was closed`];
+  // What to say was put back, if anything
+  const putBack = async (figma, { temp = [], model: modelled, upscaled, image, larger, holder: id, wrapped, name, layers, made, places = [] }) => {
     for (const each of temp) (await figma.getNodeByIdAsync(each))?.remove();
-    const model = image && (await figma.getNodeByIdAsync(image));
+    const model = modelled && (await figma.getNodeByIdAsync(modelled));
     const hidden = model && model.getSharedPluginData(PLUGIN, "3d-hidden");
     if (hidden) {
       model.fills = model.fills.map((paint) => (paint.imageHash === hidden ? { ...paint, visible: true } : paint));
       model.setSharedPluginData(PLUGIN, "3d-hidden", "");
     }
+    const compared = upscaled && (await figma.getNodeByIdAsync(upscaled));
+    if (compared) {
+      const at = compared.fills.findIndex((paint) => paint.imageHash === larger);
+      if (at < 0) return null;
+      compared.fills = compared.fills.map((paint, i) => (i === at - 1 && paint.imageHash === image ? { ...paint, visible: true } : paint)).filter((_, i) => i !== at);
+      return UPSCALE;
+    }
     const holder = id && (await figma.getNodeByIdAsync(id));
     // Its group taken apart or used since, it's been seen to
-    if (!holder || (wrapped && holder.getSharedPluginDataKeys(PLUGIN).length)) return false;
+    if (!holder || (wrapped && holder.getSharedPluginDataKeys(PLUGIN).length)) return null;
     const children = [...holder.children];
     for (const { id, visible, fills, width, height, transform } of layers) {
       const node = children.find((child) => child.id === id);
@@ -104,7 +114,7 @@ pub const PAGE_JS: &str = r#"(() => {
     if (places.length && !holder.removed) holder.name = name;
     // Figma takes empty groups out itself
     if (wrapped && !holder.removed) figma.ungroup(holder);
-    return true;
+    return EFFECT;
   };
   let looking = false;
   const look = async () => {
@@ -123,19 +133,22 @@ pub const PAGE_JS: &str = r#"(() => {
       // One tab at a time, as both halves of a split look at once
       await navigator.locks.request(`${PREFIX}look`, async () => {
         const figma = api();
-        let effects = 0;
+        const told = [];
         const keys = figma ? await left() : [];
         if (keys.length) figma.commitUndo();
         for (const key of keys) {
           try {
-            if (await putBack(figma, JSON.parse(localStorage.getItem(key)))) effects++;
+            told.push(await putBack(figma, JSON.parse(localStorage.getItem(key))));
           } catch {
             continue;
           }
           localStorage.removeItem(key);
         }
         if (keys.length) figma.commitUndo();
-        if (effects) figma.notify(effects === 1 ? "Undid an effect that was open when this file was closed" : `Undid ${effects} effects that were open when this file was closed`, { timeout: 5000 });
+        for (const what of [EFFECT, UPSCALE]) {
+          const count = told.filter((each) => each === what).length;
+          if (count) figma.notify(count === 1 ? what[0] : what[1](count), { timeout: 5000 });
+        }
       });
     } catch {
     } finally {
