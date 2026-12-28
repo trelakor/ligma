@@ -2768,32 +2768,12 @@ impl Kept {
     }
 }
 
-/// Dev switches read while encoding, read once as there are many encoded
-struct Switches {
-    sizes: bool,
-    nolayers: bool,
-    whole: bool,
-    shapes: bool,
-    tolerance: Option<f64>,
-}
-
-fn switches() -> &'static Switches {
-    static ON: std::sync::OnceLock<Switches> = std::sync::OnceLock::new();
-    ON.get_or_init(|| Switches {
-        sizes: std::env::var_os("LIGMA_NATIVE_VELLO_SIZES").is_some(),
-        nolayers: std::env::var_os("LIGMA_NATIVE_VELLO_NOLAYERS").is_some(),
-        whole: std::env::var_os("LIGMA_NATIVE_VELLO_WHOLE").is_none(),
-        shapes: std::env::var_os("LIGMA_NATIVE_VELLO_SHAPES").is_some(),
-        tolerance: std::env::var("LIGMA_NATIVE_VELLO_TOL").ok().and_then(|t| t.parse().ok()),
-    })
-}
-
 /// Dev tools: layers and clips encoded, by the line that made them
 pub static LAYERS: std::sync::Mutex<Option<HashMap<u32, u64>>> = std::sync::Mutex::new(None);
 
 #[track_caller]
 fn count_layer() {
-    if switches().sizes {
+    if super::switched!("LIGMA_NATIVE_VELLO_SIZES") {
         *LAYERS.lock().unwrap().get_or_insert_with(HashMap::new).entry(std::panic::Location::caller().line()).or_default() += 1;
     }
 }
@@ -3529,10 +3509,6 @@ impl<'a> Encoder<'a> {
     fn push(&mut self, mode: BlendMode, alpha: f32, bounds: Rect) -> bool {
         count_layer();
         let Some(device) = self.device(bounds) else { return false };
-        if switches().nolayers {
-            self.saved.push((self.soft.take(), false, self.fresh));
-            return true;
-        }
         SIZES[14].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         SIZES[if mode == BlendMode::default() { 18 } else { 19 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match self.soft.take() {
@@ -3568,7 +3544,7 @@ impl<'a> Encoder<'a> {
     /// something that draws no further than `reach`
     #[track_caller]
     fn push_over(&mut self, bounds: Rect, reach: Option<Rect>) -> bool {
-        let covers = self.soft.is_none() && !switches().nolayers && reach.and_then(|reach| self.device(reach)).is_some_and(|reach| self.device(bounds).is_some_and(|bounds| skia_safe::Contains::contains(&bounds, reach)));
+        let covers = self.soft.is_none() && reach.and_then(|reach| self.device(reach)).is_some_and(|reach| self.device(bounds).is_some_and(|bounds| skia_safe::Contains::contains(&bounds, reach)));
         let pushed = self.push(BlendMode::default(), 1.0, bounds);
         if pushed && covers {
             self.covers();
@@ -3588,10 +3564,6 @@ impl<'a> Encoder<'a> {
     #[track_caller]
     fn push_shaped(&mut self, mode: BlendMode, shape: Path) -> bool {
         count_layer();
-        if switches().nolayers {
-            self.saved.push((self.soft.take(), false, self.fresh));
-            return true;
-        }
         SIZES[14].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         SIZES[if mode == BlendMode::default() { 18 } else { 19 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let soft = self.soft.take();
@@ -3630,10 +3602,6 @@ impl<'a> Encoder<'a> {
             Some(soft) => Path::op(soft, &device, skia_safe::PathOp::Intersect).unwrap_or(device),
             None => device,
         };
-        if switches().nolayers {
-            self.saved.push((saved, false, self.fresh));
-            return;
-        }
         self.scene.push_clip_layer(fill_of(&shape), Affine::IDENTITY, &read(&shape));
         SIZES[15].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.saved.push((saved, true, self.fresh));
@@ -3665,13 +3633,7 @@ impl<'a> Encoder<'a> {
     fn fill<'b>(&mut self, style: Fill, transform: Affine, brush: impl Into<peniko::BrushRef<'b>>, brush_transform: Option<Affine>, shape: &impl kurbo::Shape) {
         // Small, it's drawn with fewer lines no further than this from it,
         // in device pixels for fragments' largest zoom
-        let tolerance = switches().tolerance.unwrap_or(if self.stamp.is_some() { STAMP_TOLERANCE } else { KEPT_TOLERANCE });
-        let env = timer(4);
-        let whole = switches().whole;
-        drop(env);
-        if !whole {
-            return self.fill_shape(style, transform, brush, brush_transform, shape);
-        }
+        let tolerance = if self.stamp.is_some() { STAMP_TOLERANCE } else { KEPT_TOLERANCE };
         let simple_timer = timer(2);
         // Cells a quarter of a pixel as it's shown, as Vello's samples are
         let cells = if self.retained { 8.0 } else { 4.0 };
@@ -3747,9 +3709,6 @@ impl<'a> Encoder<'a> {
     /// device pixels, with how many parts they had. None where they're too
     /// big on screen to be made fewer
     fn small_glyphs(&self, glyphs: &rt::GlyphGeometry) -> Option<(BezPath, usize)> {
-        if !switches().whole {
-            return None;
-        }
         let text = affine(&self.m);
         let scale = text.determinant().abs().sqrt();
         let biggest = glyphs.glyphs.iter().filter(|glyph| glyph.path.is_some()).map(|glyph| glyph.font_size.unwrap_or(1.0)).fold(0.0f32, f32::max) as f64;
@@ -3757,7 +3716,7 @@ impl<'a> Encoder<'a> {
         if biggest <= 0.0 || biggest * scale * 1.5 > 64.0 {
             return None;
         }
-        let tolerance = switches().tolerance.unwrap_or(KEPT_TOLERANCE);
+        let tolerance = KEPT_TOLERANCE;
         let (mut out, mut had) = (BezPath::new(), 0);
         for glyph in &glyphs.glyphs {
             let Some(path) = &glyph.path else { continue };
@@ -3782,7 +3741,7 @@ impl<'a> Encoder<'a> {
 
     fn fill_shape<'b>(&mut self, style: Fill, transform: Affine, brush: impl Into<peniko::BrushRef<'b>>, brush_transform: Option<Affine>, shape: &impl kurbo::Shape) {
         let _t = timer(3);
-        if switches().sizes {
+        if super::switched!("LIGMA_NATIVE_VELLO_SIZES") {
             let b = transform.transform_rect_bbox(shape.bounding_box());
             let size = b.width().max(b.height());
             let bucket = [0.25, 1.0, 4.0, 16.0, 64.0, 256.0].iter().position(|&edge| size < edge).unwrap_or(6);
@@ -4462,7 +4421,7 @@ impl<'a> Encoder<'a> {
         let shown = &paints[from..];
         // Each blends with what's under the shape, not just the paints
         // under it
-        let together = shown.len() > 1 && self.cast.is_none() && !switches().nolayers && shown.iter().all(|paint| mix(paint.blend_mode).is_none() && !tree::blends(paint.blend_mode));
+        let together = shown.len() > 1 && self.cast.is_none() && shown.iter().all(|paint| mix(paint.blend_mode).is_none() && !tree::blends(paint.blend_mode));
         if let Some((cover_skia, cover)) = together.then(|| self.covering(skia.bounds())).flatten() {
             self.clip_shape(skia, path);
             for paint in shown {
@@ -5080,9 +5039,6 @@ impl<'a> Encoder<'a> {
         match op {
             MaskOpType::KnockoutShadow => {
                 SIZES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if switches().shapes && SIZES[0].load(std::sync::atomic::Ordering::Relaxed) % 40 == 1 {
-                    super::render::trace(|| format!("  knockout alpha {}", shape_of(self.tree, alpha, 0)));
-                }
                 // Where the shape's paths, the shadow's kept where none of
                 // them is
                 let blends = self.cast.is_none() && self.tree.info(color).blends;
@@ -5242,9 +5198,6 @@ impl<'a> Encoder<'a> {
         // isolate it in Figma: it's drawn over a copy of that, then the copy
         // is kept only where the mask is
         SIZES[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if switches().shapes && SIZES[4].load(std::sync::atomic::Ordering::Relaxed) % 60 == 1 {
-            super::render::trace(|| format!("  mask {:?} alpha {} color {}", op, shape_of(self.tree, alpha, 0), shape_of(self.tree, color, 2)));
-        }
         if tree::single_draw(self.tree, alpha) {
             SIZES[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
