@@ -1,5 +1,8 @@
 //! What's drawn again from nothing is as it was
 
+use std::sync::atomic::Ordering;
+
+use super::super::NO_SLICE;
 use super::open;
 use super::stage::Look;
 
@@ -29,4 +32,23 @@ fn by_vello() {
 #[test]
 fn by_skia() {
     as_shown(false);
+}
+
+/// However long each tile of it takes
+#[test]
+fn off_screen_at_once() {
+    open(SCENE, false, |open| {
+        open.stage.forget();
+        open.start(Look::new(0.0, 0.0, 0.487, (400, 351))).still();
+        let bounds = skia_safe::Rect::from_wh(700.0, 700.0);
+        NO_SLICE.store(true, Ordering::Relaxed);
+        let slow = open.stage.sample(bounds, 300);
+        NO_SLICE.store(false, Ordering::Relaxed);
+        // Lets go of the tiles it's from
+        let (_, _) = open.stage.redrawn();
+        let quick = open.stage.sample(bounds, 300);
+        let apart = slow.apart(&quick, 6);
+        println!("off screen, a tile at a time: {apart}");
+        assert_eq!(apart.pixels, 0, "off screen a tile that takes long isn't all drawn: {apart}");
+    });
 }

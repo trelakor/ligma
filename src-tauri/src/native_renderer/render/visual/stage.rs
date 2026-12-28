@@ -877,6 +877,13 @@ impl Stage {
         (Picture { width, height, rgba: shown }, Picture { width, height, rgba: fresh })
     }
 
+    /// What's in `bounds`, drawn off screen `size` pixels a side
+    pub fn sample(&self, bounds: skia_safe::Rect, size: u32) -> Picture {
+        let (reply, drawn) = channel();
+        self.tell(Msg::Sample { bounds, size, reply: Box::new(move |pixels| drop(reply.send(pixels))) });
+        Picture { width: size, height: size, rgba: take(&drawn).expect("it's drawn") }
+    }
+
     /// What a picture of tab `name` has of its canvas, if it's shown
     pub fn canvas(&self, name: &str) -> Option<Picture> {
         let Canvas { rgba, size: (width, height), .. } = take(&self.hub.ask(name)?);

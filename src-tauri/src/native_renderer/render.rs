@@ -11832,7 +11832,13 @@ impl Painter {
             order.extend(needed.iter().copied().find(|key| self.tiles.get(key).is_some_and(|tile| !tile.stale && !tile.exact)));
         }
         for key in order {
-            if let Some(tile) = self.draw_tile(key, true, false) {
+            let mut tile = self.draw_tile(key, true, false);
+            // It's drawn a slice at a time, and here there's no next frame for
+            // the rest
+            while tile.is_none() && self.pending.is_some() {
+                tile = self.draw_tile(key, true, false);
+            }
+            if let Some(tile) = tile {
                 self.put_tile(key, tile);
             }
         }
