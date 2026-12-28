@@ -426,7 +426,7 @@ impl Vello {
             let blurrer = std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, || Blurrer::new(&device, &queue)).map_err(|error| error.to_string())?;
             let renderer = vello::Renderer::new(
                 &device,
-                vello::RendererOptions { antialiasing_support: vello::AaSupport { area: std::env::var_os("LIGMA_NATIVE_VELLO_AREA").is_some(), msaa4: std::env::var_os("LIGMA_NATIVE_VELLO_MSAA4").is_some(), msaa8: false, msaa16: true }, ..Default::default() },
+                vello::RendererOptions { antialiasing_support: vello::AaSupport { area: false, msaa4: false, msaa8: false, msaa16: true }, ..Default::default() },
             );
             Ok::<_, String>((renderer, blurrer.join()))
         })?;
@@ -627,14 +627,8 @@ impl Vello {
             base_color: plan.under.map_or(AlphaColor::TRANSPARENT, color),
             width: width as u32,
             height: height as u32,
-            antialiasing_method: if super::switched!("LIGMA_NATIVE_VELLO_AREA") {
-                vello::AaConfig::Area
-            } else if super::switched!("LIGMA_NATIVE_VELLO_MSAA4") {
-                vello::AaConfig::Msaa4
-            } else {
-                // 16 samples a pixel, as Figma draws
-                vello::AaConfig::Msaa16
-            },
+            // 16 samples a pixel, as Figma draws
+            antialiasing_method: vello::AaConfig::Msaa16,
             view: kept.view,
             retain: kept.id,
             reuse: kept.again,
