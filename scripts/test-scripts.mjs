@@ -1601,6 +1601,17 @@ const FILE_CHECKS = async () => {
       is([page.children.length, page.children[0]?.visible, source.removed], [1, true, true], name);
       page.children[0].remove();
     }
+    figma.currentPage = page;
+    // A path with nothing to follow
+    const path = file.holder("GROUP", "source");
+    file.layer("empty", path, { fills: [] });
+    page.selection = [path, file.layer("seed", page, { width: 4, height: 4 })];
+    await press("Add a Ligma effect");
+    await say("Scatter Brush");
+    await until(() => path.parent !== page, "Scatter Brush: no group");
+    await plain();
+    await apply();
+    is([path.removed, path.visible, path.parent === page], [false, true, true], "Scatter Brush");
   });
   return checks;
 };

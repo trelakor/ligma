@@ -11438,8 +11438,10 @@ const PAGE_JS: &str = r##"(() => {
         source.setSharedPluginData(PLUGIN, ROLE, "");
       }
       if (current.wrap && !current.wrap.removed) figma.ungroup(current.wrap);
-      // What's made takes the original's place, unless it shows
-      const keep = sourceShown(spec, settings);
+      // What's made takes the original's place, unless it shows or there's
+      // nothing made
+      if (!made.length) source.visible = current.wasVisible;
+      const keep = !made.length || sourceShown(spec, settings);
       if (!keep && !source.removed) source.remove();
       // A component or frame it's in stays, so it's fitted to what's left
       fitHolder(result);
