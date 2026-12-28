@@ -1528,6 +1528,22 @@ const FILE_CHECKS = async () => {
       }
     });
   }
+  await check("cancelling an effect leaves what's been put in its group meanwhile", async () => {
+    for (const name of ["Repeater", "Long Shadow", "Shape Fill", "Bitcrush", "Disintegrate", "Dither"]) {
+      const page = figma.currentPage;
+      const source = file.layer("source", page);
+      const seed = name === "Shape Fill" && file.layer("seed", page, { width: 4, height: 4 });
+      page.selection = seed ? [source, seed] : [source];
+      await press("Add a Ligma effect");
+      await say(name);
+      await until(() => source.parent !== page, `${name}: no group`);
+      const theirs = file.layer("theirs", source.parent);
+      await say("Cancel");
+      is([source, theirs].map((each) => [each.name, each.removed, each.visible, page.findAll(() => true).includes(each)]), [["source", false, true, true], ["theirs", false, true, true]], name);
+      is(names(page).includes("source"), true, `${name}: back on the page`);
+      for (const node of [...page.children]) if (!node.removed) node.remove();
+    }
+  });
   await check("hiding an effect leaves what's been put in its group", async () => {
     const { group, layers } = effect("longShadow", "Long Shadow", { length: 40 }, ["made", "source"]);
     const theirs = [file.layer("theirs", group), file.layer("hidden", group, { visible: false })];

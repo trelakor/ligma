@@ -1748,6 +1748,13 @@ const PAGE_JS: &str = r##"(() => {
       made.remove();
     });
   };
+  // Takes away the group an effect's preview was in, its original out of it
+  // again, but not what's been put in it meanwhile
+  const letGo = (figma, wrap) => {
+    if (wrap.removed) return;
+    if (wrap.children.length) figma.ungroup(wrap);
+    else wrap.remove();
+  };
   // An effect with others made from it
   const underOthers = (group) => stackOf(group).indexOf(group) > 0;
   // While a stack's made again, each effect in it doesn't commit on its
@@ -2136,7 +2143,7 @@ const PAGE_JS: &str = r##"(() => {
       if (wrap && home && !source.removed && !home.parent.removed) {
         try {
           home.parent.insertChild(Math.min(home.index, home.parent.children.length), source);
-          if (!wrap.removed) wrap.remove();
+          letGo(current.figma, wrap);
         } catch {}
       }
       // One that was hidden stays hidden
@@ -3769,7 +3776,7 @@ const PAGE_JS: &str = r##"(() => {
         if (wrap && home && !source.removed && !home.parent.removed) {
           try {
             home.parent.insertChild(Math.min(home.index, home.parent.children.length), source);
-            if (!wrap.removed) wrap.remove();
+            letGo(current.figma, wrap);
           } catch {}
         }
       }
@@ -4545,7 +4552,7 @@ const PAGE_JS: &str = r##"(() => {
         if (wrap && home && !source.removed && !home.parent.removed) {
           try {
             home.parent.insertChild(Math.min(home.index, home.parent.children.length), source);
-            if (!wrap.removed) wrap.remove();
+            letGo(current.figma, wrap);
           } catch {}
         }
       }
@@ -5773,7 +5780,7 @@ const PAGE_JS: &str = r##"(() => {
         if (wrap && home && !source.removed && !home.parent.removed) {
           try {
             home.parent.insertChild(Math.min(home.index, home.parent.children.length), source);
-            if (!wrap.removed) wrap.remove();
+            letGo(current.figma, wrap);
           } catch {}
         }
       }
@@ -10248,7 +10255,7 @@ const PAGE_JS: &str = r##"(() => {
       if (wrap && home && !container.removed && !home.parent.removed) {
         try {
           home.parent.insertChild(Math.min(home.index, home.parent.children.length), container);
-          if (!wrap.removed) wrap.remove();
+          letGo(current.figma, wrap);
         } catch {}
       }
       try {
@@ -11459,7 +11466,7 @@ const PAGE_JS: &str = r##"(() => {
       if (wrap && home && !source.removed && !home.parent.removed) {
         try {
           home.parent.insertChild(Math.min(home.index, home.parent.children.length), source);
-          if (!wrap.removed) wrap.remove();
+          letGo(current.figma, wrap);
         } catch {}
       }
       try {
