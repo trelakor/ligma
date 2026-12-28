@@ -1756,6 +1756,28 @@ const FILE_CHECKS = async (part, parts) => {
       Object.assign(window, { figma: was, __ligmaPluginHost: host });
     }
   });
+  await check("Figma's API of a plugin that's closed isn't held on to", async () => {
+    for (const menu of [false, true]) {
+      const node = file.layer("held");
+      const closed = [];
+      let held;
+      await file.across(0, async (plugin) => {
+        for (let i = 0; i < 3; i++) {
+          const there = window.__ligmaFigma();
+          if (i < 2) {
+            there.viewport.zoom;
+            (held ??= there.getNodeById(node.id)).name;
+          }
+          closed.push(new WeakRef(window.figma));
+          plugin();
+        }
+        held = null;
+        window.__ligmaFigma();
+        for (let i = 0; i < 20 && closed.some((ref) => ref.deref()); i++) await wait(50), gc();
+        is(closed.map((ref) => !!ref.deref()), [false, false, false], menu ? "held, one from Figma's menu" : "held");
+      }, { menu });
+    }
+  });
   await check("what Figma never answers fails", async () => {
     const node = file.layer("held");
     node.exportAsync = () => new Promise(() => {});

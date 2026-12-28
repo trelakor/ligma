@@ -194,11 +194,24 @@ pub const PAGE_JS: &str = r#"(() => {
   };
   const figma = standin({ id: "figma", api: null, raw: null, find: (api) => api });
 
+  // A plugin's API is only let go of once it's closed if nothing here is of
+  // it: what's of the API itself is found again in the next, as it comes
+  let latest = window.figma;
+  const moveOn = () => {
+    latest = window.figma;
+    looked = null;
+    for (const part of [figma, ...parts.values()]) {
+      try {
+        now(states.get(part));
+      } catch {}
+    }
+  };
   let last = -Infinity;
   let where = "";
   const file = () => location.pathname.split("/", 3).join("/");
   const there = () => {
     if (!window.figma) return null;
+    if (window.figma !== latest) moveOn();
     last = performance.now();
     where = file();
     return figma;
