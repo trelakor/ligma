@@ -2746,9 +2746,6 @@ pub(super) fn shape_of(tree: &Tree, id: u32, depth: u32) -> String {
         out
     }
 
-/// Dev tools: fills and their segments by size in device pixels, under
-/// 1/4, 1, 4, 16, 64, 256 and over
-/// 1/4, 1, 4, 16, 64, 256 and over, then layers pushed by what for
 /// What leaves a scene where it is
 const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
@@ -2783,6 +2780,8 @@ fn count_layer() {
     }
 }
 
+/// Dev tools: fills and their segments by size in device pixels, under
+/// 1/4, 1, 4, 16, 64, 256 and over, then layers pushed by what for
 pub static SIZES: [std::sync::atomic::AtomicU64; 20] = [const { std::sync::atomic::AtomicU64::new(0) }; 20];
 /// Dev tools: paths filled and the lines Vello takes them as, by how
 /// `fill` drew them, in `Encoder::kind`'s order

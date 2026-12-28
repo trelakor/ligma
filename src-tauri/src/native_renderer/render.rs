@@ -547,13 +547,13 @@ enum Drawn {
     Thumb(Image, Rect, Rect, bool),
 }
 
-/// Plays `drawn` onto `canvas`, whose matrix is the identity, at `scale`
-/// device pixels a unit, the page's origin at `offset`
 /// Milliseconds since the epoch, as the page counts them
 pub fn since_epoch_ms() -> f64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64() * 1000.0)
 }
 
+/// Plays `drawn` onto `canvas`, whose matrix is the identity, at `scale`
+/// device pixels a unit, the page's origin at `offset`
 fn play(canvas: &skia_safe::Canvas, drawn: &[Drawn], offset: (f32, f32), scale: f32) {
     for item in drawn {
         match item {
@@ -1280,7 +1280,6 @@ impl Maker {
     }
 }
 
-/// The whole view, see `Painter::draw_whole`
 /// A whole view Vello's GPU work's been submitted for, not yet checked
 struct Unchecked {
     layer: Layer,
@@ -1376,6 +1375,7 @@ fn lasts(why: &str) -> bool {
     ["too big", "images past Vello's atlas", "atlas full", "image Vello can't draw", "blur bigger than its texture", "blurs past their texture"].iter().any(|lasting| why.starts_with(lasting))
 }
 
+/// The whole view, see `Painter::draw_whole`
 struct Whole {
     layer: Layer,
     /// Its corner in device pixels and its zoom, as bits
@@ -2649,7 +2649,6 @@ pub struct Painter {
     /// another zoom, so the view never waits on the next
     last_whole: Option<Layer>,
     hub: Arc<Hub>,
-    /// When the view was last drawn, and whether anything was since
     /// An image came since the last frame, for the dev timeline
     fresh: bool,
     /// When images were last fitted to what's drawn
@@ -4288,9 +4287,6 @@ impl Painter {
         }
     }
 
-    /// Vello draws the view from the scene it keeps on the GPU, built again
-    /// only where the view leaves it, its zoom changes or something in it
-    /// does. None where Vello can't, for tiles to be drawn instead
     /// The view drawn by Vello at once, exactly, shown once it's checked.
     /// None where Vello can't, for tiles to be drawn instead
     fn fill_once(&mut self, px: f32, (ox, oy, width, height): (i32, i32, i32, i32), phase: (f32, f32)) -> Option<Option<Duration>> {
@@ -5765,10 +5761,11 @@ impl Painter {
         if self.finest { (0, last.1) } else { last }
     }
 
-    /// As `vello_view_once`, handing back Vello's own target, unpremultiplied
-    /// and drawn into again by its next render, where `copy` isn't set
     /// The view from (`left`, `top`) and `phase` of a pixel further, in
-    /// device pixels, `w` by `h`
+    /// device pixels, `w` by `h`, as `vello_view_once`, handing back Vello's
+    /// own target, unpremultiplied and drawn into again by its next render,
+    /// where `copy` isn't set
+    ///
     /// Images too many for Vello's atlas at the size the view needs are
     /// drawn a level coarser at a time till they fit, rather than Skia
     /// drawing the view, which on big files takes seconds. Finer again once
@@ -6368,6 +6365,10 @@ impl Painter {
         Ok((tex, counts, stats, rough))
     }
 
+    /// Draws the whole view, (`ox`, `oy`) its corner and `width` by `height`
+    /// its size in pixels at `px` a unit, with a margin for background blurs
+    /// near its edges to see what they blur, for frames where tiles of the
+    /// zoom aren't drawn or up to date
     fn draw_whole(&mut self, ox: i32, oy: i32, width: i32, height: i32, px: f32, quick: bool) {
         let _span = super::span::span("draw whole");
         if quick && self.tree.is_some() && self.vello_ready() && self.draw_whole_vello(ox, oy, width, height, px) {
@@ -6503,7 +6504,6 @@ impl Painter {
         self.drew = true;
     }
 
-    /// The whole view's last drawing still on the GPU
     /// Whether a view was too big for Vello's buffers a moment ago
     fn too_big(&self) -> bool {
         self.vello_too_big.is_some_and(|at| at.elapsed() < TOO_BIG_FOR)
@@ -6518,6 +6518,7 @@ impl Painter {
         self.edited.elapsed()
     }
 
+    /// The whole view's last drawing still on the GPU
     fn whole_busy(&self) -> bool {
         self.whole.as_ref().is_some_and(|whole| whole.fence > self.gpu.passed())
     }

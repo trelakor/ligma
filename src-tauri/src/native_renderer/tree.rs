@@ -887,9 +887,8 @@ const fn split_at() -> u32 {
 /// encoding them for Vello again takes milliseconds each time
 const SPLIT_POINTS: u32 = 50_000;
 
-/// A hash of what `node` draws of itself, by everything of it but the
-/// nodes it refers to, see `Tree::contents`
-/// What `node` draws of itself, and that but for its matrix
+/// Hashes of what `node` draws of itself, by everything of it but the nodes
+/// it refers to, see `Tree::contents`, and of that but for its matrix
 fn own_hash(node: &Node) -> (u64, u64) {
     let mut hasher = rt::Mixer::new();
     // Each field, so one added to `Node` has to be thought of here
@@ -1201,8 +1200,6 @@ impl Tree {
         out
     }
 
-    /// Applies a frame. On an error the scene is as it was, and Figma has to
-    /// send it whole again
     /// Figma's noise octaves for noise and grain of `seed`, as its GPU
     /// hashes them, or as they likely are till the page's worked them out
     pub fn octaves_of(&self, seed: i32) -> [f32; 36] {
@@ -1234,6 +1231,8 @@ impl Tree {
         !self.forest.relied()
     }
 
+    /// Applies a frame. On an error the scene is as it was, and Figma has to
+    /// send it whole again
     #[cfg(test)]
     pub fn apply(&mut self, frame: &Frame) -> Result<rt::Applied, String> {
         self.apply_made(frame, None)
@@ -3418,7 +3417,6 @@ impl<'a> Drawer<'a> {
         self.aa && !self.hard
     }
 
-    /// Draws `id` as what casts a silhouette
     /// Node `id` is one shape with one paint, drawn in one go
     fn single_draw(&self, id: u32) -> bool {
         single_draw(self.tree, id)
