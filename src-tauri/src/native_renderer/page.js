@@ -1,12 +1,12 @@
 // Experimental native renderer, the page side (see native_renderer.rs). Sets
-// up `window.__ligmaNative` in a Figma file tab, which reads the current
-// page's scene through the plugin API, `window.figma`, for Ligma to draw
+// up `window.__ligmaNative` in a Figma file tab, which tells Ligma where the
+// view is, and reads images, custom effects' code and exports for it
 //
 // `eval` can't wait for a promise or carry much at once, so bulk results
-// (the scene, image bytes, exports) are kept here under a key, and handed
-// to Ligma as each is done through an address on this site that Ligma
-// answers itself (see `pushTo`). Where that can't be, Ligma asks for their
-// `status`, reads them in `slice`s and `drop`s them
+// (image bytes, exports) are kept here under a key, and handed to Ligma as
+// each is done through an address on this site that Ligma answers itself
+// (see `pushTo`). Where that can't be, Ligma asks for their `status`, reads
+// them in `slice`s and `drop`s them
 (() => {
   if (window.__ligmaNative) return "ready";
   if (location.hostname !== "www.figma.com" || window.top !== window) return "unavailable";
@@ -337,6 +337,18 @@
     shown.sort(([a], [b]) => (a < b ? -1 : 1));
     return { shown: shown.map(([, as]) => as), late };
   }
+
+  // Lets Figma draw and take input in between. A timer would wait at least
+  // 4ms each time
+  const channel = new MessageChannel();
+  const waiting = [];
+  channel.port1.onmessage = () => waiting.shift()?.();
+  const yieldNow = () =>
+    new Promise((resolve) => {
+      waiting.push(resolve);
+      channel.port2.postMessage(0);
+    });
+
   // Reads them all between frames, a little at a time, and has Figma draw one
   // to take them, as it draws none while nothing changes
   function readLater() {
@@ -458,21 +470,6 @@
         entry.state = "error";
       });
     return key;
-  };
-
-  // A result to come under `key`, pending until `fill` gives it `data`
-  const reserve = (key) => {
-    store.set(key, { state: "pending", data: "", bytes: null, error: null, at: performance.now() });
-    return key;
-  };
-  const fill = (key, data) => {
-    const entry = store.get(key);
-    if (!entry || entry.state !== "pending") return;
-    if (data instanceof Uint8Array) entry.bytes = data;
-    else entry.data = data;
-    entry.ms = performance.now() - entry.at;
-    entry.state = "done";
-    push(key, entry);
   };
 
   const base64 = (bytes) => {
@@ -769,357 +766,12 @@
     }
   };
 
-  // Image fills' bytes for images near the view, started as soon as the
-  // page is read so they're ready by the time Ligma asks. Those in view are
-  // handed to Ligma under `i` and the hash where they can be, before it
-  // asks, as asking waits behind Figma while it opens a file
-  const prefetched = new Map();
-  let prefetchArea = null;
-  let viewArea = null;
-  const prefetch = (figma, hash, inView) => {
-    if (prefetched.has(hash) || prefetched.size >= 96) return;
-    const ready = imageBytes(figma, hash, inView ? `i${hash}` : null);
-    prefetched.set(hash, ready);
-    // Ligma reads those handed over, and those it has kept, without asking
-    // the page, so they're let go of here as well, or the map fills up and
-    // nothing's fetched ahead again
-    const forget = () => prefetched.get(hash) === ready && prefetched.delete(hash);
-    ready.then((bytes) => (bytes === PUSHED ? forget() : setTimeout(forget, 60000)), forget);
-  };
-  const overlaps = (b, a) => a && b && b.x < a.x + a.width && b.x + b.width > a.x && b.y < a.y + a.height && b.y + b.height > a.y;
-
-  // Lets Figma draw and take input, and Ligma collect what's read so far,
-  // in turn. A timer would wait at least 4ms each time, a quarter of every
-  // slice of work, and scheduler.yield() would go ahead of Ligma
-  const channel = new MessageChannel();
-  const waiting = [];
-  channel.port1.onmessage = () => waiting.shift()?.();
-  const yieldNow = () =>
-    new Promise((resolve) => {
-      waiting.push(resolve);
-      channel.port2.postMessage(0);
-    });
-
-  // Numbers are kept short in the JSON, but to Figma's own precision, as at
-  // high zoom a thousandth of a unit is pixels, more so across a rotated node
-  const round = (value) => +value.toPrecision(9);
-  const path = (data) => data.replace(/-?\d+\.\d{6,}/g, (number) => String(Math.round(+number * 1e5) / 1e5));
-
-  // One node as Ligma's scene reads it (see `scene.rs`), without children
-  const node = (figma, n, parent) => {
-    const out = { id: n.id, t: n.type, p: parent };
-    if (n.visible === false) {
-      out.hidden = true;
-      return out;
-    }
-    const get = (key) => {
-      try {
-        const value = n[key];
-        return value === figma.mixed ? "MIXED" : value;
-      } catch {
-        return undefined;
-      }
-    };
-    const transform = get("absoluteTransform");
-    if (transform) out.tf = [transform[0][0], transform[1][0], transform[0][1], transform[1][1], transform[0][2], transform[1][2]].map(round);
-    if ("width" in n) {
-      out.w = round(n.width);
-      out.h = round(n.height);
-    }
-    // Sections have no render bounds, nor do masks, whose strokes and
-    // effects can reach past their box. What a mask shows is in its parent's
-    let bounds = get("absoluteRenderBounds");
-    if (!bounds && n.isMask) bounds = n.parent?.absoluteRenderBounds;
-    bounds ??= get("absoluteBoundingBox");
-    if (bounds) out.rb = [bounds.x, bounds.y, bounds.width, bounds.height].map(round);
-    if ("opacity" in n && n.opacity !== 1) out.o = n.opacity;
-    if ("blendMode" in n && n.blendMode !== "PASS_THROUGH" && n.blendMode !== "NORMAL") out.bm = n.blendMode;
-    if (n.clipsContent) out.clip = true;
-    if (n.isMask) out.mask = get("maskType") ?? "ALPHA";
-    if ("fills" in n) {
-      out.fills = get("fills");
-      if (prefetchArea && Array.isArray(out.fills) && out.fills.some((paint) => paint.type === "IMAGE" && paint.imageHash)) {
-        const b = n.absoluteBoundingBox;
-        if (overlaps(b, prefetchArea)) {
-          const inView = overlaps(b, viewArea);
-          for (const paint of out.fills) if (paint.type === "IMAGE" && paint.imageHash && paint.visible !== false) prefetch(figma, paint.imageHash, inView);
-        }
-      }
-      if (out.fills === "MIXED" && n.type === "TEXT") {
-        // Each style's fills, which match its outlines in `fg` in order
-        try {
-          out.segs = n.getStyledTextSegments(["fills"]).map((segment) => segment.fills);
-        } catch {}
-      }
-      if (n.type === "VECTOR") {
-        // A vector's regions can each have their own fills, which Figma
-        // draws instead of the vector's. Its outlines are its regions'
-        try {
-          const regions = n.vectorNetwork.regions;
-          const own = JSON.stringify(out.fills);
-          if (regions.some((region) => region.fills?.length && JSON.stringify(region.fills) !== own) && regions.length === n.fillGeometry.length) {
-            out.fills = "MIXED";
-            out.segs = regions.map((region) => region.fills ?? []);
-          }
-        } catch {}
-      }
-      if (Array.isArray(out.segs)) for (const fills of out.segs) for (const paint of fills) if (paint.type === "PATTERN" && paint.visible !== false) patternSources.add(paint.sourceNodeId);
-      if (Array.isArray(out.fills)) for (const paint of out.fills) if (paint.type === "PATTERN" && paint.visible !== false) patternSources.add(paint.sourceNodeId);
-    }
-    if ("strokes" in n && n.strokes.length) {
-      out.strokes = get("strokes");
-      out.sa = get("strokeAlign");
-    }
-    if ("effects" in n) {
-      const effects = (get("effects") ?? []).filter((effect) => effect.visible !== false);
-      if (effects.length) out.fx = effects;
-    }
-    if ("fillGeometry" in n) {
-      const fill = get("fillGeometry");
-      if (fill?.length) out.fg = fill.map((g) => [g.windingRule, path(g.data)]);
-      // Outlining strokes costs Figma more than anything else read here,
-      // text's most of all, so only for what has strokes to draw
-      if (Array.isArray(out.strokes) && out.strokes.some((paint) => paint.visible !== false)) {
-        const stroke = get("strokeGeometry");
-        if (stroke?.length) out.sg = stroke.map((g) => [g.windingRule, path(g.data)]);
-      }
-    }
-    if ("cornerRadius" in n) {
-      const radius = get("cornerRadius");
-      const corner = (value) => (Number.isFinite(value) ? value : 0);
-      out.cr =
-        radius === "MIXED"
-          ? [n.topLeftRadius, n.topRightRadius, n.bottomRightRadius, n.bottomLeftRadius].map(corner)
-          : radius
-            ? [radius, radius, radius, radius].map(corner)
-            : undefined;
-    }
-    if (n.cornerSmoothing > 0) out.cs = n.cornerSmoothing;
-    if (n.type === "TEXT") {
-      // Only for the record: the outlines in `fg` are what's drawn
-      out.chars = n.characters.length;
-    }
-    return out;
-  };
-
-  // `root` and everything under it in paint order, children after their
-  // parent, `p` being the parent's id. Boolean operations are drawn from
-  // their own geometry, so their operands are left out. Gives the page a
-  // breather every `clock.slice` ms, 12 unless said otherwise. Null if
-  // `clock.stop()` says to give up on it for now
-  const subtree = async (figma, root, parent, out, clock) => {
-    const stack = [[root, parent]];
-    while (stack.length) {
-      const [n, p] = stack.pop();
-      const entry = node(figma, n, p);
-      out.push(entry);
-      if (!entry.hidden && "children" in n && n.type !== "BOOLEAN_OPERATION") {
-        const children = n.children;
-        for (let i = children.length - 1; i >= 0; i--) stack.push([children[i], n.id]);
-      }
-      if (clock && performance.now() - clock.start > (clock.slice ?? 12)) {
-        const paused = performance.now();
-        clock.work = (clock.work ?? 0) + paused - clock.start;
-        await yieldNow();
-        clock.start = performance.now();
-        clock.waited = (clock.waited ?? 0) + clock.start - paused;
-        if (clock.stop?.()) return null;
-      }
-    }
-    return out;
-  };
-
-  // Pattern fills' source nodes seen, and those sent from other pages
-  let patternSources = new Set();
-  let sentSources = new Set();
-
-  // Subtrees of pattern sources on other pages not sent yet, as items
-  const externalItems = async (figma, clock) => {
-    const items = [];
-    for (const id of patternSources) {
-      if (sentSources.has(id)) continue;
-      sentSources.add(id);
-      const source = findNode(figma, id);
-      if (!source || onPage(figma, source)) continue;
-      items.push({ parent: "__ext", index: 0, nodes: await subtree(figma, source, "__ext", [], clock) });
-    }
-    return items;
-  };
-
-  // The page streaming in, nearest the view first, in batches kept under
-  // keys Ligma knows to wait for
-  let stream = null;
-  const streamPage = async (figma, page, current) => {
-    const units = [];
-    const shells = [];
-    // Sections are sent alone first, then what's in them as units of their
-    // own
-    const collect = (parent) => {
-      parent.children.forEach((n, index) => {
-        if (n.type === "SECTION" && n.visible !== false) {
-          shells.push({ parent: parent.id, index, nodes: [node(figma, n, parent.id)] });
-          collect(n);
-        } else {
-          units.push([n, parent.id, index]);
-        }
-      });
-    };
-    collect(page);
-    // Nearest the view first, sorted again whenever the view moves, as
-    // Figma puts the view where it was left a moment after the file opens,
-    // and people move about while the page is read
-    const left = units.map((unit) => ({ unit, box: unit[0].absoluteBoundingBox, distance: 0, seen: false }));
-    // What's in view first, then nearest the view's center, farthest at the
-    // start so the next comes off the end
-    const order = (a, b) => a.seen - b.seen || b.distance - a.distance;
-    let aimedAt = "";
-    let aimed = 0;
-    // When the view last moved, as Figma has to be let draw and take input
-    // more often while it does
-    let moved = 0;
-    const distance = (b, cx, cy) => (b ? Math.hypot(Math.max(b.x - cx, 0, cx - (b.x + b.width)), Math.max(b.y - cy, 0, cy - (b.y + b.height))) : Infinity);
-    const aim = () => {
-      aimed = performance.now();
-      const v = figma.viewport.bounds;
-      const at = `${v.x},${v.y},${v.width},${v.height}`;
-      if (at === aimedAt) return false;
-      aimedAt = at;
-      moved = performance.now();
-      prefetchArea = { x: v.x - v.width / 2, y: v.y - v.height / 2, width: v.width * 2, height: v.height * 2 };
-      viewArea = { x: v.x, y: v.y, width: v.width, height: v.height };
-      const cx = v.x + v.width / 2;
-      const cy = v.y + v.height / 2;
-      for (const entry of left) {
-        entry.distance = distance(entry.box, cx, cy);
-        entry.seen = overlaps(entry.box, viewArea);
-      }
-      left.sort(order);
-      return true;
-    };
-    // A frame much bigger than the view and not all in it is sent alone,
-    // and what's in it as units of its own, so what of it is in view comes
-    // first rather than all of it in order
-    const containers = new Set(["FRAME", "GROUP", "COMPONENT", "COMPONENT_SET", "INSTANCE"]);
-    const split = (entry) => {
-      const [n, parent, index] = entry.unit;
-      const b = entry.box;
-      const v = viewArea;
-      if (!b || !v || !containers.has(n.type) || n.visible === false) return false;
-      const inside = b.x >= v.x && b.y >= v.y && b.x + b.width <= v.x + v.width && b.y + b.height <= v.y + v.height;
-      if (inside || b.width * b.height < (v.width * v.height) / 16) return false;
-      let children;
-      try {
-        children = n.children;
-      } catch {
-        return false;
-      }
-      if (children.length < 2) return false;
-      items.push({ parent, index, nodes: [node(figma, n, parent)] });
-      const cx = v.x + v.width / 2;
-      const cy = v.y + v.height / 2;
-      children.forEach((child, i) => {
-        const box = child.absoluteBoundingBox;
-        left.push({ unit: [child, n.id, i], box, distance: distance(box, cx, cy), seen: overlaps(box, v) });
-      });
-      left.sort(order);
-      return true;
-    };
-    aim();
-    let items = shells;
-    let clock = { start: performance.now() };
-    current.left = () => ({ left: left.length, seen: left.filter((entry) => entry.seen).length, since: performance.now() - moved });
-    let since = performance.now();
-    let first = true;
-    // Batch n goes under `${current.prefix}n`, kept for it before it's
-    // read, so Ligma can wait for it there. The one after the last says
-    // `{ done, ms }`
-    let n = 0;
-    const flush = () => {
-      if (!items.length) return;
-      fill(`${current.prefix}${n}`, JSON.stringify({ items }));
-      reserve(`${current.prefix}${++n}`);
-      items = [];
-    };
-    flush();
-    while (left.length) {
-      if (stream !== current) return fill(`${current.prefix}${n}`, JSON.stringify({ error: "the page was read again" }));
-      if (performance.now() - aimed > 50) aim();
-      const picked = left.pop();
-      if (split(picked)) continue;
-      const [root, parent, index] = picked.unit;
-      // What's in view is read in longer stretches, as each breather while
-      // Figma opens a file can take it 100ms. Something out of view is put
-      // back when the view moves onto something else
-      const inView = picked.seen;
-      clock.slice = inView ? 100 : performance.now() - moved < 1000 ? 12 : 40;
-      clock.stop = () => {
-        if (inView || performance.now() - aimed < 50 || !aim() || !left.length || !left[left.length - 1].seen) return false;
-        return !overlaps(picked.box, viewArea);
-      };
-      const nodes = await subtree(figma, root, parent, [], clock);
-      clock.stop = null;
-      clock.slice = 12;
-      if (!nodes) {
-        left.push(picked);
-        aimedAt = "";
-        aim();
-        continue;
-      }
-      items.push({ parent, index, nodes });
-      items.push(...(await externalItems(figma, clock)));
-      // The first batch soon, for what's in view, then bigger ones, as each
-      // costs Ligma a few round trips to read
-      const elapsed = performance.now() - current.started;
-      if (inView || performance.now() - since > (first ? 40 : elapsed < 2000 ? 150 : 600)) {
-        flush();
-        since = performance.now();
-        first = false;
-      }
-    }
-    flush();
-    current.ms = performance.now() - current.started;
-    fill(`${current.prefix}${n}`, JSON.stringify({ done: true, ms: current.ms, work: clock.work ?? 0, waited: clock.waited ?? 0 }));
-  };
-
-  // Changes since the last `changes()`, from Figma's `documentchange`
-  let dirty = new Set();
-  let removed = new Set();
-  let resync = true;
-  let watching = false;
-  const watch = (figma) => {
-    if (watching) return;
-    watching = true;
-    const onChanges = (changes) => {
-      for (const change of changes) {
-        if (change.type === "DELETE") removed.add(change.id);
-        else if (change.type === "CREATE" || change.type === "PROPERTY_CHANGE") dirty.add(change.id);
-        else resync = true;
-      }
-    };
-    try {
-      figma.on("documentchange", (event) => onChanges(event.documentChanges));
-    } catch {
-      // Without every page loaded, only the current page's changes
-      try {
-        figma.currentPage.on("nodechange", (event) => onChanges(event.nodeChanges));
-      } catch {}
-    }
-    figma.on("currentpagechange", () => {
-      resync = true;
-    });
-  };
-
   const findNode = (figma, id) => {
     try {
       return figma.getNodeById(id);
     } catch {
       return null;
     }
-  };
-
-  const onPage = (figma, n) => {
-    for (let at = n; at; at = at.parent) if (at.type === "PAGE") return at.id === figma.currentPage.id;
-    return false;
   };
 
   window.__ligmaNative = {
@@ -1169,93 +821,7 @@
       };
     },
 
-    // Dev tools: how much of the page is still to read, and of it in view
-    streaming() {
-      return stream?.left?.() ?? null;
-    },
-
-    // Starts streaming the current page in, its batches kept under
-    // `${stream}0`, `${stream}1`... and returns that with what's needed
-    // first: `{ stream, page, bg, transparent, dark }`
-    snapshot() {
-      const figma = api();
-      if (!figma) return null;
-      watch(figma);
-      dirty = new Set();
-      removed = new Set();
-      resync = false;
-      patternSources = new Set();
-      sentSources = new Set();
-      const page = figma.currentPage;
-      const background = page.backgrounds?.find((paint) => paint.type === "SOLID" && paint.visible !== false);
-      const current = { prefix: `s${session}-${++next}-`, started: performance.now(), ms: 0 };
-      stream = current;
-      reserve(`${current.prefix}0`);
-      streamPage(figma, page, current).catch((error) => {
-        // Whichever batch is being waited for says so
-        for (const [key, entry] of store) {
-          if (key.startsWith(current.prefix) && entry.state === "pending") fill(key, JSON.stringify({ error: String(error?.message ?? error) }));
-        }
-      });
-      return {
-        stream: current.prefix,
-        page: page.id,
-        name: page.name,
-        bg: background && { ...background.color, a: background.opacity ?? 1 },
-        // Figma shows a checkerboard for a hidden background, darker in its
-        // dark theme
-        transparent: !background,
-        dark: document.body?.dataset.preferredTheme === "dark",
-        octaves: window.__ligmaHook?.octaves ?? null,
-        // Its colors are Display P3, which Figma's renderer shows in sRGB
-        p3: figma.root.documentColorProfile === "DISPLAY_P3",
-      };
-    },
-
-    // Changes since the last snapshot or call: `{ resync }` when the page
-    // has to be read again, or `{ updates, removed }`, each update a
-    // subtree that replaces its old self, placed at `index` in its parent
-    changes() {
-      const figma = api();
-      if (!figma) return null;
-      if (resync) return { resync: true };
-      if (!dirty.size && !removed.size) return { updates: [], removed: [] };
-      const ids = dirty;
-      const gone = [...removed];
-      dirty = new Set();
-      removed = new Set();
-      return run(async () => {
-        try {
-          const roots = [];
-          for (const id of ids) {
-            const n = findNode(figma, id);
-            if (!n || n.removed || n.type === "PAGE" || !onPage(figma, n)) continue;
-            // An ancestor read again covers it
-            let covered = false;
-            for (let at = n.parent; at && !covered; at = at.parent) covered = ids.has(at.id);
-            if (!covered) roots.push(n);
-          }
-          const updates = [];
-          const clock = { start: performance.now() };
-          for (const n of roots) {
-            // A boolean operation's operand changes the operation
-            let root = n;
-            for (let at = n.parent; at && at.type !== "PAGE"; at = at.parent) if (at.type === "BOOLEAN_OPERATION") root = at;
-            const parent = root.parent;
-            const nodes = await subtree(figma, root, parent.id, [], clock);
-            updates.push({ parent: parent.id, index: parent.children.indexOf(root), nodes });
-          }
-          return { updates, removed: gone };
-        } catch (error) {
-          // What changed is let go of by now, so the page is read again
-          resync = true;
-          throw error;
-        }
-      });
-    },
-
-    // An image fill's original bytes, or `{ under }`, the key they were
-    // handed over under before Ligma asked. Or an emoji's picture
+    // An image fill's original bytes, or an emoji's picture
     image(hash) {
       return run(async (key) => {
         const [, set, name] = EMOJI_KEY.exec(hash) ?? [];
@@ -1269,29 +835,7 @@
         }
         const imported = window.__ligmaHook?.imported?.get(hash);
         if (imported) return imported;
-        const ready = prefetched.get(hash);
-        if (ready) {
-          prefetched.delete(hash);
-          const bytes = await ready;
-          return bytes === PUSHED ? { under: `i${hash}` } : bytes;
-        }
         return await imageBytes(api(), hash, key);
-      });
-    },
-
-    // Node `id` as Figma renders it, effects and all, about `width` pixels
-    // wide and no more than `limit` on its longer side: `{ png, rb, scale }`.
-    // For custom effects, which are code the file carries and Figma runs
-    render(id, width, limit) {
-      return run(async () => {
-        const figma = api();
-        const n = figma && findNode(figma, id);
-        if (!n) throw new Error("no node");
-        const b = n.absoluteRenderBounds ?? n.absoluteBoundingBox;
-        if (!b || !b.width || !b.height) throw new Error("no bounds");
-        const scale = Math.min(width / b.width, limit / Math.max(b.width, b.height));
-        const bytes = await n.exportAsync({ format: "PNG", constraint: { type: "SCALE", value: scale } });
-        return { png: base64(bytes), rb: [b.x, b.y, b.width, b.height], scale };
       });
     },
 
@@ -1327,11 +871,6 @@
         const b = n.absoluteRenderBounds;
         return { png: base64(bytes), rb: b && [b.x, b.y, b.width, b.height] };
       });
-    },
-
-    // Figma's noise octaves, once worked out, see `octaves` in page_hook.js
-    octaves() {
-      return window.__ligmaHook?.octaves ?? null;
     },
 
     // What Figma's renderer is told that's Figma's to set, for page_hook.js
