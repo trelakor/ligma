@@ -184,8 +184,9 @@ mod tests {
         }
         eprintln!("{:.3} ms a sample", started.elapsed().as_secs_f64() * 10.0);
         let used = memory.sample().ligma;
-        for &adapter in &memory.adapters.0 {
-            let _ = unsafe { D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: adapter }) };
+        // None is handle 0, while one that's closed can be another test's by now
+        for adapter in &mut memory.adapters.0 {
+            let _ = unsafe { D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: std::mem::take(adapter) }) };
         }
         assert_eq!(memory.sample().ligma, 0, "of cards that are gone");
         memory.adapters.1 -= LOOK_AGAIN;
