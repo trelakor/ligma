@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use super::super::super::effects::HELD;
 use super::super::super::present::{COARSE_SHOWN, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
@@ -13,7 +14,7 @@ use super::bursts::{Cards, ACROSS, APART, BLUE, GRAY, GREEN, RED, SQUARES};
 use super::editing::{boxed, set_geometry};
 use super::memory::gpu_used;
 use super::shuffled::Random;
-use super::stage::{Look, Stage, DECODED, PACE};
+use super::stage::{Look, Stage, Till, DECODED, PACE, STUCK};
 use super::steady::{cpu_time, threads};
 use super::{check, fail, Allow, Set};
 
@@ -301,6 +302,26 @@ fn settles(test: &str, stage: &mut Stage, cards: &mut Cards, cases: &[(usize, f6
             fail(test, &[], &format!("{name}: {since} photos were had at rest, and one {most} times as big before that"));
         }
     }
+}
+
+/// A view that never comes to rest, as its shaders don't run, fails soon, not
+/// once the longest a slow computer may take is over, and rests once they do
+#[test]
+fn given_up_on_with_nothing_new() {
+    let test = "others::given_up_on_with_nothing_new";
+    super::close();
+    super::open("scenes/shaders", true, |open| {
+        let _stuck = Set::to(&STUCK, 3);
+        HELD.store(true, Ordering::SeqCst);
+        let stage = open.start(Look::new(0.0, 0.0, 1.0, (780, 680)));
+        let began = Instant::now();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stage.rest(Till::Still))).is_err();
+        let took = began.elapsed();
+        HELD.store(false, Ordering::SeqCst);
+        println!("{test}: given up on {failed} after {took:.1?}");
+        assert!(failed && took < Duration::from_secs(120), "{test}: given up on {failed} after {took:.1?}");
+        stage.still();
+    });
 }
 
 /// However many photos there are past the room for them, and wherever they're

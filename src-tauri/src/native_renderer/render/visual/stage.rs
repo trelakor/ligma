@@ -20,7 +20,7 @@ use super::super::super::run;
 use super::super::super::shader_cache::SLOW;
 use super::super::super::tree::{self, Frame};
 use super::super::View;
-use super::super::{Gpu, Msg, Painter, Requests, EFFECT, EFFECTS_RUN};
+use super::super::{Gpu, Msg, Painter, Requests, DRAWN_IN_TEST, EFFECT, EFFECTS_RUN, MADE_SMALLER, TILES_DRAWN, WORK};
 use super::picture::Picture;
 use super::zooming::COMING;
 
@@ -329,6 +329,8 @@ pub struct Rest {
 
 /// What the renderer had left to do as it last looked
 pub static BUSY: Mutex<String> = Mutex::new(String::new());
+/// How far the GPU had got with what it was given
+static GPU_DONE: AtomicU64 = AtomicU64::new(0);
 /// Whether Vello had gone by then, for Skia to draw all of it
 static GONE: AtomicBool = AtomicBool::new(false);
 /// How long each takes to come, in ms, as ones the page is asked for do
@@ -384,6 +386,7 @@ impl Painter {
         let drawing = [0, 2, 3, 4, 5, 6].iter().any(|&at| busy[at].1);
         let busy = busy.iter().any(|(_, is)| *is);
         GONE.store(self.vello.is_none(), Ordering::SeqCst);
+        GPU_DONE.store(self.gpu.passed(), Ordering::Relaxed);
         // All of the view drawn and up to date
         let whole = self.view.as_ref().is_some_and(|view| view.canvas() == self.gpu.size && !cover(&self.layers(false), self.content, view, self.gpu.size).1);
         let mut rests = std::mem::take(&mut self.rests);
@@ -443,7 +446,7 @@ fn slower() -> u32 {
 /// Still drawing the same after this long, it'll never be done, as others
 /// using the GPU hold up a render for seconds. Not waited for as long again,
 /// as all the tests would be then
-static STUCK: AtomicU64 = AtomicU64::new(60);
+pub static STUCK: AtomicU64 = AtomicU64::new(60);
 /// With no frame for this long there's none to come
 const STOPPED: Duration = Duration::from_secs(5);
 
@@ -825,15 +828,25 @@ impl Stage {
         // big file as long as LIGMA_VISUAL_STUCK says
         let stuck = std::env::var("LIGMA_VISUAL_STUCK").ok().and_then(|seconds| seconds.parse().ok()).unwrap_or_else(|| STUCK.load(Ordering::Relaxed));
         let longest = Duration::from_secs(stuck * if super::software() { 2 } else { 1 }) * slower();
+        // There, with nothing new drawn, had or let go of, so one that's only
+        // slow gets to the end, and one that draws the same over and over still
+        // doesn't, however short that's become since another was stuck
+        let most = if super::software() { Duration::from_secs(stuck.max(60) * 10) * slower() } else { longest };
+        let counts = [&DRAWN_IN_TEST[0], &TILES_DRAWN[0], &EFFECTS_RUN, &self.images.asked, &MADE_SMALLER.all, &WORK[0], &WORK[1]];
+        let done_so_far = || counts.iter().map(|count| count.load(Ordering::Relaxed)).fold(GPU_DONE.load(Ordering::Relaxed) as usize, usize::wrapping_add);
+        let mut last = (done_so_far(), start);
         loop {
+            if done_so_far() != last.0 {
+                last = (done_so_far(), Instant::now());
+            }
             match done.recv_timeout(Duration::from_millis(4)) {
                 // Looks much the same, so it'd pass unnoticed in most
                 Ok(()) if self.vello && GONE.load(Ordering::SeqCst) => self.fail("Skia drew this, as Vello had stopped"),
                 Ok(()) => return,
                 Err(RecvTimeoutError::Disconnected) => panic!("the renderer stopped"),
-                Err(RecvTimeoutError::Timeout) if start.elapsed() > longest => {
-                    STUCK.store(10, Ordering::Relaxed);
-                    let why = format!("still drawing after {longest:?}, with {} left and without {:?}", BUSY.lock().unwrap(), self.images.missing.lock().unwrap());
+                Err(RecvTimeoutError::Timeout) if last.1.elapsed() > longest || start.elapsed() > most => {
+                    STUCK.store(if super::software() { 30 } else { 10 }, Ordering::Relaxed);
+                    let why = format!("still drawing after {:.0?}, {:.0?} since anything new, with {} left and without {:?}", start.elapsed(), last.1.elapsed(), BUSY.lock().unwrap(), self.images.missing.lock().unwrap());
                     self.fail(&why);
                 }
                 // Woken to look again
