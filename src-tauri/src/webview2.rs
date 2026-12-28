@@ -180,7 +180,8 @@ pub fn add_child(window: &Window, builder: WebviewBuilder<tauri::DynRuntime>) ->
 
 /// Has `on_gone` hear when WebView2 itself ends under `webview`, which
 /// leaves it blank for good, and loads the page again where only its own
-/// process ended, crashed or killed, which leaves it blank till it does
+/// process ended, crashed or killed, which leaves it blank till it does.
+/// `on_gone` hears of that too where it soon ends again
 pub fn on_process_failed(webview: &Webview, on_gone: impl Fn() + Send + 'static) {
     let _ = webview.with_webview(move |platform| unsafe {
         let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
@@ -194,7 +195,7 @@ pub fn on_process_failed(webview: &Webview, on_gone: impl Fn() + Send + 'static)
             BROWSER.store(browser, Ordering::Relaxed);
         }
         // Not again within a while, as a page that ends as it loads would
-        // otherwise load over and over
+        // otherwise load over and over, which `on_gone` keeps count of
         let mut reloaded: Option<std::time::Instant> = None;
         let handler = ProcessFailedEventHandler::create(Box::new(move |sender, args| {
             let Some(args) = args else { return Ok(()) };
@@ -205,7 +206,8 @@ pub fn on_process_failed(webview: &Webview, on_gone: impl Fn() + Send + 'static)
                 on_gone();
             } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
                 if reloaded.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30)) {
-                    log::warn!("a tab's page process ended again, so it's left as it is");
+                    log::warn!("a tab's page process ended again");
+                    on_gone();
                     return Ok(());
                 }
                 log::warn!("a tab's page process ended, so it's loaded again");

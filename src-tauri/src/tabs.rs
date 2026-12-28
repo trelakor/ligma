@@ -1228,7 +1228,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         crate::webview2::add_tab_shortcuts(&webview);
         crate::webview2::allow_downloads(&webview);
         let gone_app = app.clone();
-        crate::webview2::on_process_failed(&webview, move || remake(&gone_app, id, "lost WebView2"));
+        crate::webview2::on_process_failed(&webview, move || remake(&gone_app, id, "lost WebView2 or its page"));
     }
     #[cfg(all(test, windows))]
     if let Some(page) = made_up {
