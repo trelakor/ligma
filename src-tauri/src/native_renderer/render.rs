@@ -1095,30 +1095,16 @@ const SPARE_PRESSED: usize = 4;
 /// heap just then, so it's asked again till it's done, unless `stopped`, and
 /// once more if little came of it. Whether it was
 pub fn give_back(stopped: impl Fn() -> bool) -> bool {
-    use windows::Win32::System::Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation};
-    // HEAP_OPTIMIZE_RESOURCES_INFORMATION: its version, then flags
-    let how = [1u32, 0];
-    let Ok(heap) = (unsafe { GetProcessHeap() }) else { return true };
     let mut little = false;
     for again in 0..GIVE_BACK_TIMES {
         if again > 0 {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(GIVE_BACK_AGAIN);
         }
         if stopped() {
             return false;
         }
-        #[cfg(test)]
-        {
-            use std::sync::atomic::Ordering::SeqCst;
-            ASKED.fetch_add(1, SeqCst);
-            if SKIPPED_IN_TEST.load(SeqCst) > 0 && SKIPPED_IN_TEST.fetch_sub(1, SeqCst) > 0 {
-                continue;
-            }
-        }
-        let (before, began) = (private(), Instant::now());
-        let _ = unsafe { HeapSetInformation(Some(heap), HeapOptimizeResources, Some(how.as_ptr().cast()), std::mem::size_of_val(&how)) };
-        // It says it's done either way
-        if began.elapsed() > SKIPPED {
+        let before = private();
+        if give_once().is_some() {
             if little || before.saturating_sub(private()) > GIVEN {
                 return true;
             }
@@ -1129,6 +1115,62 @@ pub fn give_back(stopped: impl Fn() -> bool) -> bool {
     little
 }
 
+/// Has Windows do so once, and how long nothing could be allocated for it.
+/// None if it was skipped
+fn give_once() -> Option<Duration> {
+    use windows::Win32::System::Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation};
+    #[cfg(test)]
+    {
+        use std::sync::atomic::Ordering::SeqCst;
+        ASKED.fetch_add(1, SeqCst);
+        if SKIPPED_IN_TEST.load(SeqCst) > 0 && SKIPPED_IN_TEST.fetch_sub(1, SeqCst) > 0 {
+            return None;
+        }
+    }
+    // HEAP_OPTIMIZE_RESOURCES_INFORMATION: its version, then flags
+    let how = [1u32, 0];
+    let heap = unsafe { GetProcessHeap() }.ok()?;
+    let began = Instant::now();
+    let _ = unsafe { HeapSetInformation(Some(heap), HeapOptimizeResources, Some(how.as_ptr().cast()), std::mem::size_of_val(&how)) };
+    // It says it's done either way
+    Some(began.elapsed()).filter(|took| *took > SKIPPED)
+}
+
+/// Lets go of `all` a part at a time, each given back before the next, as
+/// all of it at once held up whatever allocated just then for as long as it
+/// takes. All of what's left at once when something's `stopped` it
+fn let_go_in_parts<T>(mut all: Vec<T>, stopped: impl Fn() -> bool) {
+    let (mut part, mut skipped) = (FIRST_PART, 0);
+    while all.len() > part && !stopped() && skipped < GIVE_BACK_TIMES {
+        // One that was skipped is given back before more is let go of
+        if skipped == 0 {
+            all.truncate(all.len() - part);
+        } else {
+            std::thread::sleep(GIVE_BACK_AGAIN);
+        }
+        let took = give_once();
+        skipped = if took.is_none() { skipped + 1 } else { 0 };
+        #[cfg(test)]
+        LET_GO.lock().unwrap().push((part, took));
+        match took {
+            Some(took) if took > PART_MOST => part = (part / 2).max(FIRST_PART / 4),
+            Some(took) if took < PART_MOST / 4 => part *= 2,
+            _ => {}
+        }
+    }
+}
+
+/// How many of those let go of are first, and about how long giving one part
+/// back may take
+const FIRST_PART: usize = 64;
+const PART_MOST: Duration = Duration::from_millis(1);
+
+/// How many each part let go of had, and how long giving it back took
+#[cfg(test)]
+pub static LET_GO: std::sync::Mutex<Vec<(usize, Option<Duration>)>> = std::sync::Mutex::new(Vec::new());
+
+/// How often it's asked again where it was skipped, and how many times
+const GIVE_BACK_AGAIN: Duration = Duration::from_millis(20);
 const GIVE_BACK_TIMES: usize = 200;
 
 /// What's as good as all that was free
@@ -1144,6 +1186,10 @@ static STIRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// What's free of the heap wasn't given back, as something stirred
 static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn stirs() -> u64 {
+    STIRS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Something's about to be drawn, which nothing's to hold up
 pub fn stir() {
     STIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1151,15 +1197,13 @@ pub fn stir() {
 
 /// `give_back` on a thread of its own, which NVIDIA's driver gives Windows
 /// back what its own heap has had free for a second as it ends, and else not
-/// at rest
-fn give_heaps_back() {
+/// at rest. Not if something's stirred `since`
+fn give_heaps_back(since: u64) {
     #[cfg(test)]
     GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     // As nothing drawn waits for it either
     #[cfg(test)]
     super::clocks::THREADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let stirs = || STIRS.load(std::sync::atomic::Ordering::Relaxed);
-    let since = stirs();
     let _ = std::thread::Builder::new().name("ligma heaps".into()).spawn(move || {
         #[cfg(test)]
         super::clocks::THREADS_BEGUN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3429,14 +3473,14 @@ impl Painter {
             // what the process takes doesn't tell, as the driver keeps more
             if !self.unfinished && self.moved.elapsed().min(self.came.elapsed()).min(self.heaps_seen.0.elapsed()) > FREE_AFTER {
                 let (seen, stirred) = self.heaps_seen;
-                let stirs = STIRS.load(std::sync::atomic::Ordering::Relaxed);
+                let stirs = stirs();
                 let stopped = STOPPED.swap(false, std::sync::atomic::Ordering::Relaxed);
                 let give = stopped || seen < self.moved.max(self.came).max(self.drawn) || stirs != stirred;
                 if give {
                     // Not started from here, which an edit would wait on
                     #[cfg(test)]
                     GIVING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    super::pool::later(give_heaps_back);
+                    super::pool::later(move || give_heaps_back(stirs));
                 }
                 self.heaps_seen = (Instant::now(), stirs);
             }
@@ -8958,14 +9002,15 @@ impl Painter {
         self.release();
         #[cfg(test)]
         GIVING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let since = stirs();
         super::pool::later(move || {
-            drop(fragments);
+            let_go_in_parts(fragments.into_values().collect(), || stirs() != since);
             super::vello::pack_simple();
-            give_heaps_back();
+            give_heaps_back(since);
         });
         self.spare.retain(|tex| Arc::strong_count(tex) > 1);
         self.asleep = true;
-        self.heaps_seen = (Instant::now(), STIRS.load(std::sync::atomic::Ordering::Relaxed));
+        self.heaps_seen = (Instant::now(), stirs());
     }
 
     /// Gives back the GPU memory an offscreen render took, whole views drawn

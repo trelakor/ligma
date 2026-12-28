@@ -1980,6 +1980,30 @@ fn heap_given_back_edited() {
     });
 }
 
+/// What's drawn for views gone by is let go of asleep a part at a time, with
+/// the heap given back between, as whatever's allocated meanwhile waits for
+/// all there is to give back
+#[test]
+fn heap_given_back_in_parts() {
+    let test = "memory::heap_given_back_in_parts";
+    let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
+    open("scenes/dense", true, |open| {
+        let stage = open.start(look);
+        stage.still();
+        let kept = left(stage, "fragments");
+        super::super::LET_GO.lock().unwrap().clear();
+        stage.sleep();
+        let since = Instant::now();
+        while super::super::GIVING.load(Ordering::SeqCst) > 0 && since.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let parts = super::super::LET_GO.lock().unwrap().clone();
+        println!("{test}: {kept} drawn let go of in {} parts, {parts:.1?}", parts.len() + 1);
+        assert!(kept > 256, "{test}: only {kept} drawn");
+        assert!(parts.first().is_some_and(|(first, _)| *first <= 64) && parts.len() > 2, "{test}: {kept} drawn were let go of in parts of {parts:?}");
+    });
+}
+
 /// It's no longer asked for once something stirs, as nothing's allocated
 /// while it's given back, which a frame drawn just then would wait for, and
 /// asked for again at the next rest
