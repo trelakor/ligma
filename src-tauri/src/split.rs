@@ -562,22 +562,23 @@ fn regions(size: (f64, f64), geometry: Option<Geometry>, zoom: f64, ratio: f64, 
 
 /// Regions last applied, by tab, so an unchanged one isn't set again: that
 /// repaints the page
-static APPLIED: Mutex<Option<HashMap<u32, Option<Region>>>> = Mutex::new(None);
+static APPLIED: Mutex<Option<HashMap<u32, Region>>> = Mutex::new(None);
 
 /// Clips tab `id`'s `webview` to `region`, or unclips it. On Windows and
-/// Linux with its rounded corners; on macOS square
-fn clip(id: u32, webview: &Webview, region: Option<Region>) {
-    {
-        let mut applied = APPLIED.lock().unwrap();
-        let applied = applied.get_or_insert_with(HashMap::new);
-        if applied.get(&id) == Some(&region) || (region.is_none() && !applied.contains_key(&id)) {
-            return;
-        }
-        match &region {
-            Some(_) => applied.insert(id, region.clone()),
-            None => applied.remove(&id),
-        };
+/// Linux with its rounded corners; on macOS square. Only if it's `still` to
+/// be, asked with the regions held, as the split may be ended meanwhile,
+/// which unclips it
+fn clip(id: u32, webview: &Webview, region: Option<Region>, still: impl Fn() -> bool) {
+    // Held till it's asked for, so two threads' come in the order they're kept
+    let mut applied = APPLIED.lock().unwrap();
+    let applied = applied.get_or_insert_with(HashMap::new);
+    if applied.get(&id) == region.as_ref() || !still() {
+        return;
     }
+    match &region {
+        Some(region) => applied.insert(id, region.clone()),
+        None => applied.remove(&id),
+    };
     #[cfg(windows)]
     {
         let factor = webview.window().scale_factor().unwrap_or(1.0);
@@ -594,31 +595,33 @@ fn clip(id: u32, webview: &Webview, region: Option<Region>) {
 static PLACED: Mutex<Option<HashMap<u32, Rect>>> = Mutex::new(None);
 
 /// Places tab `id`'s webview in `half` of where tabs go, or back over all
-/// of it
-fn place(id: u32, webview: &Webview, half: Option<Rect>) {
+/// of it, if it's `still` to be (see `clip`)
+fn place(id: u32, webview: &Webview, half: Option<Rect>, still: impl Fn() -> bool) {
     {
         let mut placed = PLACED.lock().unwrap();
         let placed = placed.get_or_insert_with(HashMap::new);
-        if placed.get(&id) == half.as_ref() || (half.is_none() && !placed.contains_key(&id)) {
+        if placed.get(&id) == half.as_ref() || !still() {
             return;
         }
         match half {
             Some(half) => placed.insert(id, half),
             None => placed.remove(&id),
         };
+        let app = webview.app_handle();
+        let _ = match half {
+            Some([l, t, r, b]) => webview.set_bounds(tauri::Rect {
+                position: LogicalPosition::new(l, crate::tabs::bar_height(app) + t).into(),
+                size: LogicalSize::new(r - l, b - t).into(),
+            }),
+            // As large as the window is by then, see `tabs::layout`
+            None => {
+                let webview = webview.clone();
+                app.run_on_main_thread(move || {
+                    let _ = crate::tabs::tab_bounds(webview.app_handle(), &webview.window()).and_then(|bounds| webview.set_bounds(bounds));
+                })
+            }
+        };
     }
-    let app = webview.app_handle();
-    let bounds = match half {
-        Some([l, t, r, b]) => tauri::Rect {
-            position: LogicalPosition::new(l, crate::tabs::bar_height(app) + t).into(),
-            size: LogicalSize::new(r - l, b - t).into(),
-        },
-        None => match crate::tabs::tab_bounds(app, &webview.window()) {
-            Ok(bounds) => bounds,
-            Err(_) => return,
-        },
-    };
-    let _ = webview.set_bounds(bounds);
     crate::native_renderer::tabs_placed();
 }
 
@@ -631,8 +634,8 @@ pub fn forget_placed() {
 /// Unclips tab `id`, which left a split, and stops treating its page as
 /// the other half
 pub fn unclip(id: u32, webview: &Webview) {
-    clip(id, webview, None);
-    place(id, webview, None);
+    clip(id, webview, None, || true);
+    place(id, webview, None, || true);
     let _ = webview.eval("window.__ligmaSplit?.(false)");
 }
 
@@ -651,8 +654,10 @@ pub fn layout(app: &AppHandle, focused: u32, other: u32, other_first: bool, rati
         layout_whole(app, (focused, &focused_view), (other, &other_view), other_first, ratio);
         return;
     }
-    place(focused, &focused_view, None);
-    place(other, &other_view, None);
+    let handle = app.clone();
+    let still = move || crate::tabs::is_split(&handle, focused, other, uniform);
+    place(focused, &focused_view, None, &still);
+    place(other, &other_view, None, &still);
     let zoom = crate::tabs::scale(app);
     let _ = focused_view.clone().eval_with_callback(GEOMETRY_JS, move |json| {
         let geometry = serde_json::from_str::<Option<Geometry>>(&json).ok().flatten();
@@ -661,10 +666,14 @@ pub fn layout(app: &AppHandle, focused: u32, other: u32, other_first: bool, rati
         };
         let factor = focused_view.window().scale_factor().unwrap_or(1.0);
         let size = size.to_logical::<f64>(factor);
+        // Ended, or its other half focused, while the page was asked
+        if !still() {
+            return;
+        }
         let other_half = if other_first { 0 } else { 1 };
         let (mine, theirs, gap, canvas) = regions((size.width, size.height), geometry, zoom, ratio, other_half);
-        clip(focused, &focused_view, Some(mine));
-        clip(other, &other_view, Some(theirs));
+        clip(focused, &focused_view, Some(mine), &still);
+        clip(other, &other_view, Some(theirs), &still);
         // Each page's half and the other's, in its CSS pixels: the same for
         // both, as both fill where tabs go
         let (both, _) = halves(canvas, ratio, GAP * zoom);
@@ -695,9 +704,10 @@ fn layout_whole(app: &AppHandle, focused: (u32, &Webview), other: (u32, &Webview
     let area = [0.0, 0.0, size.width, size.height];
     let (both, gap) = halves(area, ratio, GAP * crate::tabs::scale(app));
     let other_half = if other_first { 0 } else { 1 };
+    let still = || crate::tabs::is_split(app, focused.0, other.0, false);
     for ((id, webview), half, is_other) in [(focused, both[1 - other_half], false), (other, both[other_half], true)] {
-        clip(id, webview, None);
-        place(id, webview, Some(half));
+        clip(id, webview, None, &still);
+        place(id, webview, Some(half), &still);
         if let Some(halves) = HALVES.lock().unwrap().as_mut() {
             halves.remove(&id);
         }

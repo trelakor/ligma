@@ -1648,6 +1648,14 @@ pub fn in_split(app: &AppHandle, webview_label: &str) -> bool {
     split_tabs(app).into_iter().any(|id| label(id) == webview_label)
 }
 
+/// Whether tab `focused` is its window's active tab, split with `other`, both
+/// under one set of panels or not
+pub fn is_split(app: &AppHandle, focused: u32, other: u32, uniform: bool) -> bool {
+    let state = app.state::<Tabs>().inner().0.lock().unwrap();
+    let pair = |(window, pair): (&String, &[u32; 2])| state.actives.get(window) == Some(&focused) && pair.contains(&focused) && pair.contains(&other);
+    state.uniform_split == uniform && state.splits.iter().any(pair)
+}
+
 /// Whether the tab whose webview is `webview_label` is its window's active
 /// tab, in whichever window
 #[cfg_attr(not(windows), allow(dead_code))]
