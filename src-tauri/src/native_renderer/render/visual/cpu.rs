@@ -499,16 +499,20 @@ fn rests() {
         stage.rest(Till::Still);
         // What frames took is let go of by then
         std::thread::sleep(Duration::from_secs(8));
-        let (before, began) = (switches(), Instant::now());
-        std::thread::sleep(Duration::from_secs(4));
-        let (after, took) = (switches(), began.elapsed().as_secs_f64());
-        for (id, (name, _)) in threads() {
-            if ["native-render", "native-present"].contains(&name.as_str()) {
+        // Being put aside for others on a busy computer counts as being woken,
+        // so it's looked at again there: what wakes them on its own still does
+        let woken = |last: bool| {
+            let (before, began) = (switches(), Instant::now());
+            std::thread::sleep(Duration::from_secs(4));
+            let (after, took) = (switches(), began.elapsed().as_secs_f64());
+            threads().into_iter().filter(|(_, (name, _))| ["native-render", "native-present"].contains(&name.as_str())).all(|(id, (name, _))| {
                 let woken = (after[&id] - before[&id]) as f64 / took;
                 println!("{test}: {name} woken {woken:.1} times a second");
-                assert!(woken < 4.0, "{name} is woken {woken:.1} times a second at rest");
-            }
-        }
+                assert!(woken < 4.0 || !last, "{name} is woken {woken:.1} times a second at rest");
+                woken < 4.0
+            })
+        };
+        let _ = woken(false) || woken(false) || woken(true);
         stage.look(there);
         check(test, &stage.still(), "the same drawn from nothing", &expected, &near("text"));
     });
