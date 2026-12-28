@@ -2940,7 +2940,13 @@ fn decode(bytes: &[u8], width: f64) -> Result<(image::RgbaImage, (u32, u32), u32
             let gray = matches!(info.pixel_format, jpeg_decoder::PixelFormat::L8);
             if halved > 0 && (gray || matches!(info.pixel_format, jpeg_decoder::PixelFormat::RGB24)) {
                 let at = |size: u32| size.div_ceil(1 << halved).min(u16::MAX as u32) as u16;
-                if let Ok((w, h)) = decoder.scale(at(original.0), at(original.1)) {
+                // By its longer side alone, as it takes the smallest scale
+                // that's enough for either, an eighth for one of 2 by 1000
+                let asked = match original.0 >= original.1 {
+                    true => (at(original.0), u16::MAX),
+                    false => (u16::MAX, at(original.1)),
+                };
+                if let Ok((w, h)) = decoder.scale(asked.0, asked.1) {
                     let pixels = decoder.decode().map_err(|error| error.to_string())?;
                     // Without the column and row it has of less than a whole
                     // pixel, which halving leaves out
@@ -4179,10 +4185,10 @@ mod small_copies {
     /// of any other size is turned down as asked for before the last
     #[test]
     fn as_big_as_asked_for() {
-        for (w, h) in [(1023, 701), (1250, 833), (701, 1366), (2000, 1500)] {
+        for (w, h) in [(1023, 701), (1250, 833), (701, 1366), (2000, 1500), (2, 1000), (1200, 3), (1, 700)] {
             let mut jpeg = Vec::new();
             image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&image::RgbImage::from_fn(w, h, |x, y| image::Rgb([x as u8, y as u8, 90]))).unwrap();
-            for width in [2000.0, 600.0, 300.0, 150.0, 70.0, 20.0] {
+            for width in [1.0, 0.5, 0.25, 0.12, 0.06, 0.02].map(|by| w as f64 * by) {
                 let (img, _) = ready(&jpeg, width, None).unwrap();
                 assert_eq!(img.image.width().max(img.image.height()) as u32, fitted((w, h), width), "{w} by {h} had {width} wide");
             }
