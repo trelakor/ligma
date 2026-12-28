@@ -172,6 +172,21 @@ fn pitch(wide: usize) -> usize {
 
 unsafe impl Send for Copier {}
 
+/// What fails of the next copy sent: 1 telling when it's done, 2 being woken
+/// as it is, and 3 the first as the GPU's lost
+#[cfg(test)]
+static FAIL_SEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `result`, failed where a test has it `step` fail
+fn tried(step: u8, result: impl FnOnce() -> windows::core::Result<()>) -> windows::core::Result<()> {
+    #[cfg(test)]
+    if FAIL_SEND.compare_exchange(step, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).is_ok() {
+        return Err(windows::Win32::Foundation::E_OUTOFMEMORY.into());
+    }
+    let _ = step;
+    result()
+}
+
 /// Does what's asked till there's no one left to ask, or it's to stop. Those
 /// waiting for what it hasn't done by then learn it as their jobs are dropped
 fn work(mut copier: Copier, asked: Receiver<Ask>) {
@@ -213,6 +228,35 @@ impl Drop for Copier {
     fn drop(&mut self) {
         let _ = unsafe { CloseHandle(self.done) };
     }
+}
+
+/// An image copied where `fails` of that does, see `FAIL_SEND`: whether it's
+/// as it was, or none, and how many of it and the buffer it went through were
+/// let go of after
+#[cfg(test)]
+pub fn copied_in_test(device: &ID3D12Device, fails: u8) -> (Option<bool>, usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
+    static GONE: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "system" fn gone(_: *mut std::ffi::c_void) {
+        GONE.fetch_add(1, SeqCst);
+    }
+    let (wide, high) = (700, 300);
+    let pixels: Vec<u8> = (0..wide * high * 4).map(|at| (at % 251) as u8).collect();
+    let mut copier = Copier::new(device).unwrap();
+    let texture = copier.texture((wide, high), 1).unwrap().0;
+    let through = copier.through(D3D12_HEAP_TYPE_UPLOAD).unwrap().buffer;
+    for held in [&texture, &through] {
+        unsafe { held.cast::<ID3DDestructionNotifier>().unwrap().RegisterDestructionCallback(Some(gone), std::ptr::null()) }.unwrap();
+    }
+    drop(through);
+    GONE.store(0, SeqCst);
+    FAIL_SEND.store(fails, SeqCst);
+    let copied = copier.fill(&texture, false, &[Part { bytes: &pixels, row: wide * 4, wide, level: 0, from: 0 }]);
+    assert_eq!(FAIL_SEND.load(SeqCst), 0, "{fails} never failed");
+    let same = copied.is_ok().then(|| copier.read(&texture).unwrap() == pixels);
+    drop((copier, texture));
+    (same, GONE.load(SeqCst))
 }
 
 impl Uploads {
@@ -547,7 +591,7 @@ impl Copier {
                     let at = used.next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as usize);
                     let rows = (THROUGH.saturating_sub(at) / pitch).min(high - y);
                     if rows == 0 {
-                        self.send(&engine)?;
+                        self.send(&engine, texture)?;
                         engine = self.engine()?;
                         used = 0;
                         continue;
@@ -566,7 +610,7 @@ impl Copier {
                     y += rows;
                 }
             }
-            self.send(&engine)
+            self.send(&engine, texture)
         }
     }
 
@@ -590,7 +634,7 @@ impl Copier {
                 };
                 let band = D3D12_BOX { left: 0, top: y as u32, front: 0, right: wide as u32, bottom: (y + rows) as u32, back: 1 };
                 engine.list.CopyTextureRegion(&through.rows(0, wide, rows), 0, 0, 0, &from, Some(&band));
-                self.send(&engine)?;
+                self.send(&engine, texture)?;
                 for row in 0..rows {
                     pixels.extend_from_slice(std::slice::from_raw_parts(through.at.add(row * pitch), wide * 4));
                 }
@@ -616,16 +660,37 @@ impl Copier {
         Ok(self.through[down as usize].insert(Through { buffer, at: at as *mut u8 }).clone())
     }
 
-    /// Has the GPU do what's recorded, and waits for it
-    unsafe fn send(&mut self, engine: &Engine) -> windows::core::Result<()> {
+    /// Has the GPU do what's recorded, which `texture` is copied by, and waits
+    /// for it
+    unsafe fn send(&mut self, engine: &Engine, texture: &ID3D12Resource) -> windows::core::Result<()> {
         engine.list.Close()?;
         engine.queue.ExecuteCommandLists(&[Some(engine.list.cast::<ID3D12CommandList>()?)]);
         self.sent += 1;
         self.sent_at = Instant::now();
-        engine.queue.Signal(&self.fence, self.sent)?;
+        #[cfg(test)]
+        if FAIL_SEND.load(std::sync::atomic::Ordering::SeqCst) == 3 {
+            // Windows' own renderer crashes if it goes as it copies
+            std::thread::sleep(Duration::from_millis(100));
+            self.device.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Device5>()?.RemoveDevice();
+            FAIL_SEND.store(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Err(error) = tried(1, || engine.queue.Signal(&self.fence, self.sent)) {
+            // There's no telling when the GPU's done with these, so they're
+            // never let go of. One that's gone is, and has to be let go of
+            if self.device.GetDeviceRemovedReason().is_ok() {
+                std::mem::forget((engine.clone(), self.through.clone(), texture.clone()));
+            }
+            self.rest();
+            return Err(error);
+        }
         if self.fence.GetCompletedValue() < self.sent {
-            self.fence.SetEventOnCompletion(self.sent, self.done)?;
-            WaitForSingleObject(self.done, INFINITE);
+            if tried(2, || self.fence.SetEventOnCompletion(self.sent, self.done)).is_ok() {
+                WaitForSingleObject(self.done, INFINITE);
+            }
+            // Out of memory to be woken with, it's looked for
+            while self.fence.GetCompletedValue() < self.sent {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         Ok(())
     }

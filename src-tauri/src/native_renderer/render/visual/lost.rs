@@ -15,6 +15,7 @@ use super::super::super::clocks::{driver, Clocks, SleepMode};
 use super::super::super::committed::LOSE;
 use super::super::super::present::Device;
 use super::super::super::spares::{is_elsewhere, spare, BUFFER};
+use super::super::super::uploads::copied_in_test;
 use super::super::super::validation::EXPECTED;
 use super::super::super::vello::FAIL_START;
 use super::super::{Gpu, FAIL_VELLO, LOSE_VELLO, STOP_VELLO};
@@ -124,6 +125,21 @@ fn removed() {
     println!("lost::removed: handles and threads at rest: {held:?}");
     let grew = held[held.len() - 1].0.saturating_sub(held[1].0);
     assert!(grew < 60, "lost::removed: {grew} handles left behind: {held:?}");
+}
+
+/// What the GPU may still be copying is kept for good where it can't be told
+/// when it's done, but on one that's gone, which can't be opened again till
+/// all of it is let go of. Where only being woken for it fails it's waited for
+#[test]
+fn kept_while_copied() {
+    super::close();
+    let device = Device::open().unwrap().device;
+    assert_eq!(copied_in_test(&device, 0), (Some(true), 2));
+    assert_eq!(copied_in_test(&device, 2), (Some(true), 2), "not waited for");
+    assert_eq!(copied_in_test(&device, 1), (None, 0), "let go of as it may still be copied");
+    *EXPECTED.lock().unwrap() = Some(Vec::new());
+    assert_eq!(copied_in_test(&device, 3), (None, 2), "kept on a GPU that's gone");
+    EXPECTED.lock().unwrap().take();
 }
 
 /// Skia uses what it makes without asking whether it was, so on a GPU that's
