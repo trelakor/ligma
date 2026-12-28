@@ -221,10 +221,18 @@ const made = await watch(4000, (now) => now.ids.join() !== before.ids.join() && 
 await t.wait(500);
 const after = state();
 const keptBeside = !theirs.removed;
+// Something else done after, undone by itself
+sentinel.name = "step after";
+figma.commitUndo();
+await t.wait(500);
+undo.call(figma);
+touch();
+await t.wait(1600);
+const alike = state();
 undo.call(figma);
 touch();
 const undone = await watch(3500);
-return { on, first, beside, before, after, made, undone, last: state(), keptBeside, undos: counted ? undos : null };
+return { on, first, beside, before, after, alike, made, undone, last: state(), keptBeside, undos: counted ? undos : null };
 """
 
 # What a tab closed with a new Long Shadow open leaves, put back as the tab's
@@ -358,6 +366,7 @@ try:
     elif r:
         old, new = r["before"]["ids"], r["after"]["ids"]
         told("a layer put beside a shadow", r["beside"]["theirs"] and r["beside"]["step"] == "step 9" and r["beside"]["ids"] == r["first"], short(r["beside"]))
+        told("what's done after it undone by itself", r["alike"] == r["after"], f"{short(r['after'])} to {short(r['alike'])}")
         told("a shadow made again", bool(new) and not set(new) & set(old) and r["after"]["step"] == "step 9" and r["keptBeside"], f"{short(old)} to {short(new)}, {short(r['made'])}")
         told("undone once", r["last"]["width"] == 60 and r["last"]["step"] == "step 9" and len(r["last"]["ids"]) == len(old), f"{short(r['undone'])}, undone by Ligma {'?' if r['undos'] is None else r['undos']} times")
     r = run("what a closed tab left", LEFT)
