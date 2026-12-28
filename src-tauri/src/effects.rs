@@ -10606,7 +10606,7 @@ const PAGE_JS: &str = r##"(() => {
         go.textContent = `Placing ${done} of ${all}…`;
       },
     };
-    current.keys = panelKeys(root, () => filling === current, () => closeFill(current, false), () => applyFill(current));
+    current.keys = panelKeys(root, () => filling === current, () => closeFill(current, false), () => go.click());
     addEventListener("keydown", current.keys, true);
     go.focus();
   };
@@ -11878,7 +11878,7 @@ const PAGE_JS: &str = r##"(() => {
     current.root = root;
     current.panel = { close: () => closes.forEach((fn) => fn()), show };
     show();
-    current.keys = panelKeys(root, () => vectoring === current, () => closeVector(current, false), () => !current.busy && applyVector(current));
+    current.keys = panelKeys(root, () => vectoring === current, () => closeVector(current, false), () => go.click());
     addEventListener("keydown", current.keys, true);
     go.focus();
   };

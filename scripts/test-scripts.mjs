@@ -1613,6 +1613,19 @@ const FILE_CHECKS = async () => {
     await apply();
     is([path.removed, path.visible, path.parent === page], [false, true, true], "Scatter Brush");
   });
+  await check("Enter doesn't update an effect Update can't, as with the layers it's made of gone", async () => {
+    for (const [id, name, role] of [["scatterBrush", "Scatter Brush", "made"], ["shapeFill", "Shape Fill", "fill-copy"]]) {
+      const { group, layers } = effect(id, name, { seeds: id === "shapeFill" ? [{ id: "9:9", weight: 1 }] : ["9:9"] }, [role, "source"]);
+      figma.currentPage.selection = [group];
+      await press(`Edit ${name}`);
+      const cancel = await button((each) => each.textContent === "Cancel", "Cancel");
+      cancel.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      await wait(100);
+      is(layers[0].removed, false, name);
+      cancel.click();
+      is([layers[0].visible, group.children.length], [true, 2], `${name} cancelled`);
+    }
+  });
   return checks;
 };
 const fileChecks = async () => {
