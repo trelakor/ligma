@@ -1561,6 +1561,17 @@ impl Tree {
                 let reach = finite(node.radius) * space.scale_x().hypot(space.skew_y());
                 info.bounds = children_bounds().map(|bounds| bounds.with_outset((reach, reach)));
             }
+            Op::Glass => {
+                // What's under it is bent out of where it is, all over it
+                let look = GlassLook::of(&node);
+                let space = Drawer::effect_space(&node);
+                let stretch = space.scale_x().hypot(space.skew_y()).max(space.skew_x().hypot(space.scale_y()));
+                let reach = look.distance * look.intensity.abs().max(1.0) * (1.0 + look.dispersion) * stretch;
+                let over = space.map_rect(Rect::from_wh(2.0 * look.half_size[0], 2.0 * look.half_size[1])).0;
+                let under = children_bounds();
+                info.bounds = union(under, intersect(under.map(|bounds| bounds.with_outset((reach, reach))), Some(over)));
+                info.blends = below.iter().any(|info| info.blends);
+            }
             // A plane's drawn alone, so what blends in it reaches no
             // further, and it's put down with its own blend mode
             Op::SpatialPlane => {
@@ -1601,6 +1612,7 @@ impl Tree {
             Op::Mask if node.mask_op == Some(MaskOpType::KnockoutShadow) => of(node.color_node).and_then(|color| color.reach),
             Op::Mask if node.mask_op != Some(MaskOpType::InnerShadow) => intersect(info.bounds, of(node.color_node).and_then(|color| color.reach)),
             Op::Mask | Op::CustomEffect | Op::CustomEffectFill | Op::Grain | Op::SpatialTransform | Op::SpatialComposition => info.bounds,
+            Op::Glass => children_reach().and(info.bounds),
             _ => intersect(info.bounds, children_reach()),
         };
         // Blending that reaches past what's under this goes on past it
