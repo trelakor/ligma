@@ -3075,27 +3075,6 @@ impl Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
-
-    const SCRATCH: &str =
-        r"target\native-captures";
-
-    fn capture(rel: &str) -> Option<Vec<u8>> {
-        let path = format!(r"{SCRATCH}\{rel}");
-        let bytes = std::fs::read(&path).ok();
-        if bytes.is_none() {
-            eprintln!("skipping, {path} is missing");
-        }
-        bytes
-    }
-
-    fn json(rel: &str) -> Option<serde_json::Value> {
-        serde_json::from_slice(&capture(rel)?).ok()
-    }
-
-    fn ids(v: &serde_json::Value) -> Vec<u32> {
-        v.as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect()).unwrap_or_default()
-    }
 
     #[test]
     fn halves_of_a_level_go_down() {
@@ -3167,27 +3146,28 @@ mod tests {
 
     #[test]
     fn errors_leave_the_forest_as_it_was() {
-        let Some(bytes) = capture(r"rt\f0_forest.bin") else { return };
+        // Resources { resources: [{ node: { nodeId 5, op GROUP, childIndices [] } }, { node: { nodeId 6, op GROUP, childIndex 5 } }] }
+        let bytes = [2, 2, 2, 56, 5, 1, 1, 2, 0, 0, 0, 2, 56, 6, 1, 1, 3, 5, 0, 0, 0];
         let schema = Schema::bundled();
         let mut forest = Forest::new();
         forest.apply(&bytes, 0, &[], schema).unwrap();
         // The same full scene again as an incremental frame reuses resident ids
         assert!(forest.apply(&bytes, 1, &[], schema).unwrap_err().contains("reuses"));
-        assert_eq!(forest.nodes.len(), 23693);
+        assert_eq!(forest.nodes.len(), 2);
         // Trailing bytes
         let mut long = bytes[..].to_vec();
         long.push(0);
         assert!(forest.apply(&long, 0, &[], schema).unwrap_err().contains("left over"));
-        assert_eq!(forest.nodes.len(), 23693);
+        assert_eq!(forest.nodes.len(), 2);
         // An external reference to a node that isn't resident
         let mut empty = Forest::new();
         assert!(empty.apply(&[2, 1, 2, 0x38, 0xdf, 0xf7, 3, 0x3a, 1, 0, 0, 0], 1, &[], schema).is_err());
         // Truncated data
         assert!(Forest::new().apply(&bytes[..bytes.len() / 2], 0, &[], schema).is_err());
         // A path stub the cache doesn't have
-        if let Some(r129) = capture(r"rtspec\cap2\r129_forest.bin") {
-            assert!(Forest::new().apply(&r129, 1, &[], schema).unwrap_err().contains("cached"));
-        }
+        // Resources { paths: [{ contentHash 9 }] }
+        assert!(forest.apply(&[1, 1, 4, 9, 0, 0], 1, &[], schema).unwrap_err().contains("cached"));
+        assert_eq!(forest.nodes.len(), 2);
     }
 
     /// Binary Kiwi schema writer, to build schemas a future Figma might ship
