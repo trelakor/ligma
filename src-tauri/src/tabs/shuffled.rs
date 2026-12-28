@@ -1164,7 +1164,10 @@ macro_rules! once {
     )*};
 }
 
-once! {}
+once! {
+    /// The tab bar was made again under the tabs
+    bar_back_in_place: "webview2";
+}
 
 #[test]
 #[ignore = "goes on for a minute or as long as it's told to"]

@@ -1018,7 +1018,9 @@ fn remake_bar(app: &AppHandle, label: &str) {
         let mut wait = Duration::from_millis(500);
         while let Some(window) = app.get_window(&label) {
             close_webview(&app, &label);
-            let made = tab_bounds(&app, &window).and_then(|bounds| {
+            let made = content_size(&app, &window).and_then(|size| {
+                // `fit_tab_bar` has it as high as it's to be
+                let bounds = tauri::Rect { position: LogicalPosition::new(0.0, 0.0).into(), size: size.into() };
                 let bar = WebviewBuilder::new(&label, WebviewUrl::App("index.html".into())).bounds(bounds);
                 let bar = crate::webview2::add_child(&window, bar)?;
                 // Under the tabs, as the one made with the window is
