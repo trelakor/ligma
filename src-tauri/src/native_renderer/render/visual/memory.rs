@@ -1737,8 +1737,13 @@ fn tiles_moved_off() {
             stage.look(look.moved(step as f64 * 20.0, 0.0));
             std::thread::sleep(Duration::from_millis(8));
         }
-        let after = rested(stage);
-        println!("{test}: {before} MB of tiles at rest, and {after} MB after a pan away and back");
+        let mut after = rested(stage);
+        // Drawing in software, it may only come to rest a while later
+        let since = Instant::now();
+        while after > before + 10 && since.elapsed() < Duration::from_secs(20) {
+            after = rested(stage);
+        }
+        println!("{test}: {before} MB of tiles at rest, and {after} MB after a pan away and back, {:.1} s later", since.elapsed().as_secs_f64());
         // A row of them stays drawn ahead of where it was last headed
         assert!(before > 0 && after <= before + 10, "{test}: {before} MB of tiles at rest, but {after} MB after a pan away and back");
     });

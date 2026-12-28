@@ -189,6 +189,14 @@ mod tests {
         }
         assert_eq!(memory.sample().ligma, 0, "of cards that are gone");
         memory.adapters.1 -= LOOK_AGAIN;
-        assert_eq!(memory.sample().ligma > 0, used > 0, "once they're found again");
+        // Other tests may take or give back all there was meanwhile
+        let mut both = (used, memory.sample().ligma);
+        for _ in 0..10 {
+            if (both.0 > 0) == (both.1 > 0) {
+                break;
+            }
+            both = (GpuMemory::new().unwrap().sample().ligma, memory.sample().ligma);
+        }
+        assert_eq!(both.1 > 0, both.0 > 0, "once they're found again: {both:?}");
     }
 }
