@@ -396,6 +396,22 @@ await check("an image's file isn't kept while Figma waits to be told it's come",
   is([early, held], [0, 0], "told as the view moved, and files held");
   is(told, 20 * 9, "told once it's still");
 });
+await check("nor is Figma told between the frames of a move that each hold the page up", async () => {
+  const io = hook.imageIo({ decodeImage: () => wait(5).then(() => ({ bitmap: new ImageBitmap(), width: 9, height: 9 })) });
+  let told = 0;
+  for (let i = 0; i < 5; i++) {
+    send(frame());
+    taken();
+    io.decodeImage(new Uint8Array(9), "image/png", 0, 0, true, false).then(() => told++);
+    await wait(20);
+    for (const until = performance.now() + 250; performance.now() < until; );
+    // What's due by now goes before the next frame
+    await wait(10);
+  }
+  is(told, 0, "told as the view moved");
+  await wait(400);
+  is(told, 5, "told once it's still");
+});
 await check("layout guides are found without making all of a wide frame's layers at once", async () => {
   const layer = (id, type, children = [], more = {}) => {
     scene.set(id, { type, reversedChildrenGuids: children.toReversed() });

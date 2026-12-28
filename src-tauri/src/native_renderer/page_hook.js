@@ -847,6 +847,14 @@ onmessage = async (event) => {
     const STILL = 150;
     const EVERY = 200;
     const AT_LAST = 30000;
+    // Looked at this often meanwhile: later than that by as long again, the
+    // page was held up, and if that's a frame of the move, as on a slow
+    // computer, what moves the view next is yet to be handled. Told then,
+    // Figma would go over all of its file for the next frame, held up again
+    const BEAT = 50;
+    const LATELY = 1000;
+    let due = 0;
+    let heldUp = -Infinity;
     let at = [];
     let moved = -Infinity;
     let last = -Infinity;
@@ -855,8 +863,12 @@ onmessage = async (event) => {
     const tell = () => {
       timer = 0;
       const now = performance.now();
-      const wait = Math.min(Math.max(moved + STILL, last + EVERY), (waiting[0]?.since ?? now) + AT_LAST) - now;
-      if (wait > 0 && !hook.toWorker) return void (timer = setTimeout(tell, wait));
+      if (now - due > BEAT && due - moved < STILL + BEAT) heldUp = now;
+      const wait = Math.min(Math.max(Math.max(moved, heldUp) + STILL, last + EVERY), (waiting[0]?.since ?? now) + AT_LAST) - now;
+      if (wait > 0 && !hook.toWorker) {
+        due = now + Math.min(wait, BEAT);
+        return void (timer = setTimeout(tell, due - now));
+      }
       last = now;
       for (const { resolve } of waiting.splice(0)) resolve();
     };
@@ -866,8 +878,13 @@ onmessage = async (event) => {
     // Resolves once Figma may be told
     hook.still = () =>
       new Promise((resolve) => {
-        waiting.push({ resolve, since: performance.now() });
-        if (!timer) tell();
+        const now = performance.now();
+        waiting.push({ resolve, since: now });
+        if (timer) return;
+        // Whether it was held up since the view moved isn't known
+        if (now - moved < LATELY) heldUp = Math.max(heldUp, now + BEAT - STILL);
+        due = now;
+        tell();
       });
     return ({ canvasToPixels: { scale = 1, offset } = {} }) => {
       if (Object.is(scale, at[0]) && Object.is(offset?.x, at[1]) && Object.is(offset?.y, at[2])) return;
