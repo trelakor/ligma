@@ -696,12 +696,37 @@ const COUNT = 400;
 const moves = (i) => ({ canvasToPixels: { scale: 0.5, offset: { x: -(i % 200), y: 0 } } });
 const still = { canvasToPixels: { scale: 0.5, offset: { x: 0, y: 0 } } };
 const edit = (bytes) => ({ ...still, renderTreeForest: [new Uint8Array(bytes)] });
-await cost("pan", COUNT, { each: moves });
+const pan = await cost("pan", COUNT, { each: moves });
 await cost("zoom", COUNT, { each: (i) => ({ canvasToPixels: { scale: 0.5 + (i % 100) / 1000, offset: { x: 0, y: 0 } } }) });
 await cost("drag of a layer", COUNT, { selected: 1, dragging: true, each: () => edit(400) });
 await cost("drag of 500", COUNT, { selected: 500, dragging: true, each: () => edit(40_000) });
 await cost("typing", COUNT, { selected: 1, each: () => edit(3000) });
 await cost("a frame of what's as it was", COUNT, { each: () => still });
+await check("nothing's asked of the plugin API as only the view moves, but for guides of a page shown since", async () => {
+  ok(pan.reads < 0.1 && !pan.made, `${pan.reads} read a frame, ${pan.made} made`);
+  const told = (more) => (send(frame({ ...still, ...more })), taken().header.guides);
+  const pageOf = (id, sectionSize) => {
+    const grid = { pattern: "GRID", visible: true, sectionSize, color: { r: 1, g: 0, b: 0, a: 0.1 } };
+    const node = { id: `${id}:1`, type: "FRAME", visible: true, width: 10, height: 10, absoluteTransform: [[1, 0, 0], [0, 1, 0]], layoutGrids: [grid], children: [] };
+    scene.set(node.id, { type: "FRAME", reversedChildrenGuids: [] });
+    scene.set(id, { type: "PAGE", reversedChildrenGuids: [node.id] });
+    return { page: { id, selection: [], children: [node] }, node };
+  };
+  const [one, other] = [pageOf("20:0", 20), pageOf("21:0", 30)];
+  const show = ({ page: currentPage }) => (page.figma = { currentPage, viewport: { zoom: 0.5 }, getNodeById: (id) => [one, other].find(({ node }) => node.id === id)?.node ?? null });
+  shown.guides = true;
+  show(one);
+  told({ updateMode: 0 });
+  await wait(200);
+  const first = told({ updateMode: 0 });
+  // Its nodes known to Figma's worker, so nothing's sent but another root
+  show(other);
+  told({ canvasRootNodeId: 8 });
+  await wait(200);
+  const second = told({});
+  shown.guides = false;
+  is([first, second].map((guides) => guides?.map(({ grids }) => grids[0].size)), [[20], [30]], "sizes of those shown");
+});
 await check("no frames are handed over once Ligma's given up, by what it has every tab run", async () => {
   const [, script] = /eval\("(window\.__ligmaHook[^"]*push\(null\))"\)/.exec(read(path.join(from, "run.rs")));
   send(frame());

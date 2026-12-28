@@ -752,6 +752,8 @@ onmessage = async (event) => {
       moved = performance.now();
     };
   })();
+  // What Figma drew the canvas from last, which is another for another page
+  let canvasRoot = null;
   function send(f, edited) {
     watchView(f);
     const whole = rect ?? measure() ?? [0, 0, innerWidth, innerHeight];
@@ -763,7 +765,8 @@ onmessage = async (event) => {
     let guides;
     try {
       const { scale = 1, offset } = f.canvasToPixels ?? {};
-      guides = window.__ligmaNative?.guides?.([-(offset?.x ?? 0) / scale, -(offset?.y ?? 0) / scale, (whole[2] * dpr) / scale, (whole[3] * dpr) / scale], edited, f.updateMode === 0);
+      guides = window.__ligmaNative?.guides?.([-(offset?.x ?? 0) / scale, -(offset?.y ?? 0) / scale, (whole[2] * dpr) / scale, (whole[3] * dpr) / scale], edited || f.canvasRootNodeId !== canvasRoot, f.updateMode === 0);
+      canvasRoot = f.canvasRootNodeId;
     } catch {}
     // While a frame's dragged or an auto layout's items slide, Figma draws
     // the scene in parts, so they move without it being sent again, and the

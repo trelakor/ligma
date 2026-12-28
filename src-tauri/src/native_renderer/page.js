@@ -171,7 +171,10 @@
     area: null,
     ready: null,
     timer: 0,
+    // When Figma was last asked which page is shown
+    asked: 0,
   };
+  const ASKED_AGAIN = 1000;
   const guidesShown = () => {
     const state = figmaState();
     try {
@@ -276,12 +279,12 @@
   }
   // Those in `area` of the canvas, read for no longer than `limit` ms: past
   // it they're as they last were, and `late`
-  function readGuides(area, limit) {
+  function readGuides(page, area, limit) {
     const began = performance.now();
     const places = new Map();
     // What's selected first, as it's what's dragged
     const order = new Map();
-    for (const node of api()?.currentPage.selection.slice(0, 16) ?? []) {
+    for (const node of page.selection.slice(0, 16)) {
       if (!guides.frames.has(node.id) && gridsOf(node).length) guides.frames.set(node.id, { node, as: null });
       if (guides.frames.has(node.id)) order.set(node.id, guides.frames.get(node.id));
     }
@@ -311,8 +314,9 @@
   function readLater() {
     guides.timer ||= setTimeout(() => {
       guides.timer = 0;
-      if (!guides.area) return;
-      const { shown } = readGuides(guides.area, Infinity);
+      const page = guides.area && api()?.currentPage;
+      if (!page) return;
+      const { shown } = readGuides(page, guides.area, Infinity);
       if (JSON.stringify(shown) === guides.sent) return;
       guides.ready = shown;
       dispatchEvent(new Event("resize"));
@@ -322,7 +326,15 @@
   // whether it `edits` the scene or is of the `whole` of it, or undefined
   // when they're as they were in the one before
   function guidesIn(view, edits, whole) {
-    const page = guidesShown() ? api()?.currentPage : null;
+    const [x, y, width, height] = view;
+    const within = ({ area }) => area && x >= area[0] && y >= area[1] && x + width <= area[0] + area[2] && y + height <= area[1] + area[3];
+    const on = guidesShown();
+    const now = performance.now();
+    // Nothing to ask of the plugin API, which is slow, as only the view moves:
+    // another page comes with an edit, and is looked for now and then as well
+    if (on && !edits && !whole && !guides.ready && within(guides) && now - guides.asked < ASKED_AGAIN && !(guides.edited && !guides.walking && now > guides.nextWalk)) return undefined;
+    guides.asked = now;
+    const page = on ? api()?.currentPage : null;
     if (!page) {
       if (!guides.page) return undefined;
       guides.walk++;
@@ -338,16 +350,14 @@
       guides.edited ||= edits;
       if (guides.edited && !guides.walking && performance.now() > guides.nextWalk) findGuides(page);
     }
-    const [x, y, width, height] = view;
-    const area = guides.area;
-    const within = area && x >= area[0] && y >= area[1] && x + width <= area[0] + area[2] && y + height <= area[1] + area[3];
+    const inside = within(guides);
     let shown = edits ? null : guides.ready;
     guides.ready = null;
     if (!shown) {
-      if (within && !edits && !whole) return undefined;
+      if (inside && !edits && !whole) return undefined;
       // Some way around it too, so as not to be read again as it's panned
-      if (!within) guides.area = [x - width, y - height, 3 * width, 3 * height];
-      const read = readGuides(guides.area, 1);
+      if (!inside) guides.area = [x - width, y - height, 3 * width, 3 * height];
+      const read = readGuides(page, guides.area, 1);
       if (read.late) readLater();
       shown = read.shown;
     }
