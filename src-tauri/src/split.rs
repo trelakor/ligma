@@ -261,16 +261,17 @@ pub const CARRY_JS: &str = r#"(() => {
       const data = new DataTransfer();
       data.setData("text/html", html);
       data.setData("text/plain", "");
-      const before = new Set(figma.currentPage.children.map((n) => n.id));
+      const page = figma.currentPage;
+      const before = new Set(page.children.map((n) => n.id));
       // Figma doesn't always mark the paste as handled: what lands tells
       clipboard("paste", data);
-      carried = { offset, before, nodes: null, at: null, started: performance.now() };
+      carried = { offset, page, before, nodes: null, at: null, started: performance.now() };
     },
   });
-  // Pasting can take a moment
-  const landed = (figma) => {
+  // Pasting can take a moment, and another page can be shown meanwhile
+  const landed = () => {
     if (!carried.nodes) {
-      const fresh = figma.currentPage.children.filter((n) => !carried.before.has(n.id));
+      const fresh = carried.page.children.filter((n) => !carried.before.has(n.id));
       if (fresh.length) carried.nodes = fresh;
     }
     return carried.nodes;
@@ -280,7 +281,7 @@ pub const CARRY_JS: &str = r#"(() => {
       const figma = api();
       if (!figma || !carried) return;
       carried.at = [x, y];
-      if (landed(figma)) follow(figma, carried.nodes, carried.offset, x, y);
+      if (landed()) follow(figma, carried.nodes, carried.offset, x, y);
     },
   });
   // With `keep`, true if what was carried came in, false if not; without,
@@ -291,18 +292,19 @@ pub const CARRY_JS: &str = r#"(() => {
       if (!carried) return false;
       // Figma's API can be out of reach for a moment while it pastes
       if (!figma) return performance.now() - carried.started < 3000 ? null : ((carried = null), false);
-      if (!landed(figma)) {
+      if (!landed()) {
         if (performance.now() - carried.started < 3000) return null;
       } else if (carried.at) {
         window.__ligmaCarryMove(...carried.at);
       }
+      const { page } = carried;
       const nodes = carried.nodes?.filter((n) => !n.removed) ?? [];
       carried = null;
       if (!keep) {
         for (const node of nodes) node.remove();
         return false;
       }
-      if (nodes.length) figma.currentPage.selection = nodes;
+      if (nodes.length) page.selection = nodes;
       return nodes.length > 0;
     },
   });

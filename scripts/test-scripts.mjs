@@ -477,6 +477,32 @@ const CHECKS = async () => {
     spot.replaceChildren();
     await until(() => !document.querySelector('[data-ligma-3d="panel"]'), "its editor's still open");
   });
+  await check("what's carried across a split is what's pasted there, whatever page is shown since", async () => {
+    const page = window.figma.currentPage;
+    window.figma.viewport.center = { x: 0, y: 0 };
+    const layer = (id, at) => ({ id, x: at, y: at, width: 10, height: 10, removed: false, remove() { this.removed = true; } });
+    const other = { id: "0:2", type: "PAGE", selection: [], children: [layer("2:1", 5), layer("2:2", 50)] };
+    const { children } = page;
+    try {
+      for (const keep of [false, true]) {
+        window.figma.currentPage = page;
+        page.children = [layer("1:1000", 1)];
+        window.__ligmaCarryIn({ html: "<p>", offset: { x: 0, y: 0 } });
+        window.figma.currentPage = other;
+        window.__ligmaCarryMove(700, 400);
+        is([window.__ligmaCarryEnd(keep), other.children.map(({ x, removed }) => [x, removed])], [null, [[5, false], [50, false]]], "another page's layers, before it's landed");
+        const pasted = layer("1:1001", 1);
+        page.children.push(pasted);
+        is([window.__ligmaCarryEnd(keep), pasted.removed, pasted.x !== 1, page.children[0].x], [keep, !keep, true, 1], "once it has");
+        is([page.selection.length, other.selection.length], [keep ? 1 : 0, 0], "what's selected");
+        page.selection = [];
+      }
+    } finally {
+      page.children = children;
+      window.figma.currentPage = page;
+      delete window.figma.viewport.center;
+    }
+  });
   await check("Pencil's panel has the lasso's looks while that's picked, and no longer", async () => {
     const item = (name) => `<div role="menuitemradio" tabindex="0"><span><svg data-fpl-icon-size="24"></svg></span><div>${name}</div></div>`;
     spot.innerHTML = `<div><div role="group"><button data-testid="Pencil-tool" aria-pressed="false"><svg></svg></button><button data-testid="PenTools-chevron" id="creation"></button></div></div>
