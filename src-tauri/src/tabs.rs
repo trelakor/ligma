@@ -1226,6 +1226,17 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     if let Some(page) = made_up {
         shuffled::load(&webview, page);
     }
+    // Closed, or moved to another window, while there was no webview to do it
+    // to yet
+    match with_tab(app, id, |tab| tab.window.clone()) {
+        None => return webview.close(),
+        Some(now) if now != window.label() => {
+            if let Some(now) = app.get_window(&now) {
+                put_in(app, &webview, &now)?;
+            }
+        }
+        _ => {}
+    }
     watch_start(app, id, made);
     Ok(())
 }
@@ -2148,18 +2159,7 @@ fn move_to_window(app: &AppHandle, id: u32, target: &str, index: usize, back: bo
         // Hidden while it moves, so `select` shows it afresh in its new
         // window, rather than a stale image of it
         webview.hide()?;
-        // On the main thread: elsewhere `reparent` holds the webview's lock
-        // while it waits for the main thread, which hangs Ligma if the main
-        // thread needs the webview meanwhile (a title change, a move)
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (moving, to) = (webview.clone(), target_window.clone());
-        app.run_on_main_thread(move || {
-            let _ = tx.send(moving.reparent(&to));
-        })?;
-        rx.recv().map_err(|_| tauri::Error::FailedToReceiveMessage)??;
-        webview.set_bounds(tab_bounds(app, &target_window)?)?;
-        #[cfg(windows)]
-        crate::webview2::on_moved(&webview);
+        put_in(app, &webview, &target_window)?;
     }
     match next {
         Some(Some(next)) => select(app, next)?,
@@ -2180,6 +2180,22 @@ fn move_to_window(app: &AppHandle, id: u32, target: &str, index: usize, back: bo
         let _ = target_window.set_focus();
     }
     push_state(app);
+    Ok(())
+}
+
+/// Moves tab webview `webview` into `window`
+fn put_in(app: &AppHandle, webview: &Webview, window: &Window) -> tauri::Result<()> {
+    // On the main thread: elsewhere `reparent` holds the webview's lock
+    // while it waits for the main thread, which hangs Ligma if the main
+    // thread needs the webview meanwhile (a title change, a move)
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (moving, to, handle) = (webview.clone(), window.clone(), app.clone());
+    app.run_on_main_thread(move || {
+        let _ = tx.send(moving.reparent(&to).and_then(|()| moving.set_bounds(tab_bounds(&handle, &to)?)));
+    })?;
+    rx.recv().map_err(|_| tauri::Error::FailedToReceiveMessage)??;
+    #[cfg(windows)]
+    crate::webview2::on_moved(webview);
     Ok(())
 }
 
