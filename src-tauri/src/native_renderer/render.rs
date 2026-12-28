@@ -842,6 +842,14 @@ fn past_atlas(why: &str) -> bool {
     why.starts_with("images need") || why == "images past Vello's atlas"
 }
 
+/// How many times a tile's parts are begun to be drawn as fine as fits with
+/// nothing new to draw, as where its images were let go of meanwhile
+const FINER_TIMES: u32 = 3;
+
+/// The most times any tile's were
+#[cfg(test)]
+static FINER_BEGUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// The four quarters of the part of a view at (`x`, `y`), `w` by `h`
 fn quarters((x, y, w, h): (i32, i32, i32, i32)) -> [(i32, i32, i32, i32); 4] {
     let (left, top) = (w - w / 2, h - h / 2);
@@ -2065,6 +2073,26 @@ struct Coarse {
     finer: Option<Box<(Vec<skia_safe::IRect>, Coarse)>>,
 }
 
+impl Coarse {
+    /// Whether parts of the tile are yet to be drawn as fine as fits
+    fn finer_left(&self) -> bool {
+        self.by.0 > 0 && self.finer.as_ref().is_none_or(|finer| !finer.0.is_empty())
+    }
+}
+
+/// Tiles drawn as fine as fits a part at a time since the view last moved and
+/// the last edit
+#[derive(Default)]
+struct Finer {
+    since: Option<(Instant, Instant)>,
+    /// How big each image came since then
+    came: HashMap<String, i32>,
+    /// How many times each tile's parts were begun since one last came bigger
+    /// than that. Those let go of and had again are nothing new, and drawn
+    /// again for them each time, a tile could have them let go of again
+    begun: IdMap<TileKey, u32>,
+}
+
 /// One of `DrawnTiles`, with what came since it was drawn
 struct DrawnTile {
     key: TileKey,
@@ -2540,6 +2568,7 @@ pub struct Painter {
     /// The next view's images are drawn as fine as they're wanted, however
     /// coarse the last came out, and only one of up to `FINEST_PART` coarser
     finest: bool,
+    finer: Finer,
     /// Where the last view drawn came out coarser, in its pixels, by how
     /// much, and the room it took
     coarse: (Vec<vello::kurbo::Rect>, (u32, u32), (u64, i32)),
@@ -2981,6 +3010,7 @@ impl Painter {
             page_drawn: Default::default(),
             part_of: (0, 0),
             finest: false,
+            finer: Finer::default(),
             coarse: Default::default(),
             #[cfg(test)]
             images_drew: Vec::new(),
@@ -4795,13 +4825,27 @@ impl Painter {
         Some(Duration::ZERO)
     }
 
+    /// `finer`, begun anew where the view moved or there was an edit
+    fn finer_since(&mut self) -> &mut Finer {
+        let since = Some((self.moved, self.edited));
+        if self.finer.since != since {
+            self.finer = Finer { since, ..Default::default() };
+        }
+        &mut self.finer
+    }
+
+    /// Whether parts of `tile` are to be drawn as fine as fits
+    fn is_finer_due(&self, key: &TileKey, tile: &Tile) -> bool {
+        tile.vello && tile.coarse.finer_left() && (tile.coarse.finer.is_some() || self.finer.begun.get(key).is_none_or(|times| *times < FINER_TIMES))
+    }
+
     /// Has a part of the first of `keys` drawn again that images came out
     /// coarser in than they're wanted, as fine as they are, split up where
     /// they don't fit. Returns when to go on, if there's any. Each part's drawn
     /// once, so where they don't fit even so they're left coarser
     fn finer_again<'a>(&mut self, mut keys: impl Iterator<Item = &'a TileKey>) -> Option<Duration> {
-        let left = |tile: &Tile| !tile.stale && !tile.draft && tile.vello && tile.exact && tile.coarse.by.0 > 0 && tile.coarse.finer.as_ref().is_none_or(|finer| !finer.0.is_empty());
-        let key = *keys.find(|key| self.tiles.get(key).is_some_and(left))?;
+        self.finer_since();
+        let key = *keys.find(|key| self.tiles.get(key).is_some_and(|tile| !tile.stale && !tile.draft && tile.exact && self.is_finer_due(key, tile)))?;
         let wait = PAN_STILL.saturating_sub(self.moved.elapsed().min(self.since_edit())).max(LEVELS_QUIET.saturating_sub(self.image_came_at.elapsed()));
         if !wait.is_zero() {
             return Some(wait);
@@ -4810,6 +4854,12 @@ impl Painter {
             return Some(UNCHECKED_LOOK);
         }
         let mut coarse = self.tiles.get(&key)?.coarse.clone();
+        if coarse.finer.is_none() {
+            let times = self.finer.begun.entry(key).or_default();
+            *times += 1;
+            #[cfg(test)]
+            FINER_BEGUN.fetch_max(*times, std::sync::atomic::Ordering::Relaxed);
+        }
         let (mut parts, still) = *coarse.finer.take().unwrap_or_else(|| Box::new((vec![skia_safe::IRect::from_wh(TILE, TILE)], Coarse::default())));
         let part = parts.pop()?;
         let px = key.px();
@@ -7506,6 +7556,7 @@ impl Painter {
         }
         self.scene_kept = None;
         self.kept_drawn = None;
+        self.finer = Finer::default();
         self.fragments.clear();
         self.between.clear();
         self.sharpened.clear();
@@ -8286,6 +8337,12 @@ impl Painter {
             }
         }
         self.image_came_at = Instant::now();
+        let side = img.image.width().max(img.image.height());
+        let finer = self.finer_since();
+        if finer.came.get(&key).is_none_or(|had| *had < side) {
+            finer.came.insert(key.clone(), side);
+            finer.begun.clear();
+        }
         self.levels_begun &= !self.vello_in_view.contains_key(&key);
         self.effects_came |= key.starts_with(EFFECT);
         // Had bigger for an effect to run on, not by the view, which needs it
@@ -9161,7 +9218,7 @@ impl Painter {
         let mut areas: Vec<(Rect, f32)> = Vec::new();
         if self.moved.elapsed() >= PAN_STILL {
             // With nothing left to draw, those aren't to be, as there's no room
-            let yet = |key: &TileKey| self.unfinished && self.tiles.get(key).is_none_or(|tile| tile.stale || tile.draft || !tile.exact);
+            let yet = |key: &TileKey| self.unfinished && self.tiles.get(key).is_none_or(|tile| tile.stale || tile.draft || !tile.exact || self.is_finer_due(key, tile));
             let levels = self.between.iter().chain(self.tiles.keys().filter(|key| key.px() == furthest)).map(|key| (key.area(), key.px(), yet(key)));
             let (yet, mut drawn): (Vec<_>, Vec<_>) = levels.partition(|(.., yet)| *yet);
             areas.extend(yet.into_iter().map(|(area, px, _)| (area, px)));

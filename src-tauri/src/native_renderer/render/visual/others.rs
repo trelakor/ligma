@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::super::super::present::{COARSE_SHOWN, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
-use super::super::{MADE_SMALLER, MADE_SMALLER_AT_ONCE, OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, VELLO_PACE, WORK};
+use super::super::{FINER_TIMES, MADE_SMALLER, MADE_SMALLER_AT_ONCE, OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, VELLO_PACE, WORK};
 use super::bursts::{Cards, ACROSS, APART, BLUE, GRAY, GREEN, RED, SQUARES};
 use super::editing::{boxed, set_geometry};
 use super::memory::gpu_used;
@@ -377,6 +377,68 @@ fn photos_are_as_fine_as_fits() {
         if past.1 > 0 {
             fail(test, &[], &format!("{} views were drawn at rest {what}", past.1));
         }
+    }
+}
+
+/// Zoomed out over more photos than there's room for and back in, the view
+/// comes to rest, and draws nothing more: let go of as soon as part of a level
+/// was drawn with them as fine as fits, they were had again for the next, and
+/// all of it drawn again, for good
+#[test]
+fn photos_past_the_room_rest_zoomed_back() {
+    let test = "others::photos_past_the_room_rest_zoomed_back";
+    super::close();
+    let cards = Others::new().cards;
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    let look = Others::look().moved(0.3, 0.4);
+    stage.tab("others").send(&cards.page.clone().whole(), |header| look.put(header));
+    stage.still();
+    for scale in [0.616, 0.246, 1.724] {
+        stage.look(look.zoomed(scale));
+        let began = Instant::now();
+        stage.still();
+        let took = began.elapsed();
+        let drawn = || super::super::DRAWN_IN_TEST[0].load(Ordering::SeqCst) + TILES_DRAWN[0].load(Ordering::SeqCst);
+        let before = drawn();
+        std::thread::sleep(Duration::from_secs(3));
+        let more = drawn() - before;
+        println!("{test}: at {scale} still after {took:?}, then {more} drawn");
+        if more > 0 {
+            fail(test, &[], &format!("{more} views and tiles were drawn at rest at {scale}"));
+        }
+    }
+}
+
+/// Nor are tiles drawn as fine as fits over and over where their photos are
+/// let go of and had again for any other reason
+#[test]
+fn finer_only_so_many_times() {
+    let test = "others::finer_only_so_many_times";
+    super::close();
+    let most = &super::super::ATLAS_IN_TEST[0];
+    let room = most.swap(12 << 20, Ordering::Relaxed);
+    let mut cards = Cards::new();
+    let group = cards.group(400, 0, GRAY, 0);
+    cards.show(&[group]);
+    let look = Look::new(-10.0, -10.0, 1.07, (1060, 1060)).on_pixels();
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    stage.tab("photos").send(&cards.page.clone().whole(), |header| look.put(header));
+    stage.still();
+    let begun = &super::super::FINER_BEGUN;
+    let first = begun.swap(0, Ordering::Relaxed);
+    let mut shown = Vec::new();
+    for _ in 0..FINER_TIMES + 3 {
+        stage.lessen();
+        stage.come(f64::INFINITY);
+        // For what's drawn with them to be drawn again
+        stage.sharpen(look, &[[0.0, 0.0, 1060.0, 1060.0]]);
+        stage.still();
+        shown.push(begun.load(Ordering::Relaxed));
+    }
+    most.store(room, Ordering::Relaxed);
+    println!("{test}: a tile begun {first} times opened, then {shown:?} as its photos came again and again");
+    if first == 0 || shown[0] == 0 || begun.load(Ordering::Relaxed) > FINER_TIMES {
+        fail(test, &[], &format!("a tile was begun {first} times opened, then {shown:?}"));
     }
 }
 
