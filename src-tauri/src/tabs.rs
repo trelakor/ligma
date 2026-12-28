@@ -868,6 +868,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(15);
 /// WebView2 ending under it
 const REMAKES: u32 = 3;
 
+/// How long after a shown tab's webview couldn't be made it's tried again
+const MAKE_AGAIN: Duration = Duration::from_secs(1);
+
 /// A webview that lasted this long isn't made again in a row with the ones
 /// before. One that starts loading may still end each time it does
 const LASTED: Duration = Duration::from_secs(60);
@@ -1530,13 +1533,21 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
     }
     show_snapshot(app, &window, snapshot.as_deref());
     if let Some(url) = wake {
-        // Fails if the old webview is still closing. Stay asleep, so
-        // selecting the tab again retries
+        // Fails if the old webview is still closing, or as WebView2 ends.
+        // Stay asleep, so selecting the tab again retries
         if create_webview(app, id, url).is_err() {
             with_tab(app, id, |tab| {
                 tab.asleep = true;
                 tab.loading = false;
                 tab.revealing = false;
+            });
+            // It's blank till then, so that's done for it while it's shown
+            let app = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(MAKE_AGAIN);
+                if with_tab(&app, id, |tab| tab.asleep).unwrap_or(false) {
+                    remake(&app, id, "couldn't be made");
+                }
             });
         } else if snapshot.is_some() {
             reveal_when_ready(app, id);
@@ -4279,6 +4290,41 @@ mod tests {
         app.run_return(|_, _| {});
         let (gave_up, took) = said.join().unwrap();
         assert!(gave_up && (25..40).contains(&took), "gave up {gave_up} after {took} s");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn a_shown_tab_that_couldnt_be_made_is_tried_again() {
+        let _alone = ENDS_WEBVIEW2.lock().unwrap_or_else(|held| held.into_inner());
+        let app = crate::test_app::build(|_| {});
+        let window = build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
+        let handle = app.handle().clone();
+        let said = std::thread::spawn(move || {
+            for _ in 0..2 {
+                open(&handle, "about:blank".parse().unwrap()).unwrap();
+            }
+            let id = handle.state::<Tabs>().inner().0.lock().unwrap().active_in(MAIN);
+            select(&handle, HOME_ID).unwrap();
+            close_webview(&handle, &label(id));
+            with_tab(&handle, id, |tab| tab.asleep = true);
+            // Its label's taken, as it is by one that's still closing
+            let blank = WebviewUrl::External("about:blank".parse().unwrap());
+            window.add_child(WebviewBuilder::new(label(id), blank).bounds(tab_bounds(&handle, &window).unwrap())).unwrap();
+            let asleep = || with_tab(&handle, id, |tab| tab.asleep).unwrap();
+            select(&handle, id).unwrap();
+            let failed = asleep();
+            let until = Instant::now() + Duration::from_secs(10);
+            let back = || !asleep() && handle.get_webview(&label(id)).is_some();
+            while !back() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let said = (failed, back());
+            handle.exit(0);
+            said
+        });
+        app.run_return(|_, _| {});
+        assert_eq!(said.join().unwrap(), (true, true));
     }
 
     /// Windows webviews are in, in window `MAIN`
