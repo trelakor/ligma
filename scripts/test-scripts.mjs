@@ -2838,6 +2838,11 @@ const FILE_CHECKS = async (part, parts) => {
     document.dispatchEvent(new Event("visibilitychange"));
     await until(() => !kept().length, "it's never put back");
     is([hashes(node), node.data["3d-hidden"]], [[["a", true]], undefined], "once the file's opened again");
+    // As a copy pasted while its original's was, in another file or half
+    const copy = model([own("a", { visible: false })], { "3d-hidden": "a" });
+    dispatchEvent(new PointerEvent("pointerup"));
+    await until(() => copy.fills[0].visible, "a copy's image stays hidden");
+    is(copy.data["3d-hidden"], undefined, "a copy's mark");
     delete window.__modelImage;
   });
   await check("a copy a turned layer's read from is taken out if the tab's closed meanwhile", async () => {

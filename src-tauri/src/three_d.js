@@ -6058,6 +6058,8 @@
     const node = selectedModel(figma);
     if (!node) return;
     const saved = settingsOf(node);
+    // Copied while an editor had its image hidden, and pasted where there's none
+    if (!current && !opening && closing?.node !== node && saved && hiddenMark(node) === saved.hash) unhide(node);
     const [width, height] = saved?.size ?? [0, 0];
     if (!saved || (Math.abs(node.width - width) < 0.5 && Math.abs(node.height - height) < 0.5)) return;
     // Only once it's stopped changing, not on every step of a resize
