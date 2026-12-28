@@ -9712,7 +9712,7 @@ impl Painter {
                     let width = width.unwrap_or(0.0);
                     let kept = img.image.width().max(img.image.height()) as f64;
                     let fits = fitted(img.original, width) as f64;
-                    (kept > if shown { fits * 2.0 } else { fits }).then(|| (shown, (img.bytes() as f64 * (1.0 - (fits / kept).powi(2))) as usize, key, width))
+                    (if shown || width == 0.0 { kept > fits * 2.0 } else { kept > fits }).then(|| (shown, (img.bytes() as f64 * (1.0 - (fits / kept).powi(2))) as usize, key, width))
                 })
                 .collect();
             smaller.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
@@ -10006,9 +10006,11 @@ impl Painter {
             let kept = img.image.width().max(img.image.height()) as u32;
             let fits = super::run::fitted(img.original, width).max(1);
             let halvings = (kept / fits).max(1).ilog2();
-            let level = halvings > 0 && kept >> halvings == fits;
+            // One nothing shows isn't had again to be a little smaller yet,
+            // as what stands in for it, which isn't one of its levels
+            let level = halvings > 0 && (width == 0.0 || kept >> halvings == fits);
             self.asked.insert(key.clone(), width);
-            if kept == fits {
+            if kept == fits || width == 0.0 && !level {
                 continue;
             }
             self.shrunk.insert(key.clone(), Instant::now());
