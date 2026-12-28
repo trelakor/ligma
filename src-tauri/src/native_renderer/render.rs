@@ -1852,8 +1852,7 @@ struct EffectImages {
     images: Vec<(String, f64)>,
 }
 
-/// Settings that trade memory for quality, which can be set by environment
-/// variable in a dev build to measure them
+/// Settings that trade memory for quality
 #[derive(Clone, Copy, Debug)]
 struct Config {
     /// Samples per pixel when drawing tiles
@@ -1870,19 +1869,13 @@ struct Config {
 }
 
 fn config() -> Config {
-    let get = |name: &str, default: usize| {
-        if !super::dev() {
-            return default;
-        }
-        std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
-    };
     Config {
-        samples: get("LIGMA_NATIVE_SAMPLES", 1),
-        supersample: get("LIGMA_NATIVE_SUPERSAMPLE", 4).clamp(1, 4) as i32,
-        max_tiles: get("LIGMA_NATIVE_TILES", 40),
+        samples: 1,
+        supersample: 4,
+        max_tiles: 40,
         // Skia's working set while zoomed out on a big file, past which it
         // makes again the layers and masks it would reuse, thousands a view
-        cache_limit: get("LIGMA_NATIVE_CACHE_MB", 768) << 20,
+        cache_limit: 768 << 20,
     }
 }
 
@@ -3119,7 +3112,7 @@ impl Painter {
             drawn_tiles: Default::default(),
             ahead_from: Instant::now(),
             pipelined: false,
-            rasters_off: super::dev() && std::env::var("LIGMA_NATIVE_RASTERS").is_ok_and(|value| value == "0"),
+            rasters_off: false,
             spare: Vec::new(),
             published: None,
             listed: Default::default(),
