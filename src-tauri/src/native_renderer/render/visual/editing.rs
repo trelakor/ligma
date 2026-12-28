@@ -1007,3 +1007,36 @@ fn a_big_page_sent_again_holds_nothing_up() {
     stage.look(there);
     check(test, &stage.still(), "the tab after, once it's made", &other, &super::NEAR);
 }
+
+/// It ends at once while a big page is being made elsewhere, as another
+/// can't be started on a GPU that was lost till it has
+#[test]
+fn ends_while_a_big_page_is_made() {
+    let test = "editing::ends_while_a_big_page_is_made";
+    super::close();
+    let fixture: Arc<Fixture> = Fixture::open(&data().join("scenes/dense.zip"));
+    let scene = Scene::big(&fixture, 1, 9000);
+    let look = Look::new(-100.0, -2800.0, 0.2, SIZE).on_pixels();
+    let mut stage = Stage::open(&fixture, true, None);
+    let whole = scene.page.clone().whole();
+    assert!(whole.len() >= WHOLE_AHEAD, "too small to be made elsewhere");
+    stage.tab("ends").send(&whole, |header| look.put(header));
+    stage.still();
+    let held = MAKING_HELD.lock().unwrap();
+    BUSY.lock().unwrap().clear();
+    stage.send(&whole, |header| look.put(header));
+    let began = Instant::now();
+    while !BUSY.lock().unwrap().contains("messages held") {
+        assert!(began.elapsed() < Duration::from_secs(20), "{test}: it's not made elsewhere");
+        let _ = stage.ask(Till::Still).recv_timeout(Duration::from_millis(2));
+    }
+    let ending = std::thread::spawn(move || drop(stage));
+    let began = Instant::now();
+    while !ending.is_finished() && began.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ended = ending.is_finished();
+    drop(held);
+    ending.join().unwrap();
+    assert!(ended, "{test}: it waits for the page to be made");
+}

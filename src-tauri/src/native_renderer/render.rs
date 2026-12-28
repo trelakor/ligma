@@ -8490,6 +8490,10 @@ impl Painter {
     /// Whether `message` is taken in only once the edit before it is drawn,
     /// as its effects are being waited for (see `effects_due`)
     fn holds_up(&mut self, message: &Msg) -> bool {
+        // Held while the GPU's gone, it'd never be taken in
+        if matches!(message, Msg::Quit) {
+            return false;
+        }
         if let Some((tab, wanted)) = &self.making {
             // Closed, it's not waited for, nor is what's sent of it drawn
             if matches!(message, Msg::Closed(closed) if closed == tab) {
