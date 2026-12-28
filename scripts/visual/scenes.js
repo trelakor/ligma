@@ -1525,6 +1525,27 @@ const SCENES = {
   },
 
   // Many layers turned in 3D that each blur or bend what's behind them
+  // Glass whose corners aren't alike, or are smoothed, on the page and turned
+  async glass_corners() {
+    const bars = (p, x, y) => { for (let i = 0; i < 7; i++) rect(p, x + i * 20, y, 10, 120, i % 2 ? solid(0.1, 0.5, 0.2) : solid(0.6, 0.1, 0.5)); };
+    const glass = (more) => [{ type: "GLASS", visible: true, lightIntensity: 0.9, lightAngle: 45, refraction: 0.8, depth: 20, dispersion: 0, radius: 2, splay: 0, ...more }];
+    const pane = (f, corners, more) => frame(f, 20, 15, 100, 90, solid(1, 1, 1, 0.15), { ...corners, effects: glass(more) });
+    const flat = (corners, more, rotation = 0) => (x, y, p) => { bars(p, x, y); const n = pane(p, corners, more); n.x += x; n.y += y; if (rotation) n.rotation = rotation; };
+    const turned = (corners, more, rotateX = 20, rotateY = 35) => (x, y, p) => {
+      const f = frame(p, x, y, 140, 120, solid(1, 0.95, 0.8), { clipsContent: false }); f.scene3d = { perspective: 400, preserve3d: true }; bars(f, 0, 0);
+      pane(f, corners, more).transform3d = { type: "FIXED_ORDER", translateZ: 0, rotateX, rotateY, rotateZ: 0 };
+    };
+    const uneven = { topLeftRadius: 45, bottomRightRadius: 20 }, each = { topLeftRadius: 5, topRightRadius: 15, bottomRightRadius: 30, bottomLeftRadius: 45 };
+    const smooth = { cornerRadius: 30, cornerSmoothing: 0.6 }, smoothest = { cornerRadius: 30, cornerSmoothing: 1 }, both = { ...each, cornerSmoothing: 0.6 };
+    await cells({
+      "uneven": flat(uneven), "each its own": flat(each), "smoothed": flat(smooth), "smoothed all it can be": flat(smoothest), "uneven and smoothed": flat(both),
+      "uneven, turned": flat(uneven, {}, 15), "smoothed, splayed": flat(smooth, { splay: 0.6 }), "uneven, dispersed": flat(uneven, { dispersion: 0.8 }), "smoothed, clear": flat(smooth, { radius: 0 }), "each its own, deep": flat(each, { depth: 60 }),
+      "uneven in 3D": turned(uneven), "each its own in 3D": turned(each), "smoothed in 3D": turned(smooth), "smoothed all it can be in 3D": turned(smoothest), "uneven and smoothed in 3D": turned(both),
+      "alike in 3D": turned({ cornerRadius: 30 }), "smoothed, splayed in 3D": turned(smooth, { splay: 0.6 }), "uneven, dispersed in 3D": turned(uneven, { dispersion: 0.8 }, -30, 10), "uneven, clear in 3D": turned(uneven, { radius: 0 }), "each its own, deep in 3D": turned(each, { depth: 60 }, 0, -40),
+    });
+  },
+
+  // Many layers turned in 3D that each blur or bend what's behind them
   async panes() {
     const turn = (n, rotateX, rotateY, translateZ = 0, more = {}) => Object.assign(n, { transform3d: { type: "FIXED_ORDER", translateZ, rotateX, rotateY, rotateZ: 0 }, ...more });
     const bars = (p, x, y, w = 140, h = 120) => { for (let i = 0; i < w / 20; i++) rect(p, x + i * 20, y, 10, h, i % 2 ? solid(0.1, 0.5, 0.2) : solid(0.6, 0.1, 0.5)); };

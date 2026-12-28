@@ -65,6 +65,8 @@
 "glass_clear-small":[27,0.936],
 "glass_clear-x1":[139,0.4],
 "glass_clear-x2":[64,0.71],
+"glass_corners-x1":[932,1.07],
+"glass_corners-x2":[1638,0.478],
 "glass_dark-close":[9,0.954],
 "glass_dark-small":[32,0.378],
 "glass_dark-text":[1,0.713],
