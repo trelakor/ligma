@@ -1446,13 +1446,17 @@ await check("no frames are handed over once Ligma's given up, by what it has eve
 const engine = (change = (code) => code) => {
   const disk = new Map();
   const reads = [];
+  const ahead = [];
+  const patches = [];
+  const slow = { by: 25 };
   // What Ligma shares with the page, once it's told
   const memory = new Uint8Array(7000);
   let told;
   const share = (number) => told({ additionalData: { ligmaFiles: number }, getBuffer: () => memory.buffer });
   const page = vm.createContext({
+    __ligmaModules: { patch: (more) => patches.push(...more) },
     chrome: { webview: { addEventListener: (name, on) => (told = on) } },
-    location: { hostname: "www.figma.com", origin: "https://www.figma.com" }, __ligmaHook: { pushTo: "/__ligma_native/x/" }, performance, setTimeout, structuredClone, Blob,
+    location: { hostname: "www.figma.com", origin: "https://www.figma.com" }, __ligmaHook: { pushTo: "/__ligma_native/x/" }, performance, setTimeout, structuredClone, Blob, AbortSignal,
     crypto: globalThis.crypto, requestIdleCallback: (run) => setTimeout(run), WebAssembly: { instantiate: (code, imports) => imports, instantiateStreaming: (code, imports) => imports },
     XMLHttpRequest: class {
       open(method, url, async) {
@@ -1474,13 +1478,21 @@ const engine = (change = (code) => code) => {
         this.responseText = bytes ? Array.from(bytes, (byte) => String.fromCharCode(byte < 128 ? byte : 0xf700 + byte)).join("") : "";
       }
     },
-    fetch: async (url, { body }) => {
+    fetch: async (url, { body, signal }) => {
+      if (url.endsWith("files-back")) {
+        const hashes = JSON.parse(body);
+        ahead.push(hashes);
+        await Promise.race([wait(slow.by), new Promise((resolve) => signal.addEventListener("abort", resolve))]);
+        signal.throwIfAborted();
+        if (!hashes.every((hash) => disk.has(hash))) return { status: 409 };
+        return { status: 200, arrayBuffer: async () => new Blob(hashes.map((hash) => disk.get(hash))).arrayBuffer() };
+      }
       const digest = (bytes) => bytes && createHash("sha256").update(bytes).digest("hex");
       return { status: 200, json: async () => Object.entries(JSON.parse(body).files).filter(([hash, sum]) => digest(disk.get(hash)) === sum).map(([hash]) => hash) };
     },
   });
   vm.runInContext("window = top = globalThis", page);
-  vm.runInContext(filesCode.replace("const UNREAD = 20000", "const UNREAD = 40").replace("const EVERY = 5000", "const EVERY = 10"), page);
+  vm.runInContext(filesCode.replace("const UNREAD = 20000", "const UNREAD = 40").replace("const EVERY = 5000", "const EVERY = 10").replace("const BATCH = 4 << 20", "const BATCH = 65000").replace("const PATIENCE = 5000", "const PATIENCE = 400"), page);
   const engine = vm.runInContext(change(`(() => {
     const values = [undefined, null];
     const unused = [];
@@ -1552,7 +1564,7 @@ const engine = (change = (code) => code) => {
       gc();
     }
   };
-  return { ...engine, page, share, disk, reads, imageFiles, bytesOf, array, download, until };
+  return { ...engine, page, share, disk, reads, ahead, slow, patches, imageFiles, bytesOf, array, download, until };
 };
 const same = (a, b) => a?.length === b.length && Buffer.compare(Buffer.from(a), Buffer.from(b)) === 0;
 await check("an image file that's let go of is read back whichever way it's looked at, and as it was", async () => {
@@ -1595,6 +1607,70 @@ await check("an image file comes back through memory Ligma shares, and without i
     is(reads, asked, "what's asked of Ligma");
   }
   is(imageFiles.off, null, "off");
+});
+await check("image files about to be read come back many at once, before the page would wait for them", async () => {
+  const { value, held, disk, reads, ahead, slow, imageFiles, bytesOf, download, until } = engine();
+  const names = Array.from({ length: 12 }, (_, i) => `h${i}`);
+  names.forEach((name) => download(name));
+  await until(() => imageFiles.letGo === 12, "let go");
+  reads.length = 0;
+  const rest = imageFiles.back(names);
+  await imageFiles.back(["h0", "unknown"]);
+  is([ahead.length, imageFiles.letGo], [2, 9], "requests as the first is there, and files still to come");
+  await rest;
+  // Longer than one's kept unread
+  is([ahead.map((hashes) => hashes.length).join(), imageFiles.letGo], ["3,3,3,3", 0], "asked for, and still let go of");
+  ok(names.every((name) => same(value(held.get(name)), bytesOf(name))), "other bytes");
+  is([reads.length, imageFiles.ahead], [0, 12], "waited for");
+  await imageFiles.back(names);
+  is(ahead.length, 4, "requests, for ones that are there");
+  await until(() => imageFiles.letGo === 12, "let go of again");
+  // Any that don't come are read as they're looked at
+  disk.delete("h1");
+  await imageFiles.back(["h0", "h1"]);
+  is([imageFiles.letGo, same(value(held.get("h0")), bytesOf("h0")), reads.length], [12, true, 1], "read then");
+  // With no answer, a plugin's soon goes on, and the next doesn't wait again
+  slow.by = 1e4;
+  const took = [];
+  for (const name of ["h2", "h3"]) {
+    const from = performance.now();
+    await imageFiles.back([name], 50);
+    took.push(performance.now() - from);
+  }
+  ok(took[0] >= 45 && took[0] < 250 && took[1] < 40, `waited for ${took.map(Math.round)} ms`);
+  ok(same(value(held.get("h2")), bytesOf("h2")), "other bytes after that");
+  await imageFiles.back(["h4"]);
+  slow.by = 5;
+  await imageFiles.back(["h5"]);
+  const before = reads.length;
+  is([same(value(held.get("h5")), bytesOf("h5")), reads.length - before], [true, 0], "once it answers again");
+});
+await check("Figma saving a copy of the file, or giving a plugin an image, has its files come back first", async () => {
+  const { page, patches, imageFiles } = engine();
+  const order = [];
+  page.said = (what) => order.push(what);
+  imageFiles.back = async (hashes) => {
+    order.push(`back ${hashes}`);
+    await wait(5);
+    order.push("there");
+  };
+  const run = async (code, given) => {
+    const [patch, ...others] = patches.filter(({ match }) => match.every((part) => (typeof part === "string" ? code.includes(part) : part.test(code))));
+    ok(patch && !others.length, `${others.length + !!patch} patches for ${code}`);
+    await vm.runInContext(`(${patch.source(code)})`, page)(...given);
+    return order.splice(0).join();
+  };
+  const read = (hash) => (page.said(`read ${hash}`), 1);
+  is(
+    await run('async function(doc,x){let found={},none=[],all=doc.attemptActiveDocumentSave("save-as-actual");for(let h of all){let b=x.Files.getCompressedImage(h);b?found[h]=b:none.push(h)}}', [{ attemptActiveDocumentSave: () => ["h1", "h2"] }, { Files: { getCompressedImage: read } }]),
+    "back h1,h2,there,read h1,read h2",
+    "as it's saved",
+  );
+  is(
+    await run('(x,y)=>{async function get(h){try{return(0,x.now)().getImageBytes(h)}catch{return await y.loadImageByHash(h),(0,x.now)().getImageBytes(h)}}return get("h1")}', [{ now: () => ({ getImageBytes: read }) }, {}]),
+    "back h1,there,read h1",
+    "for a plugin",
+  );
 });
 await check("only image files Figma downloaded and Ligma has the very bytes of are let go of", async () => {
   const { put, free, length, isBytes, value, disk, held, imageFiles, bytesOf, array, download, until, reads } = engine();

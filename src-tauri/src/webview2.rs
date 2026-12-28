@@ -898,6 +898,7 @@ mod tests {
             "files" => image_files::ask("test", &body, |hash| Some(files.join(hash)), || {
                 unsafe { post(&core, &environment, "test files", image_files::PART_BYTES, "ligmaFiles") }.unwrap();
             }),
+            "files-back" => image_files::read_all("test", &body),
             _ => key.strip_prefix("file-").map_or(Answer::Refused, |asked| image_files::read("test", asked, |number| shared_with("test files", image_files::PART_BYTES, number))),
         };
         unsafe {
@@ -933,6 +934,21 @@ mod tests {
                 said.push(format!("{size} KB as {how} in {took:?} ms"));
             }
         }
+        // Many at once, as before they're all read, and how long the page
+        // stood still for at most meanwhile
+        page.run("window.back = async (hashes) => { let last = performance.now(), still = 0; const from = last;
+                const timer = setInterval(() => { const now = performance.now(); still = Math.max(still, now - last); last = now; }, 1);
+                const answer = await fetch('/__ligma_native/test/files-back', { method: 'POST', body: JSON.stringify(hashes) }), bytes = new Uint8Array(await answer.arrayBuffer());
+                const took = performance.now() - from; clearInterval(timer);
+                window.all = [answer.status, bytes.length, bytes.length > 0 && [0, bytes.length - 1].map((at) => bytes[at] === last70[at % 70000]).join(), Math.round(took * 10) / 10, Math.round(still * 10) / 10]; }");
+        page.run("read('image70', 70e3); window.last70 = last");
+        for _ in 0..3 {
+            page.run("window.all = null; back(Array(58).fill('image70'))");
+            till("window.all?.slice(0, 3)", "[200,4060000,\"true,true\"]");
+            said.push(format!("58 of 70 KB at once in {} ms, the page still for {} of it", page.run("all[3]"), page.run("all[4]")));
+        }
+        page.run("window.all = null; back(['image70', 'another'])");
+        till("window.all?.[0]", "409");
         assert_eq!(page.run("[ask('another').status, ask(`another-${memory.number}-0`).status, ask(`image70-${memory.number + 1}-0`).status, ask(`image70-${memory.number}-70001`).status]"), "[409,409,409,409]");
         let trips = "(() => { const took = Array.from({ length: 40 }, () => { const from = performance.now(); ask('another'); return performance.now() - from; }).sort((a, b) => a - b); return [took[0], took[20], took[39]].map((ms) => Math.round(ms * 10) / 10); })()";
         said.push(format!("{} ms to be told no, the least, median and most", page.run(trips)));

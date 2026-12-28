@@ -20,7 +20,7 @@
   const EVERY = 5000;
   // Smaller ones aren't worth it
   const LEAST = 16 << 10;
-  const files = (hook.imageFiles = { letGo: 0, letGoMB: 0, heldMB: 0, read: 0, readMB: 0, readMs: 0, longestMs: 0, off: null });
+  const files = (hook.imageFiles = { letGo: 0, letGoMB: 0, heldMB: 0, read: 0, readMB: 0, readMs: 0, longestMs: 0, ahead: 0, aheadMs: 0, off: null });
   const off = (why) => {
     files.off ??= String(why).slice(0, 200);
   };
@@ -92,13 +92,13 @@
   }
 
   // Each file Figma's downloaded by its image's hash: its array, held only by
-  // whoever else does, its bytes, when it came or was last read back, and how
-  // many entries have been let go of
+  // whoever else does, its bytes, when it came or was last read back, and the
+  // entries let go of
   const known = new Map();
   const fileOf = new WeakMap();
   const note = (hash, array) => {
     if (typeof hash !== "string" || !(array instanceof Uint8Array) || array.length < LEAST) return;
-    const file = { hash, array: new WeakRef(array), bytes: array.length, since: performance.now(), letGo: 0 };
+    const file = { hash, array: new WeakRef(array), bytes: array.length, since: performance.now(), letGo: new Set() };
     fileOf.set(array, file);
     known.set(hash, file);
   };
@@ -188,7 +188,7 @@
     lengths.delete(entry);
     delete behind[entry];
     slots[entry] = value;
-    file.letGo--;
+    file.letGo.delete(entry);
     files.letGo--;
     files.letGoMB -= file.bytes / 1e6;
   };
@@ -206,10 +206,82 @@
     });
     delete slots[entry];
     lengths.set(entry, file.bytes);
-    file.letGo++;
+    file.letGo.add(entry);
     files.letGo++;
     files.letGoMB += file.bytes / 1e6;
   };
+
+  // Those about to be read, brought back first, many in one request that the
+  // page doesn't stand still for. Reading one takes it a trip through the
+  // browser, 2 ms or so but tens on a busy computer, and Figma reads a whole
+  // file's in one go. Any that don't come are read as they're looked at, and
+  // whoever's to read one waits no longer than `patience` for the next to.
+  // None are let go of till all have come, as the first would be by then
+  const BATCH = 4 << 20;
+  const PATIENCE = 5000;
+  // For a single image, which takes no time to read on most computers
+  const LITTLE = 300;
+  const next = new Set();
+  let brought = [];
+  let turn = null;
+  let late = null;
+  const batch = async () => {
+    const asked = [];
+    let size = 0;
+    for (const file of next) {
+      if (asked.length && size + file.bytes > BATCH) break;
+      asked.push(file);
+      size += file.bytes;
+    }
+    const from = performance.now();
+    try {
+      const answer = await fetch(`${to}files-back`, { method: "POST", body: JSON.stringify(asked.map((file) => file.hash)), cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(PATIENCE) });
+      const all = answer.status === 200 ? new Uint8Array(await answer.arrayBuffer()) : [];
+      if (all.length !== size) throw new Error(`${answer.status}, ${all.length} of ${size} bytes`);
+      let at = 0;
+      for (const file of asked) {
+        const array = file.array.deref() ?? all.slice(at, at + file.bytes);
+        at += file.bytes;
+        fileOf.set(array, file);
+        file.array = new WeakRef(array);
+        for (const entry of [...file.letGo]) put(entry, file, array);
+        brought.push(file);
+        files.ahead++;
+      }
+    } catch {
+      next.clear();
+    }
+    files.aheadMs += performance.now() - from;
+    for (const file of asked) next.delete(file);
+    turn = next.size ? batch() : null;
+    if (turn) return;
+    for (const file of brought) file.since = performance.now();
+    brought = [];
+  };
+  files.back = async (hashes, patience = PATIENCE) => {
+    const wanted = Array.from(hashes, (hash) => known.get(hash)).filter((file) => file?.letGo.size);
+    for (const file of wanted) next.add(file);
+    if (wanted.length) turn ??= batch();
+    while (wanted.some((file) => next.has(file))) {
+      const now = turn;
+      if (patience < PATIENCE && late === now) return;
+      if (await Promise.race([now, new Promise((resolve) => setTimeout(resolve, patience, "late"))])) return void (late = now);
+    }
+  };
+  window.__ligmaModules?.patch([
+    {
+      // Saving a copy of the file, with all of its images
+      match: ["attemptActiveDocumentSave(", "save-as-actual", /;for\(let ([\w$]+) of [\w$]+\)\{let ([\w$]+)=[\w$]+\.[\w$]+\.getCompressedImage\(\1\);\2\?/],
+      source: (source) => source.replace(/;(for\(let ([\w$]+) of ([\w$]+)\)\{let ([\w$]+)=[\w$]+\.[\w$]+\.getCompressedImage\(\2\);\4\?)/, ";await window.__ligmaHook?.imageFiles?.back?.($3);$1"),
+    },
+    {
+      // An image's bytes for a plugin, or for Ligma as it brings back those
+      // of an export
+      match: ["getImageBytes(", "loadImageByHash(", /\basync function [\w$]+\(([\w$]+)\)\{try\{return\(0,[\w$]+\.[\w$]+\)\(\)\.getImageBytes\(\1\)/],
+      source: (source) =>
+        source.replace(/(\basync function [\w$]+\(([\w$]+)\)\{)(?=try\{return\(0,[\w$]+\.[\w$]+\)\(\)\.getImageBytes\(\2\))/, `$1await window.__ligmaHook?.imageFiles?.back?.([$2],${LITTLE});`),
+    },
+  ]);
 
   const hex = (buffer) => Array.from(new Uint8Array(buffer), (byte) => byte.toString(16).padStart(2, "0")).join("");
   const idle = () => new Promise((resolve) => requestIdleCallback(resolve, { timeout: 2000 }));
@@ -217,13 +289,13 @@
   const round = async () => {
     if (hook.pushTo) to = location.origin + hook.pushTo;
     if (!slots || !to) return;
-    const unread = (file) => performance.now() - file.since > UNREAD;
+    const unread = (file) => !turn && performance.now() - file.since > UNREAD;
     const asked = new Map();
     const digests = {};
     let held = 0;
     for (const [hash, file] of known) {
       const array = file.array.deref();
-      if (!array && !file.letGo) known.delete(hash);
+      if (!array && !file.letGo.size) known.delete(hash);
       if (!array) continue;
       held += file.bytes;
       if (!unread(file)) continue;

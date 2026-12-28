@@ -179,6 +179,13 @@ pub fn page_gone(tab: &str) {
     pages().0.lock().unwrap().remove(tab);
 }
 
+/// The files of the images in `asked`, one after the other, for tab `tab`'s
+/// page to have before it's to wait for them
+pub fn read_all(tab: &str, asked: &[u8]) -> Answer {
+    let read = |hashes: Vec<String>| hashes.iter().map(|hash| pages().read(tab, hash)).collect::<Option<Vec<_>>>();
+    serde_json::from_slice(asked).ok().and_then(read).map_or(Answer::Refused, |files| Answer::Bytes(files.concat()))
+}
+
 /// Lets go of those of tabs with no page, asleep ones too
 pub fn let_go_closed(open: impl Fn(&str) -> bool) {
     pages().let_go_closed(open);

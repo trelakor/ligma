@@ -254,6 +254,8 @@ fn handed(tab: &str, key: &str, body: Vec<u8>, share: impl FnOnce()) -> Answer {
         return image_files::read(tab, asked, |number| crate::webview2::shared_with(tab, image_files::PART_BYTES, number));
     } else if key == "files" {
         return image_files::ask(tab, &body, spilled, share);
+    } else if key == "files-back" {
+        return image_files::read_all(tab, &body);
     } else if key.starts_with('f') {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| super::render::trace(|| "frames come over HTTP, not shared memory".into()));
