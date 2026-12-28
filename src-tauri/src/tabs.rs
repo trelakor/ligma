@@ -1692,15 +1692,22 @@ fn show_or_hide(app: &AppHandle, ids: Vec<u32>) -> tauri::Result<()> {
 /// order, and focuses `focus`, one of them. Both must be file tabs in it,
 /// and neither Home
 fn split_pair(app: &AppHandle, window: &str, first: u32, second: u32, focus: u32) -> tauri::Result<()> {
-    {
-        let state = app.state::<Tabs>().inner().0.lock().unwrap();
-        let fits = |id: u32| state.tabs_in(window).any(|tab| tab.id == id && tab.file_key.is_some());
-        if !state.split_view || first == second || first == HOME_ID || second == HOME_ID || !fits(first) || !fits(second) {
-            return Ok(());
-        }
+    let fits = |state: &TabState| {
+        let fits = |id: u32| id != HOME_ID && state.tabs_in(window).any(|tab| tab.id == id && tab.file_key.is_some());
+        state.split_view && first != second && fits(first) && fits(second)
+    };
+    if !fits(&app.state::<Tabs>().inner().0.lock().unwrap()) {
+        return Ok(());
     }
     end_split(app, window);
-    app.state::<Tabs>().inner().0.lock().unwrap().splits.insert(window.to_owned(), [first, second]);
+    {
+        let mut state = app.state::<Tabs>().inner().0.lock().unwrap();
+        // One may have been closed or moved meanwhile
+        if !fits(&state) {
+            return Ok(());
+        }
+        state.splits.insert(window.to_owned(), [first, second]);
+    }
     crate::split::begun();
     fit_tab_bar(app, window);
     // Each selected in turn, so both are awake and shown
@@ -2159,6 +2166,8 @@ fn close_tabs(app: &AppHandle, ids: &[u32]) -> tauri::Result<()> {
         }
         (next, emptied)
     };
+    // And any begun meanwhile, before they were gone
+    end_splits_of(app, &ids);
     for next in next {
         select(app, next)?;
     }

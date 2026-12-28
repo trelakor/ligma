@@ -1374,6 +1374,8 @@ once! {
     a_half_selected_after_both_slept: "open 0; open 1; split 0 1; rest; select 1";
     /// It ended before it was known to be told of, and its tab bar was dead
     webview2_ended_as_a_window_was_made: "open 0; open 1; + webview2 300; + out 1";
+    /// The split was with a tab that's gone
+    closed_as_its_split: "open 0; open 1; open 2; split 2 1; split 0 2; + close 3";
     /// It was left blank
     crashed_again: "open 0; crash 0; crash 0";
 }
