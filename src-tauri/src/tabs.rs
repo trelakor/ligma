@@ -1720,8 +1720,14 @@ fn end_splits_of(app: &AppHandle, ids: &[u32]) {
     }
 }
 
-/// Clips window `window`'s split tabs to their halves, for its focused one
+/// Clips window `window`'s split tabs to their halves, for its focused one. On
+/// the main thread, as in `layout`
 fn layout_split(app: &AppHandle, window: &str) {
+    let (handle, window) = (app.clone(), window.to_owned());
+    let _ = app.run_on_main_thread(move || layout_split_now(&handle, &window));
+}
+
+fn layout_split_now(app: &AppHandle, window: &str) {
     let found = {
         let state = app.state::<Tabs>().inner().0.lock().unwrap();
         state.splits.get(window).copied().and_then(|pair| {
@@ -1767,8 +1773,14 @@ fn show_snapshot(app: &AppHandle, window: &str, snapshot: Option<&str>) {
 /// Sizes the tab bar's webview to the bar, or to the whole window while it
 /// shows a snapshot. Kept off the area under the bar otherwise: tab webviews
 /// lie on top of it there, and WebKit would never see the mouse leave the
-/// bar, leaving the last hovered tab highlighted
+/// bar, leaving the last hovered tab highlighted. On the main thread, as in
+/// `layout`
 fn fit_tab_bar(app: &AppHandle, label: &str) {
+    let (handle, label) = (app.clone(), label.to_owned());
+    let _ = app.run_on_main_thread(move || fit_tab_bar_now(&handle, &label));
+}
+
+fn fit_tab_bar_now(app: &AppHandle, label: &str) {
     let (Some(window), Some(bar)) = (app.get_window(label), app.get_webview(label)) else {
         return;
     };
@@ -3426,8 +3438,14 @@ pub fn apply_scale(app: &AppHandle) {
     layout(app);
 }
 
-/// Refits tab webviews to their windows. Call on resize
+/// Refits tab webviews to their windows. Call on resize. On the main thread,
+/// or a window sized meanwhile would be fitted to how it was
 pub fn layout(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || layout_now(&handle));
+}
+
+fn layout_now(app: &AppHandle) {
     for window in tab_windows(app) {
         let Ok(bounds) = tab_bounds(app, &window) else {
             continue;
@@ -3437,7 +3455,7 @@ pub fn layout(app: &AppHandle) {
                 let _ = webview.set_bounds(bounds);
             }
         }
-        fit_tab_bar(app, window.label());
+        fit_tab_bar_now(app, window.label());
     }
     crate::split::forget_placed();
     crate::native_renderer::tabs_placed();
