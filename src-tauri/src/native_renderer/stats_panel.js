@@ -61,6 +61,7 @@
       state.input = null;
     }
     state.made = now - state.from;
+    state.raf ||= requestAnimationFrame(loop);
   };
   const input = (event) => {
     if (state.measuring) state.input = event.timeStamp;
@@ -94,19 +95,20 @@
   wrap(window.MessagePort?.prototype, "postMessage", (port, args) => {
     if (args[0]?.method !== "sendCanvasFrameToRenderWorker" || heard.has(port)) return;
     heard.add(port);
-    port.addEventListener("message", (event) => {
+    const answered = (event) => {
       if (event.data?.result?.frameApplied) drew();
-    });
+    };
+    port.addEventListener("message", answered);
+    state.restore.push(() => port.removeEventListener("message", answered));
   });
 
-  // A frame of the browser's: Figma's drawing in the one before is done
+  // A frame of the browser's: Figma's drawing in the one before is done. Only
+  // asked for while there's one to be done, as it'd have the page draw at rest
   const loop = (now) => {
-    if (!state.measuring) {
-      state.raf = 0;
-      return;
-    }
-    if (state.frame != null && state.frame !== now) done();
-    state.raf = requestAnimationFrame(loop);
+    state.raf = 0;
+    if (!state.measuring) return;
+    if (state.frame !== now) done();
+    if (state.made != null) state.raf = requestAnimationFrame(loop);
   };
 
   const push = (record, frames) => {
@@ -460,7 +462,6 @@
     // since, and the frames Figma drew since the last tick out
     tick(model) {
       state.measuring = model.active === "figma";
-      if (state.measuring && !state.raf) state.raf = requestAnimationFrame(loop);
       if (!state.measuring) state.timed = [];
       const out = state.timed;
       state.timed = [];

@@ -1,5 +1,5 @@
-// What Ligma's canvas renderer runs in Figma's page, page_hook.js, rows.js and page.js,
-// against stand-ins for the page, in node alone:
+// What Ligma's canvas renderer runs in Figma's page, page_hook.js, rows.js, page.js and
+// stats_panel.js, against stand-ins for the page, in node alone:
 //
 //   npm run test:page
 //
@@ -7,8 +7,8 @@
 // up or memory for longer than it's needed: files of images already decoded,
 // all of a wide frame's layers at once, or work while nothing's traced or the
 // tab's hidden. Then what each frame Figma sends costs its page, by what's
-// going on, is counted. Takes another page_hook.js and page.js to run instead,
-// to compare with
+// going on, is counted. Takes another page_hook.js, page.js and
+// stats_panel.js to run instead, to compare with
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -25,6 +25,7 @@ const hookCode = read(process.argv[2] ?? path.join(from, "page_hook.js"));
 // Part of page_hook.js before
 const rowsCode = hookCode.includes("ligma-native-rows") ? "" : read(path.join(from, "rows.js"));
 const pageCode = read(process.argv[3] ?? path.join(from, "page.js"));
+const statsCode = read(process.argv[4] ?? path.join(from, "stats_panel.js"));
 
 const page = globalThis;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -655,6 +656,36 @@ await check("images still come whole where Ligma answers parts late, never, or s
       pageCode.replace("ANSWERED_IN_MS = 5000", "ANSWERED_IN_MS = 200"),
     );
   }
+});
+await check("Show stats times what Figma's renderer draws, and doesn't wake the page while it draws nothing", async () => {
+  const shown = async (count) => {
+    let woken = 0;
+    for (let i = 0; i < count; i++) {
+      const due = page.frames.splice(0);
+      woken += due.length;
+      page.document.timeline.currentTime += 8;
+      for (const callback of due) callback(page.document.timeline.currentTime);
+      await wait(4);
+    }
+    return woken;
+  };
+  const stats = (0, eval)(statsCode);
+  try {
+    stats.tick({ active: "figma" });
+    await shown(20);
+    is(await shown(20), 0, "woken with nothing drawn");
+    for (let i = 0; i < 5; i++) {
+      new GPUQueue().submit([]);
+      await shown(1);
+    }
+    await shown(3);
+    is([stats.tick({ active: "figma" }).length, stats.tick({ active: "figma" }).length], [5, 0], "frames timed, and again");
+  } finally {
+    stats.remove();
+  }
+  new GPUQueue().submit([]);
+  await shown(20);
+  is(await shown(5), 0, "woken once it's gone");
 });
 // What each frame costs the page by what's going on, with layout guides shown,
 // as they are at first: reads of Figma's plugin API and the layers it makes for
