@@ -99,12 +99,13 @@ pub const PAGE_JS: &str = r##"(() => {
     };
 
   // A factory's source is `id(module, exports, require) {…}` or
-  // `function (…) {…}`, either of which reads as a method in an object
+  // `function (…) {…}`. Read as a function in brackets it's compiled there
+  // and then, not gone through first and compiled as it's run right after
   const rewrite = (factory, patch, source) => {
     try {
       const next = patch.source(source);
       if (typeof next !== "string" || next === source) return factory;
-      const made = Object.values((0, eval)(`({${next}})`))[0];
+      const made = (0, eval)(`(function${next.slice(next.indexOf("("))})`);
       return typeof made === "function" ? made : factory;
     } catch {
       return factory;
