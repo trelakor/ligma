@@ -324,11 +324,17 @@ pub(super) fn tent_layer(canvas: &Canvas, kit: &Kit, radius: f32, device: f32, b
 }
 
 /// Figma's fractal noise, which its noise and texture effects are made of:
-/// three octaves of gradient noise on a grid hashed the way Figma does
+/// three octaves of gradient noise on a grid hashed the way Figma does. Its
+/// first uniform is `LEAST`
 const FBM: &str = r#"
+uniform float least;
+
 float cellHash(float2 cell) {
     float t = dot(cell, float2(12.9898, 78.233));
-    t = t - floor(t / 3.14159) * 3.14159;
+    // Rounded before it's taken away, as Figma's is: the hash is down to the
+    // last bit, which as one step the GPU keeps more of
+    float turns = max(floor(t / 3.14159) * 3.14159, least);
+    t = t - turns;
     return fract(sin(t * 2.71828) * 438.5453 + 1.73205);
 }
 
@@ -365,6 +371,24 @@ float fbm(float3 a, float3 b, float3 c, float2 q) {
     return gradientNoise(a, q) + gradientNoise(b, q * 2.0) / 2.0 + gradientNoise(c, q * 4.0) / 4.0;
 }
 "#;
+
+/// Less than anything `FBM` works out, which the GPU's compiler isn't to know
+pub(super) const LEAST: f32 = -1e30;
+
+/// `FBM` for what Skia draws without a GPU, where its sines are too far off
+/// for the hashes made of them to come out as a GPU's
+fn fbm_by_hand() -> String {
+    const SINE: &str = r#"
+float sine(float x) {
+    float turns = floor(x / 3.14159265 + 0.5);
+    float r = ((x - turns * 3.140625) - turns * 0.0009670257568359375) - turns * 6.2771141529083252e-7;
+    float q = r * r;
+    float s = r + r * q * (-0.16666667 + q * (0.0083333310 + q * (-0.00019840874 + q * (0.0000027525562 - q * 0.000000023889859))));
+    return s * (1.0 - 2.0 * (turns - 2.0 * floor(turns / 2.0)));
+}
+"#;
+    format!("{SINE}{}", FBM.replace("sin(", "sine("))
+}
 
 /// Figma's noise effect: three octaves of hashed gradient noise in node
 /// space, one field a channel, of which values in a band as wide as the
@@ -420,19 +444,21 @@ half4 grain(float2 p) {
 /// Its grain where a pixel's middle is
 const NOISE_AT: &str = "half4 main(float2 p) { return grain(p); }";
 
-/// Its grain smoothed between the middles of texels, `texels` to a unit, as
-/// Figma draws a layer turned in three dimensions flat first, then takes
-/// what shows from that
-const NOISE_BETWEEN: &str = r#"
-uniform float texels;
-
+/// Its grain at 16 places in a pixel on average, as `IN_A_PIXEL` has them,
+/// where it's on a layer turned in three dimensions. Figma draws those flat
+/// first, at more texels than show, then averages what's in each pixel
+const NOISE_IN_A_PIXEL: &str = r#"
 half4 main(float2 p) {
-    float2 q = p * texels - 0.5;
-    float2 part = fract(q);
-    float2 at = (floor(q) + 0.5) / texels;
-    float2 next = at + 1.0 / texels;
-    half4 above = mix(grain(at), grain(float2(next.x, at.y)), half(part.x));
-    return mix(above, mix(grain(float2(at.x, next.y)), grain(next), half(part.x)), half(part.y));
+    float2x2 footprint = seen(p);
+    half4 sum = half4(0);
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            float2 o = float2(mod(float(i), 2.0), floor(float(i) / 2.0)) * 0.5 - 0.25;
+            o += float2(mod(float(j) * 2.0 + 1.0, 5.0), float(j)) * 0.125 - 0.1875;
+            sum += grain(p + footprint * o);
+        }
+    }
+    return sum / 16.0;
 }
 "#;
 
@@ -783,7 +809,9 @@ pub struct Kit {
     pub(super) noise_over: Option<Blender>,
     pub(super) texture: Option<RuntimeEffect>,
     glass: [OnceCell<Option<RuntimeEffect>>; 3],
-    noise_between: OnceCell<Option<RuntimeEffect>>,
+    noise_seen: OnceCell<Option<RuntimeEffect>>,
+    noise_by_hand: OnceCell<Option<RuntimeEffect>>,
+    texture_by_hand: OnceCell<Option<RuntimeEffect>>,
     /// An image's texels as they are, in a pixel and in a sample of one, and
     /// smoothed into each other
     pub(super) nearest: [Option<RuntimeEffect>; 2],
@@ -821,7 +849,7 @@ impl Kit {
             .and_then(|effect| effect.make_blender(Data::new_copy(&[]), None));
         let sampled = |at: &str| [IN_A_PIXEL, IN_A_SAMPLE].map(|main| RuntimeEffect::make_for_shader(format!("{at}{main}"), None).map_err(|error| log::warn!("native renderer: sampling: {error}")).ok());
         let (nearest, smoothed) = (sampled(NEAREST), sampled(SMOOTHED));
-        Self { blenders, diamond, luminance, divide, tent, noise, noise_over, texture, glass: Default::default(), noise_between: OnceCell::new(), nearest, smoothed, seen: Default::default(), patterns: RefCell::new(HashMap::new()) }
+        Self { blenders, diamond, luminance, divide, tent, noise, noise_over, texture, glass: Default::default(), noise_seen: OnceCell::new(), noise_by_hand: OnceCell::new(), texture_by_hand: OnceCell::new(), nearest, smoothed, seen: Default::default(), patterns: RefCell::new(HashMap::new()) }
     }
 
     /// `GLASS`, made once something's drawn with it, as few pages have any.
@@ -836,9 +864,32 @@ impl Kit {
 
     /// `NOISE` as it is on a layer turned in three dimensions, made once
     /// there's one
-    pub(super) fn noise_between(&self) -> Option<&RuntimeEffect> {
-        let make = || RuntimeEffect::make_for_shader(format!("{FBM}{NOISE}{NOISE_BETWEEN}"), None).map_err(|error| log::warn!("native renderer: noise: {error}")).ok();
-        self.noise_between.get_or_init(make).as_ref()
+    pub(super) fn noise_seen(&self) -> Option<&RuntimeEffect> {
+        let make = || RuntimeEffect::make_for_shader(format!("{FBM}{NOISE}{SEEN}{NOISE_IN_A_PIXEL}"), None).map_err(|error| log::warn!("native renderer: noise: {error}")).ok();
+        self.noise_seen.get_or_init(make).as_ref()
+    }
+
+    /// `noise` drawn without a GPU, as pattern tiles are
+    pub(super) fn noise_by_hand(&self) -> Option<&RuntimeEffect> {
+        let make = || RuntimeEffect::make_for_shader(format!("{}{NOISE}{NOISE_AT}", fbm_by_hand()), None).map_err(|error| log::warn!("native renderer: noise: {error}")).ok();
+        self.noise_by_hand.get_or_init(make).as_ref()
+    }
+
+    /// `texture` drawn without a GPU, as pattern tiles are
+    pub(super) fn texture_by_hand(&self) -> Option<&RuntimeEffect> {
+        let make = || RuntimeEffect::make_for_shader(format!("{}{TEXTURE}", fbm_by_hand()), None).map_err(|error| log::warn!("native renderer: texture: {error}")).ok();
+        self.texture_by_hand.get_or_init(make).as_ref()
+    }
+
+    /// `NEAREST` or `SMOOTHED` seen in perspective, for a whole pixel or for
+    /// one of 16 places in it, made once there's need of it
+    fn seen(&self, smooth: bool, aa: bool) -> Option<&RuntimeEffect> {
+        let within = !aa as usize;
+        let make = || {
+            let main = [IN_A_PIXEL, IN_A_SAMPLE][within].replace("main(float2 p) {", "main(float2 p) {\n    float2x2 footprint = seen(p);");
+            RuntimeEffect::make_for_shader(format!("{}{SEEN}{main}", [NEAREST, SMOOTHED][smooth as usize]), None).map_err(|error| log::warn!("native renderer: sampling in perspective: {error}")).ok()
+        };
+        self.seen[smooth as usize][within].get_or_init(make).as_ref()
     }
 
     /// Forgets pattern tiles drawn without image `key`, or all of them
@@ -1289,7 +1340,7 @@ impl<'a> Encoder<'a> {
         let texture = self.kit.texture.as_ref()?;
         let size = effect.noise_size_vector.unwrap_or(Vec2 { x: effect.noise_size.unwrap_or(1.0), y: effect.noise_size.unwrap_or(1.0) });
         let (w, h) = node.size;
-        let values = [(1.0 / size.x.max(1e-3)) as f32, (1.0 / size.y.max(1e-3)) as f32, (w / 2.0) as f32, (h / 2.0) as f32];
+        let values = [LEAST, (1.0 / size.x.max(1e-3)) as f32, (1.0 / size.y.max(1e-3)) as f32, (w / 2.0) as f32, (h / 2.0) as f32];
         let mut uniforms = Vec::with_capacity((values.len() + 18) * 4);
         for value in values.into_iter().chain(self.scene.noise_octaves.iter().take(18).copied()) {
             uniforms.extend_from_slice(&value.to_le_bytes());
@@ -1896,6 +1947,7 @@ impl<'a> Encoder<'a> {
         let secondary = effect.secondary_color.unwrap_or(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.25 });
         let (w, h) = node.size;
         let values = [
+            LEAST,
             (1.0 / size.x.max(1e-3)) as f32,
             (1.0 / size.y.max(1e-3)) as f32,
             (w / 2.0) as f32,
@@ -2016,8 +2068,8 @@ pub(super) fn tile_scale(tile: Rect, scale: f32) -> Option<f32> {
 /// A pattern's tile drawn into an image at `scale` texels a unit, and how
 /// much wider and higher in texels it is than what repeats, which needn't be
 /// whole texels. One with `images` in it is drawn where it's used, as they're
-/// on the GPU
-pub(super) fn tile_image(picture: &skia_safe::Picture, tile: Rect, scale: f32, images: bool) -> Option<(Image, [f32; 2])> {
+/// on the GPU, and one that's `slow` a band at a time on a few threads
+pub(super) fn tile_image(picture: &skia_safe::Picture, tile: Rect, scale: f32, images: bool, slow: bool) -> Option<(Image, [f32; 2])> {
     let (across, down) = (tile.width() * scale, tile.height() * scale);
     // To the nearest, so there's none whose middle's past the tile, clear
     let (w, h) = (across.round().max(1.0), down.round().max(1.0));
@@ -2028,11 +2080,29 @@ pub(super) fn tile_image(picture: &skia_safe::Picture, tile: Rect, scale: f32, i
     }
     // As Vello's atlas takes them
     let info = skia_safe::ImageInfo::new((w as i32, h as i32), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
-    let mut surface = skia_safe::surfaces::raster(&info, None, None)?;
-    let canvas = surface.canvas();
-    canvas.scale((scale, scale));
-    canvas.draw_picture(picture, None, None);
-    Some((surface.image_snapshot(), gap))
+    let row = 4 * w as usize;
+    // As many whatever it runs on, as where a band starts is in how what's
+    // worked out in it rounds
+    let bands = if slow { ((w * h / 2048.0) as usize).clamp(1, 8) } else { 1 };
+    let mut texels = vec![0u8; row * h as usize];
+    let high = (h as usize).div_ceil(bands);
+    let draw = |(band, texels): (usize, &mut [u8])| {
+        let info = info.with_dimensions((w as i32, (texels.len() / row) as i32));
+        let mut surface = skia_safe::surfaces::wrap_pixels(&info, texels, row, None)?;
+        let canvas = surface.canvas();
+        canvas.translate((0.0, -((band * high) as f32)));
+        canvas.scale((scale, scale));
+        canvas.draw_picture(picture, None, None);
+        Some(())
+    };
+    let mut parts = texels.chunks_mut(row * high).enumerate();
+    std::thread::scope(|scope| {
+        let first = parts.next();
+        let others: Vec<_> = parts.map(|part| scope.spawn(|| draw(part))).collect();
+        draw(first?)?;
+        others.into_iter().try_for_each(|other| other.join().ok()?)
+    })?;
+    Some((skia_safe::images::raster_from_data(&info, Data::new_copy(&texels), row)?, gap))
 }
 
 /// A pattern's tile drawn into `image`, which `local` repeats over a node
@@ -2050,12 +2120,9 @@ pub(super) fn pattern_shader(kit: &Kit, image: &Image, gap: [f32; 2], moved: [bo
     let within = !aa as usize;
     let cast = cast.map(|opacity| cut_out(casts_from(opacity)));
     if to_device.has_perspective() {
-        let effect = kit.seen[smooth as usize][within].get_or_init(|| {
-            let main = [IN_A_PIXEL, IN_A_SAMPLE][within].replace("main(float2 p) {", "main(float2 p) {\n    float2x2 footprint = seen(p);");
-            RuntimeEffect::make_for_shader(format!("{}{SEEN}{main}", [NEAREST, SMOOTHED][smooth as usize]), None).map_err(|error| log::warn!("native renderer: sampling in perspective: {error}")).ok()
-        });
+        let effect = kit.seen(smooth, aa)?;
         let shown = Some(&to_device);
-        return if smooth { smoothed(effect.as_ref()?, image, TileMode::Repeat, cast, gap, moved, local, &back, shown) } else { averaged(effect.as_ref()?, image, TileMode::Repeat, cast, local, &back, shown) };
+        return if smooth { smoothed(effect, image, TileMode::Repeat, cast, gap, moved, local, &back, shown) } else { averaged(effect, image, TileMode::Repeat, cast, local, &back, shown) };
     }
     if !smooth {
         return averaged(kit.nearest[within].as_ref()?, image, TileMode::Repeat, cast, local, &back, None);
@@ -2063,8 +2130,16 @@ pub(super) fn pattern_shader(kit: &Kit, image: &Image, gap: [f32; 2], moved: [bo
     smoothed(kit.smoothed[within].as_ref()?, image, TileMode::Repeat, cast, gap, moved, local, &back, None)
 }
 
+/// `image`, which `local` places, seen in perspective by `to_device`: each
+/// pixel the average of the texels under it, smoothed into each other
+pub(super) fn seen_shader(kit: &Kit, image: &Image, local: &Matrix, to_device: &Matrix) -> Option<Shader> {
+    let shown = Matrix::concat(to_device, local);
+    let effect = kit.seen(true, true)?;
+    smoothed(effect, image, TileMode::Decal, None, [0.0; 2], [false; 2], local, &shown.invert()?, Some(&shown))
+}
+
 /// `shown` column by column, as shaders have it, or none of it
-fn columns(shown: Option<&Matrix>) -> Vec<f32> {
+pub(super) fn columns(shown: Option<&Matrix>) -> Vec<f32> {
     let mut v = [0.0f32; 9];
     shown.map(|shown| shown.get_9(&mut v)).map_or(Vec::new(), |_| vec![v[0], v[3], v[6], v[1], v[4], v[7], v[2], v[5], v[8]])
 }

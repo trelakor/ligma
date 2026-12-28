@@ -19,7 +19,7 @@ use skia_safe::canvas::{SaveLayerFlags, SaveLayerRec};
 use skia_safe::gradient::{shaders as gradients, Colors, Gradient, Interpolation};
 use skia_safe::{
     color_filters, image_filters, BlendMode, Blender, Canvas, ClipOp, Color4f, ColorChannel, Data, FilterMode, Matrix, MipmapMode, Paint, Path, Picture,
-    PictureRecorder, Point, Rect, SamplingOptions, TileMode,
+    PictureRecorder, Point, RRect, Rect, SamplingOptions, TileMode,
 };
 
 use super::adjust::Adjust;
@@ -1557,7 +1557,8 @@ impl Tree {
             }
             Op::Grain if !ext.clip_to_shape => {
                 let space = Drawer::effect_space(&node);
-                let reach = GRAIN_REACH * finite(node.radius) * space.scale_x().hypot(space.skew_y());
+                // Its radius, as Figma has it: a pattern of it starts there
+                let reach = finite(node.radius) * space.scale_x().hypot(space.skew_y());
                 info.bounds = children_bounds().map(|bounds| bounds.with_outset((reach, reach)));
             }
             // A plane's drawn alone, so what blends in it reaches no
@@ -2443,6 +2444,9 @@ pub struct Drawer<'a> {
     /// Whether what casts a silhouette does wherever its shape is, see
     /// `Tree::boxed_shadow`
     whole: bool,
+    /// Whether anything it's drawn in a pattern's tile has a shader that takes
+    /// long without a GPU
+    slow: bool,
     /// The color a silhouette's drawn in, rather than in a layer of it
     shade: Option<skia_safe::ColorFilter>,
     /// The page's color, under what a background blur blurs: it shows none
@@ -2515,6 +2519,7 @@ impl<'a> Drawer<'a> {
             cast: false,
             lit: false,
             whole: false,
+            slow: false,
             shade: None,
             page: None,
             on_page: false,
@@ -2830,6 +2835,9 @@ impl<'a> Drawer<'a> {
             }
             Op::Grain => {
                 let Some(child) = node.child else { return };
+                if self.lens.is_some() && self.aa && !self.cast && self.grain_between(node, child, bounds).is_some() {
+                    return;
+                }
                 let filter = if self.cast { None } else { self.grain(node) };
                 let mut paint = Paint::default();
                 paint.set_image_filter(filter);
@@ -3717,12 +3725,13 @@ impl<'a> Drawer<'a> {
                 self.sharper_images.append(&mut inner.sharper_images);
                 self.used_images.append(&mut inner.used_images);
                 self.counts += inner.counts;
+                let slow = inner.slow;
                 drop(inner);
                 let mut picture = recorder.finish_recording_as_picture(Some(&Rect::from_size(drawn.size())))?;
                 if own {
-                    picture = laid.spread(&picture, scale, images)?;
+                    picture = laid.spread(&picture, scale, images, slow)?;
                 }
-                let image = fine.and_then(|scale| draw::tile_image(&picture, tile, scale, images));
+                let image = fine.and_then(|scale| draw::tile_image(&picture, tile, scale, images, slow));
                 let mut patterns = self.tree.patterns.lock().unwrap();
                 // Images of it at other scales go, but the last few used, as a
                 // zoom's soon back to them, or other nodes have it at those
@@ -3836,9 +3845,9 @@ impl<'a> Drawer<'a> {
     }
 
     /// What `draw` draws over `area` of the plane, blurred by `sigma`, as
-    /// Figma blurs or by a Gaussian, on `base`, in an image as `like` is, as a
-    /// shader in the plane's space
-    fn apart(&mut self, like: (Rect, f32), (sigma, gaussian): (f32, bool), base: Color4f, draw: impl FnOnce(&mut Drawer)) -> Option<skia_safe::Shader> {
+    /// Figma blurs or by a Gaussian, on `base`, in an image as `like` is, and
+    /// what places that in the plane's space
+    fn apart(&mut self, like: (Rect, f32), (sigma, gaussian): (f32, bool), base: Color4f, draw: impl FnOnce(&mut Drawer)) -> Option<(skia_safe::Image, Matrix)> {
         let (area, scale) = like;
         let size = ((area.width() * scale).ceil() as i32 + 1, (area.height() * scale).ceil() as i32 + 1);
         // What's recorded, as a pattern's tile is, has none of its own
@@ -3869,10 +3878,10 @@ impl<'a> Drawer<'a> {
         self.bigger_images.append(&mut inner.bigger_images);
         self.approximate_reason = self.approximate_reason.take().or(inner.approximate_reason.take());
         self.counts += inner.counts;
+        self.slow |= inner.slow;
         drop(inner);
         canvas.restore_to_count(1);
-        let linear = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
-        surface.image_snapshot().to_shader((TileMode::Decal, TileMode::Decal), linear, &to_image.invert()?)
+        Some((surface.image_snapshot(), to_image.invert()?))
     }
 
     /// Glass `node`: what's under it's drawn into an image as sharp as it
@@ -3880,6 +3889,7 @@ impl<'a> Drawer<'a> {
     /// seen there. Drawn in a layer of the plane it's in, which Skia then
     /// stretches over the screen, its edge would be jagged
     fn bent(&mut self, node: &Node, bounds: Rect) -> Option<()> {
+        self.slow |= self.patterns > 0;
         let look = GlassLook::of(node);
         let masked = self.glass_of.take();
         let shape = match glass_shaped(node) {
@@ -3908,12 +3918,13 @@ impl<'a> Drawer<'a> {
         // so its colors are split there too
         let clear = Color4f::new(0.0, 0.0, 0.0, 0.0);
         let base = self.page.filter(|_| self.composited(node).is_some()).unwrap_or(clear);
-        let mut from = vec![self.apart((area, scale), (sigma, false), base, |inner| inner.blurred(node))?.into()];
+        let seen = |(image, local): (skia_safe::Image, Matrix)| image.to_shader((TileMode::Decal, TileMode::Decal), SamplingOptions::new(FilterMode::Linear, MipmapMode::None), &local);
+        let mut from = vec![seen(self.apart((area, scale), (sigma, false), base, |inner| inner.blurred(node))?)?.into()];
         if let Some(shape) = shape {
             // How high it is, and its bevel
             for reach in [look.distance * 0.5, look.bevel] {
                 let sigma = draw::tent_sigma((reach * stretch) as f64);
-                from.push(self.apart((area, scale), (sigma, true), clear, |inner| inner.cast_with(shape))?.into());
+                from.push(seen(self.apart((area, scale), (sigma, true), clear, |inner| inner.cast_with(shape))?)?.into());
             }
         }
 
@@ -3979,8 +3990,16 @@ impl<'a> Drawer<'a> {
     /// Noise over what the layer drew, only where it drew
     fn noise(&mut self, node: &Node, bounds: Rect) {
         let ext = node.ext();
-        let turned = self.lens.is_some();
-        let noise = if turned { self.kit.noise_between() } else { self.kit.noise.as_ref() };
+        // Without anti-aliasing 16 samples a pixel are taken already
+        let turned = self.lens.is_some() && self.aa;
+        let noise = match () {
+            _ if self.patterns > 0 => {
+                self.slow = true;
+                self.kit.noise_by_hand()
+            }
+            _ if turned => self.kit.noise_seen(),
+            _ => self.kit.noise.as_ref(),
+        };
         let (Some(noise), Some(over)) = (noise, &self.kit.noise_over) else {
             return;
         };
@@ -3995,6 +4014,7 @@ impl<'a> Drawer<'a> {
             _ => 1.0,
         };
         let values = [
+            draw::LEAST,
             1.0 / size[0].max(1e-3),
             1.0 / size[1].max(1e-3),
             center[0],
@@ -4012,9 +4032,12 @@ impl<'a> Drawer<'a> {
         ];
         let mut uniforms = Vec::with_capacity((values.len() + 36) * 4);
         let space = Self::effect_space(node);
-        // Two texels a pixel, as Figma has it at every zoom
-        let texels = turned.then(|| (2.0 * self.device_scale() * space.scale_x().hypot(space.skew_y())).max(1e-6));
-        for value in values.into_iter().chain(octaves).chain(texels) {
+        let shown = turned.then(|| {
+            let mut shown = Matrix::concat(&self.canvas.local_to_device_as_3x3(), &space);
+            shown.post_scale((self.px, self.px), None);
+            shown
+        });
+        for value in values.into_iter().chain(octaves).chain(draw::columns(shown.as_ref())) {
             uniforms.extend_from_slice(&value.to_le_bytes());
         }
         let Some(shader) = noise.make_shader(Data::new_copy(&uniforms), &[], None) else {
@@ -4033,10 +4056,43 @@ impl<'a> Drawer<'a> {
         self.canvas.restore();
     }
 
+    /// `grain` on a layer turned in three dimensions, which Figma draws flat
+    /// first at two texels a pixel, then takes what shows from that
+    fn grain_between(&mut self, node: &Node, child: u32, bounds: Rect) -> Option<()> {
+        let filter = self.grain(node)?;
+        let m = self.canvas.local_to_device_as_3x3();
+        let Some(clip) = self.canvas.device_clip_bounds() else { return Some(()) };
+        let mut area = m.invert()?.map_rect(Rect::from(clip).with_outset((2.0, 2.0))).0;
+        if !area.is_finite() {
+            area = bounds;
+        } else if !area.intersect(bounds) {
+            return Some(());
+        }
+        let scale = (2.0 * self.device_scale()).min(MOST_UNDER_GLASS / area.width().max(area.height()));
+        let clear = Color4f::new(0.0, 0.0, 0.0, 0.0);
+        let (image, local) = self.apart((area, scale), (0.0, false), clear, |inner| {
+            let mut paint = Paint::default();
+            paint.set_image_filter(filter);
+            inner.canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+            inner.fresh = true;
+            inner.draw(child);
+            inner.canvas.restore();
+        })?;
+        let mut to_device = m;
+        to_device.post_scale((self.px, self.px), None);
+        let mut paint = Paint::default();
+        paint.set_anti_alias(false);
+        paint.set_shader(draw::seen_shader(self.kit, &image, &local, &to_device)?);
+        self.canvas.draw_rect(bounds, &paint);
+        super::emit::fill_rect(self.canvas, &bounds, Color4f::new(0.5, 0.5, 0.5, 1.0));
+        Some(())
+    }
+
     /// Figma's texture effect: what the layer drew, moved about by noise
     fn grain(&mut self, node: &Node) -> Option<skia_safe::ImageFilter> {
         let ext = node.ext();
-        let texture = self.kit.texture.as_ref()?;
+        self.slow |= self.patterns > 0;
+        let texture = if self.patterns > 0 { self.kit.texture_by_hand()? } else { self.kit.texture.as_ref()? };
         let octaves = self.tree.octaves_of(ext.seed.unwrap_or(0) as i32);
         let size = ext.noise_size.unwrap_or([1.0, 1.0]);
         let center = ext.center_point.unwrap_or([0.0, 0.0]);
@@ -4044,7 +4100,7 @@ impl<'a> Drawer<'a> {
         let scale = space.scale_x().hypot(space.skew_y());
         // Moved along the effect's own axes
         let [right, down] = [(1.0, 0.0), (0.0, 1.0)].map(|way| space.map_vector(way) * scale.max(1e-6).recip());
-        let values = [1.0 / size[0].max(1e-3), 1.0 / size[1].max(1e-3), center[0], center[1], right.x, right.y, down.x, down.y];
+        let values = [draw::LEAST, 1.0 / size[0].max(1e-3), 1.0 / size[1].max(1e-3), center[0], center[1], right.x, right.y, down.x, down.y];
         let mut uniforms = Vec::with_capacity((values.len() + 18) * 4);
         for value in values.into_iter().chain(octaves.into_iter().take(18)) {
             uniforms.extend_from_slice(&value.to_le_bytes());
@@ -4314,9 +4370,9 @@ impl Pattern {
 
     /// Its source, `picture`, drawn into an image at `scale` texels a unit and
     /// that into its tile
-    fn spread(&self, picture: &Picture, scale: f32, images: bool) -> Option<Picture> {
+    fn spread(&self, picture: &Picture, scale: f32, images: bool, slow: bool) -> Option<Picture> {
         let all = self.all();
-        let (image, _) = draw::tile_image(picture, Rect::from_size(all.size()), scale, images)?;
+        let (image, _) = draw::tile_image(picture, Rect::from_size(all.size()), scale, images, slow)?;
         let mut recorder = PictureRecorder::new();
         let canvas = recorder.begin_recording(self.tile, false);
         for (x, y) in self.copies(self.tile) {
