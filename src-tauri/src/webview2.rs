@@ -94,9 +94,10 @@ pub fn add_tab_shortcuts(webview: &Webview) {
 /// Ligma started: one started just after another ended takes on that one's
 pub static BROWSER: AtomicU32 = AtomicU32::new(0);
 
-/// Longest a webview's waited for as it's made. WebView2 may take over ten
-/// seconds to start on a busy computer
-const MAKING: Duration = Duration::from_secs(30);
+/// Longest a webview's waited for as it's made. WebView2 may take tens of
+/// seconds to start on a slow or busy computer, and Ligma can't start
+/// without one
+const MAKING: Duration = Duration::from_secs(120);
 
 /// And longest once the WebView2 there was has ended, from which an answer
 /// may never come
