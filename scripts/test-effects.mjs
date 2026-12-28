@@ -92,7 +92,8 @@ for (const node of byId.values()) node.remove ??= () => {};
 // can't be read and go on without
 const missing = new Set();
 const all = new Proxy(scope, { has: (_, name) => name in scope || !(name in globalThis), get: (_, name) => (name === Symbol.unscopables || name in scope ? scope[name] : (missing.add(name), undefined)) });
-new Function("scope", `with (scope) {${madeIn}\n${code.slice(from, to)}}`)(all);
+// `tick`, which has it start, is after what's taken
+new Function("scope", `with (scope) {${madeIn}\n${code.slice(from, to)}\nkeepLooking();}`)(all);
 
 const results = [];
 const check = (name, good, found) => {

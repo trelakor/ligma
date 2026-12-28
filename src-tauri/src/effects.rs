@@ -14878,12 +14878,19 @@ const PAGE_JS: &str = r##"(() => {
     }
   };
   const whenIdle = window.requestIdleCallback ? (run) => requestIdleCallback(run) : (run) => setTimeout(() => run({ timeRemaining: () => LOOK_FOR }), 30);
+  // Stops with the tab hidden or the setting off, till `tick` has it go on
+  let lookingOn = false;
   const lookOn = (deadline) => {
+    if (!state.on || document.visibilityState !== "visible") {
+      looking = null;
+      lookingOn = false;
+      return;
+    }
     let next = LOOK_AGAIN;
     try {
       const figma = api();
       const busy = repeating || disintegrating || crushing || filtering || filling || vectoring || restacking;
-      if (!state.on || !figma || busy || document.visibilityState !== "visible") {
+      if (!figma || busy) {
         looking = null;
       } else {
         const now = performance.now();
@@ -14909,7 +14916,11 @@ const PAGE_JS: &str = r##"(() => {
     if (next) setTimeout(() => whenIdle(lookOn), next);
     else whenIdle(lookOn);
   };
-  whenIdle(lookOn);
+  const keepLooking = () => {
+    if (lookingOn) return;
+    lookingOn = true;
+    whenIdle(lookOn);
+  };
 
   // ---------- Ligma effects in the right panel ----------
 
@@ -15416,6 +15427,7 @@ const PAGE_JS: &str = r##"(() => {
       return;
     }
     ticking ??= setInterval(keepUp, 500);
+    keepLooking();
     if (!style.isConnected && document.head) document.head.append(style);
     place();
     try {

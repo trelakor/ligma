@@ -2780,6 +2780,28 @@ const FILE_CHECKS = async (part, parts) => {
       node.fills = [own("before")];
     }
   });
+  await check("the effects aren't looked after with the tab hidden or the setting off, and are again after", async () => {
+    const counts = window.__counts;
+    // Beside the timer that has the button and section follow the panel
+    const looks = async () => {
+      await wait(500);
+      Object.assign(counts, { on: true, by: {} });
+      await wait(2000);
+      counts.on = false;
+      return counts.by.timers?.effects ?? 0;
+    };
+    const { on, rev } = JSON.parse(localStorage.getItem("ligma-effects")) ?? { on: true, rev: 1 };
+    window.__hide(true);
+    const hidden = await looks();
+    window.__hide(false);
+    const shown = await looks();
+    window.__ligmaEffects({ on: false, rev: rev + 1 });
+    const off = await looks();
+    window.__ligmaEffects({ on, rev: rev + 2 });
+    const again = await looks();
+    is([hidden <= 5, off, ...[shown, again].map((timers) => timers > 6 && timers < 14)], [true, 0, true, true], `timers hidden, off, shown and on again: ${[hidden, off, shown, again]}`);
+  });
+
   await check("what's been changed by hand on what an effect made is said before, or as, it's made again", async () => {
     const [page] = file.pages;
     const { notify } = figma;
