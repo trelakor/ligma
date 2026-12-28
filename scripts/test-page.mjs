@@ -6,15 +6,16 @@
 // Frames have to reach Ligma as Figma made them, and nothing may hold the page
 // up or memory for longer than it's needed: files of images already decoded,
 // all of a wide frame's layers at once, or work while nothing's traced or the
-// tab's hidden. Takes another page_hook.js and page.js to run instead, to
-// compare with
+// tab's hidden. Then what each frame Figma sends costs its page, by what's
+// going on, is counted. Takes another page_hook.js and page.js to run instead,
+// to compare with
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 if (!globalThis.gc) {
-  const { status } = spawnSync(process.execPath, ["--expose-gc", ...process.argv.slice(1)], { stdio: "inherit" });
+  const { status } = spawnSync(process.execPath, ["--expose-gc", "--max-semi-space-size=256", ...process.argv.slice(1)], { stdio: "inherit" });
   process.exit(status ?? 1);
 }
 
@@ -45,6 +46,7 @@ class Element {
     return null;
   }
   getBoundingClientRect() {
+    count("layouts");
     return { left: 40, top: 40, width: 1600, height: 1000, right: 1640, bottom: 1040 };
   }
 }
@@ -623,6 +625,83 @@ await check("images still come whole where Ligma answers parts late, never, or s
     );
   }
 });
+// What each frame costs the page by what's going on, with layout guides shown,
+// as they are at first: reads of Figma's plugin API and the layers it makes for
+// them, both slow, searches and layouts, bytes copied and made, and time.
+// Counted as at 125 frames a second, but for the last two
+const costs = [];
+const cost = async (name, count, { selected = 0, dragging = false, each }) => {
+  let [reads, made, copied] = [0, 0, 0];
+  const read = (object, values) => {
+    for (const key in values) Object.defineProperty(object, key, { configurable: true, enumerable: true, get: () => (reads++, values[key]) });
+    return object;
+  };
+  const grid = { pattern: "GRID", visible: true, sectionSize: 10, color: { r: 1, g: 0, b: 0, a: 0.1 } };
+  const current = read({}, { id: `0:${costs.length + 5}`, children: [] });
+  const layers = Array.from({ length: 1000 }, (_, i) => {
+    const at = [(i % 40) * 120, Math.floor(i / 40) * 120];
+    scene.set(`9:${i}`, { type: "FRAME", reversedChildrenGuids: [] });
+    return read({ parent: current, children: [] }, { id: `9:${i}`, type: "FRAME", visible: true, width: 100, height: 100, absoluteTransform: [[1, 0, at[0]], [0, 1, at[1]]], layoutGrids: i % 5 ? [] : [grid] });
+  });
+  read(current, { children: layers });
+  scene.set(`0:${costs.length + 5}`, { type: "PAGE", reversedChildrenGuids: layers.map((_, i) => `9:${i}`).reverse() });
+  Object.defineProperty(current, "selection", { get: () => (reads++, (made += selected), layers.slice(0, selected)) });
+  const viewport = read({}, { zoom: 0.5 });
+  page.figma = read({ getNodeById: (id) => (made++, layers[id.split(":")[1]] ?? null) }, { currentPage: current, viewport });
+  shown.guides = true;
+  const sent = Array.from({ length: count }, (_, i) => frame({ canvasRootNodeId: 7, ...each(i) }));
+  const run = (some, clock = () => {}) => {
+    for (const one of some) {
+      clock();
+      const time = (page.document.timeline.currentTime += 8);
+      tell("pointermove", { timeStamp: performance.now(), target: page.document.body, buttons: dragging ? 1 : 0 });
+      requestAnimationFrame(() => (page._fullscreen_.onFrame(), send(one)));
+      for (let i = 0; i < 4; i++) requestAnimationFrame(() => {});
+      for (const callback of page.frames.splice(0)) callback(time);
+      positions[1] = positions[0];
+      port.answers = [];
+    }
+  };
+  // The page's layers found, and all of it run a few times
+  run(sent.slice(0, 1));
+  await wait(150);
+  hook.panels.dragging = dragging;
+  for (let i = 0; i < 10; i++) run(sent.slice(0, count / 10));
+  await wait(250);
+  const { set } = Uint8Array.prototype;
+  const before = { ...counts };
+  [reads, made] = [0, 0];
+  Object.defineProperty(Uint8Array.prototype, "set", { configurable: true, value(from, at) { return (copied += from.length), set.call(this, from, at); } });
+  const { now } = performance;
+  let at = now.call(performance);
+  performance.now = () => at;
+  run(sent, () => (at += 8));
+  delete performance.now;
+  delete Uint8Array.prototype.set;
+  const counted = { reads, made, searches: counts.queries - before.queries, layouts: counts.layouts - before.layouts, copied: copied / 1024 };
+  gc();
+  const from = process.memoryUsage().heapUsed;
+  const since = performance.now();
+  run(sent);
+  const took = performance.now() - since;
+  const garbage = process.memoryUsage().heapUsed - from;
+  hook.panels.dragging = false;
+  shown.guides = false;
+  await wait(120);
+  for (const key in counted) counted[key] /= count;
+  costs.push([name, { ...counted, "KB made": garbage / 1024 / count, µs: (took * 1000) / count }]);
+  return counted;
+};
+const COUNT = 400;
+const moves = (i) => ({ canvasToPixels: { scale: 0.5, offset: { x: -(i % 200), y: 0 } } });
+const still = { canvasToPixels: { scale: 0.5, offset: { x: 0, y: 0 } } };
+const edit = (bytes) => ({ ...still, renderTreeForest: [new Uint8Array(bytes)] });
+await cost("pan", COUNT, { each: moves });
+await cost("zoom", COUNT, { each: (i) => ({ canvasToPixels: { scale: 0.5 + (i % 100) / 1000, offset: { x: 0, y: 0 } } }) });
+await cost("drag of a layer", COUNT, { selected: 1, dragging: true, each: () => edit(400) });
+await cost("drag of 500", COUNT, { selected: 500, dragging: true, each: () => edit(40_000) });
+await cost("typing", COUNT, { selected: 1, each: () => edit(3000) });
+await cost("a frame of what's as it was", COUNT, { each: () => still });
 await check("no frames are handed over once Ligma's given up, by what it has every tab run", async () => {
   const [, script] = /eval\("(window\.__ligmaHook[^"]*push\(null\))"\)/.exec(read(path.join(from, "run.rs")));
   send(frame());
@@ -640,5 +719,8 @@ await check("nothing went wrong", async () => is(hook.error, null, "the hook's e
 
 const failed = checks.filter(([, error]) => error).length;
 for (const [name, error, said] of checks) console.log(`${error ? "FAILED" : "passed"}  ${name}${error ? `\n        ${error}` : said ? ` (${said})` : ""}`);
-console.log(failed ? `${failed} of ${checks.length} failed` : `all ${checks.length} passed`);
+const columns = Object.keys(costs[0][1]);
+console.log(`\n${"each frame of".padEnd(30)}${columns.map((name) => name.padStart(10)).join("")}`);
+for (const [name, cost] of costs) console.log(name.padEnd(30) + columns.map((column) => cost[column].toFixed(1).padStart(10)).join(""));
+console.log(`\n${failed ? `${failed} of ${checks.length} failed` : `all ${checks.length} passed`}`);
 process.exit(failed ? 1 : 0);
