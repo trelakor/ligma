@@ -233,7 +233,6 @@ pub const PAGE_HOOK_JS: &str = concat!(
     ";\n",
     include_str!("native_renderer/page_hook.js"),
     "\n})();\n",
-    include_str!("native_renderer/rows.js"),
 );
 
 /// Counts what Figma's own renderer holds in GPU memory, for the stats

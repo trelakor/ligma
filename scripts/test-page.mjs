@@ -1,4 +1,4 @@
-// What Ligma's canvas renderer runs in Figma's page, page_hook.js, rows.js, page.js and
+// What Ligma's canvas renderer runs in Figma's page, page_hook.js, page.js and
 // stats_panel.js, against stand-ins for the page, in node alone:
 //
 //   npm run test:page
@@ -24,7 +24,6 @@ const from = path.join(import.meta.dirname, "../src-tauri/src/native_renderer");
 const read = (file) => fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
 const hookCode = read(process.argv[2] ?? path.join(from, "page_hook.js"));
 // Part of page_hook.js before
-const rowsCode = hookCode.includes("ligma-native-rows") ? "" : read(path.join(from, "rows.js"));
 const pageCode = read(process.argv[3] ?? path.join(from, "page.js"));
 const statsCode = read(process.argv[4] ?? path.join(from, "stats_panel.js"));
 const modulesCode = read(process.argv[5] ?? path.join(from, "../modules.rs")).match(/const PAGE_JS: &str = r##"([\s\S]*?)"##;/)[1];
@@ -118,7 +117,7 @@ Object.assign(page, {
     addEventListener: listen,
     createElement: () => new Element(),
     getElementById: (id) => byId.get(id) ?? null,
-    querySelector: (selector) => (count("queries"), selector.includes("objects_panel") && count("looks for rows"), selector.includes("canvas") ? canvas : null),
+    querySelector: (selector) => (count("queries"), selector.includes("canvas") ? canvas : null),
     getElementsByTagName: () => (count("element counts"), { length: 12000 }),
   },
   ResizeObserver: class {
@@ -204,7 +203,7 @@ Object.assign(page, {
 Object.defineProperty(page, "sessionStorage", { value: { getItem: () => null } });
 Object.defineProperty(page, "navigator", { value: {} });
 
-(0, eval)(`(() => {\nconst findSchema = null;\n${hookCode}\n})();\n${rowsCode}`);
+(0, eval)(`(() => {\nconst findSchema = null;\n${hookCode}\n})();`);
 (0, eval)(pageCode);
 const hook = page.__ligmaHook;
 
@@ -367,16 +366,6 @@ await check("the page is styled again only as the canvas moves, not each time th
   tell("resize");
   send(frame({ updateMode: 0 }));
   taken();
-});
-await check("a hidden tab isn't looked through for the layers panel, and is once it's shown", async () => {
-  Object.assign(page.document, { hidden: true, visibilityState: "hidden" });
-  const looks = () => counts["looks for rows"] ?? 0;
-  const before = looks();
-  for (const run of timers) run();
-  is(looks() - before, 0, "looks while hidden");
-  Object.assign(page.document, { hidden: false, visibilityState: "visible" });
-  tell("visibilitychange");
-  is(looks() - before, 1, "looks as it's shown");
 });
 await check("an image's file isn't kept while Figma waits to be told it's come", async () => {
   // The view on the move

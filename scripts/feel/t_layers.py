@@ -2,8 +2,8 @@
 # at a few zooms round the view, which is put back after. Nothing's drawn or
 # changed in the file. The numbers go up to twice as high while other programs
 # keep the processor busy, so compare runs made one after the other. Fails
-# where telling the page's layers apart takes long, as when each row of an
-# expanded group had several, 6 ms and more (see rows.js)
+# where telling the page's layers apart takes long, 6 ms and more, as when
+# each row of an expanded group has several
 import collections, ctypes, json, math, sys, time
 import cdp
 
