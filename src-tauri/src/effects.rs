@@ -3417,7 +3417,21 @@ const PAGE_JS: &str = r##"(() => {
     } catch {}
   };
 
+  // The layer an effect's picture is put in, over the original
+  const addResult = (current) => {
+    const { figma, source } = current;
+    const result = (current.result = figma.createRectangle());
+    result.name = current.resultName;
+    const holder = source.parent;
+    holder.insertChild(holder.children.indexOf(source) + 1, result);
+    if ("layoutMode" in holder && holder.layoutMode !== "NONE") result.layoutPositioning = "ABSOLUTE";
+    result.setSharedPluginData(PLUGIN, ROLE, "result");
+    result.visible = false;
+    current.placedAt = null;
+  };
   const placeDrawn = async (current, drawn, k) => {
+    // Undone since, or taken out, there's one again
+    if (drawn && current.result.removed && !current.source.removed && !current.closed) addResult(current);
     if (!drawn || current.result.removed) return;
     followMoved(current);
     const { figma, result } = current;
@@ -3585,15 +3599,8 @@ const PAGE_JS: &str = r##"(() => {
       }
     }
     if (!run) keepUnfinished(current);
-    if (!current.result) {
-      current.result = figma.createRectangle();
-      current.result.name = `${source.name} disintegrated`;
-      const holder = source.parent;
-      holder.insertChild(holder.children.indexOf(source) + 1, current.result);
-      if ("layoutMode" in holder && holder.layoutMode !== "NONE") current.result.layoutPositioning = "ABSOLUTE";
-      current.result.setSharedPluginData(PLUGIN, ROLE, "result");
-      current.result.visible = false;
-    }
+    current.resultName = `${source.name} disintegrated`;
+    if (!current.result) addResult(current);
     selectOwn([current.wrap ?? current.group ?? current.result]);
     current.ready = true;
     if (run) return applyDisintegrate(current);
@@ -4468,15 +4475,8 @@ const PAGE_JS: &str = r##"(() => {
       }
     }
     if (!run) keepUnfinished(current);
-    if (!current.result) {
-      current.result = figma.createRectangle();
-      current.result.name = `${source.name} bitcrushed`;
-      const holder = source.parent;
-      holder.insertChild(holder.children.indexOf(source) + 1, current.result);
-      if ("layoutMode" in holder && holder.layoutMode !== "NONE") current.result.layoutPositioning = "ABSOLUTE";
-      current.result.setSharedPluginData(PLUGIN, ROLE, "result");
-      current.result.visible = false;
-    }
+    current.resultName = `${source.name} bitcrushed`;
+    if (!current.result) addResult(current);
     selectOwn([current.wrap ?? current.group ?? current.result]);
     current.ready = true;
     if (run) return applyBitcrush(current);
@@ -5711,15 +5711,8 @@ const PAGE_JS: &str = r##"(() => {
       }
     }
     if (!run) keepUnfinished(current);
-    if (!current.result) {
-      current.result = figma.createRectangle();
-      current.result.name = `${source.name} (${spec.name})`;
-      const holder = source.parent;
-      holder.insertChild(holder.children.indexOf(source) + 1, current.result);
-      if ("layoutMode" in holder && holder.layoutMode !== "NONE") current.result.layoutPositioning = "ABSOLUTE";
-      current.result.setSharedPluginData(PLUGIN, ROLE, "result");
-      current.result.visible = false;
-    }
+    current.resultName = `${source.name} (${spec.name})`;
+    if (!current.result) addResult(current);
     selectOwn([current.wrap ?? current.group ?? current.result]);
     current.ready = true;
     if (run) return applyFilter(current);

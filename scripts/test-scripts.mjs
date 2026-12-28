@@ -1693,7 +1693,7 @@ const FILE_CHECKS = async (part, parts) => {
     const [page] = file.pages;
     const { commitUndo, triggerUndo } = figma;
     try {
-      for (const name of ["Repeater", "Long Shadow", "Scatter Brush"]) {
+      for (const name of ["Repeater", "Long Shadow", "Scatter Brush", "Bitcrush", "Dither", "Disintegrate"]) {
         const source = file.layer("source", page, { width: 60 });
         const seed = file.layer("seed", page, { width: 4, height: 4 });
         const steps = history();
