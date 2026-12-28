@@ -302,7 +302,10 @@ const FILE = () => {
     setSharedPluginData(_, key, value) { this.use(); if (value) this.data[key] = value; else delete this.data[key]; }
     async exportAsync() {
       const canvas = Object.assign(document.createElement("canvas"), { width: Math.ceil(this.width), height: Math.ceil(this.height) });
-      canvas.getContext("2d").fillRect(0, 0, canvas.width, canvas.height);
+      const context = canvas.getContext("2d");
+      // Empty where it's hidden, or in something hidden
+      const shown = (node) => !node || (node.visible && shown(node.parent));
+      if (shown(this)) context.fillRect(0, 0, canvas.width, canvas.height);
       return new Uint8Array(await (await new Promise((done) => canvas.toBlob(done))).arrayBuffer());
     }
   }
@@ -1900,6 +1903,29 @@ const FILE_CHECKS = async (half) => {
       }
     } finally {
       figma.notify = notify;
+    }
+  });
+  await check("a shape in something hidden, as under another effect, is still filled", async () => {
+    const [page] = file.pages;
+    const copies = (group) => group.children.filter((each) => each.data["repeater-role"] === "fill-copy" && each.visible).length;
+    for (const what of ["under another", "in a hidden frame"]) {
+      const seed = file.layer("seed", page, { width: 4, height: 4 });
+      const over = what === "under another" ? effect("bitcrush", "Bitcrush", {}, ["result", "source"]) : { group: file.holder("FRAME", "frame") };
+      over.source?.remove();
+      const { group, layers } = effect("shapeFill", "Shape Fill", { seeds: [{ id: seed.id, weight: 1 }] }, ["fill-copy", "source"], over.group);
+      group.visible = layers[1].visible = false;
+      if (over.source) group.data["repeater-role"] = "source";
+      else Object.assign(group, { visible: true }), (over.group.visible = false);
+      page.selection = [over.source ? over.group : group];
+      await press("Edit Shape Fill");
+      await until(() => document.querySelector("[data-ligma-effects-ui]"), `${what}: not open`);
+      await wait(200);
+      await apply();
+      await until(() => layers[0].removed, `${what}: not filled`);
+      await wait(500);
+      const now = page.findAll((each) => each.data.shapeFill)[0];
+      is([copies(now) > 0, page.children.filter((each) => each !== seed).length], [true, 1], what);
+      for (const node of [...page.children]) node.remove();
     }
   });
   await check("what another tab has open is left alone, and what one that's gone read from is taken out", async () => {

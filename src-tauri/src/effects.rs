@@ -9745,9 +9745,15 @@ const PAGE_JS: &str = r##"(() => {
   // A layer as a picture no more than `most` pixels across, its alpha, its
   // size and how many pixels a point, and where it is
   const readAlpha = async (node, most) => {
-    const box = node.absoluteRenderBounds ?? node.absoluteBoundingBox;
+    const reader = pictureReader(window.figma, node);
+    const box = reader.bounds;
     const scale = Math.min(4, most / Math.max(1, box.width, box.height));
-    const bitmap = await createImageBitmap(new Blob([await node.exportAsync({ format: "PNG", constraint: { type: "SCALE", value: scale } })], { type: "image/png" }));
+    let bitmap;
+    try {
+      bitmap = await reader.read(scale);
+    } finally {
+      reader.done();
+    }
     const canvas = Object.assign(document.createElement("canvas"), { width: bitmap.width, height: bitmap.height });
     const context = canvas.getContext("2d", { willReadFrequently: true });
     context.drawImage(bitmap, 0, 0);
@@ -10211,11 +10217,7 @@ const PAGE_JS: &str = r##"(() => {
     current.was = [container, ...current.kept].map(layerNow);
     commitUndo(figma);
     try {
-      // Read with the shape shown, as hidden layers export nothing
-      const hidden = !container.visible;
-      if (hidden) container.visible = true;
       current.shape = await readAlpha(container, 480);
-      if (hidden && !run) container.visible = false;
       current.bounds = current.shape.box;
       current.seeds = (
         await Promise.all(
