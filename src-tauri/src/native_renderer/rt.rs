@@ -1703,6 +1703,18 @@ impl Node {
         self.ext().clamp.map(|clamp| clamp.to_skia()).filter(|clamp| !clamp.is_empty())
     }
 
+    /// Whether its effect is drawn where its own fields say in its space, not
+    /// only where what's in it is
+    pub fn effect_placed(&self) -> bool {
+        self.ext.as_deref().is_some_and(|ext| {
+            let vectors = [ext.start_offset, ext.end_offset, ext.center_point, ext.rect_center_point];
+            let boxes = [ext.clamp, ext.custom_effect_render_target_local_bounds, ext.custom_effect_backdrop_local_bounds];
+            // All NaN for shadow blurs
+            let space = ext.node_to_canvas_space_transform.is_some_and(|space| space.iter().all(|v| v.is_finite()));
+            space || vectors.iter().any(Option::is_some) || boxes.iter().any(Option::is_some) || !ext.instance_transforms.is_empty()
+        })
+    }
+
     fn ext_mut(&mut self) -> &mut NodeExt {
         self.ext.get_or_insert_with(Box::default)
     }

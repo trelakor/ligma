@@ -160,7 +160,7 @@ mod tests {
     use super::*;
 
     fn look(x: f32, y: f32) -> Look {
-        Look { what: 1, at: vec![[1.0, 0.0, x, 0.0, 1.0, y]], clips: 0 }
+        Look { what: 1, at: vec![[1.0, 0.0, x, 0.0, 1.0, y]], scales: Vec::new(), clips: 0 }
     }
 
     /// As picked before there was `Gone`, from a list gone through each time

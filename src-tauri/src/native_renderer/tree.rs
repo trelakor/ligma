@@ -524,6 +524,8 @@ pub struct Border {
 pub struct Look {
     pub what: u64,
     pub at: Vec<[f32; 6]>,
+    /// The scale and turn of those that have no place of their own
+    pub scales: Vec<[f32; 4]>,
     /// How many of `at`, first, are its clips'
     pub clips: usize,
 }
@@ -531,9 +533,13 @@ pub struct Look {
 impl Look {
     /// Whether `self` and `other` draw the same but for a float's last bits
     pub fn same(&self, other: &Look) -> bool {
+        fn near<'a>(all: impl Iterator<Item = &'a f32>, others: impl Iterator<Item = &'a f32>) -> bool {
+            all.zip(others).all(|(a, b)| (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0))
+        }
         self.what == other.what
-            && self.at.len() == other.at.len()
-            && self.at.iter().zip(&other.at).all(|(a, b)| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0)))
+            && (self.at.len(), self.scales.len()) == (other.at.len(), other.scales.len())
+            && near(self.at.iter().flatten(), other.at.iter().flatten())
+            && near(self.scales.iter().flatten(), other.scales.iter().flatten())
     }
 
     /// How far `other` is moved to draw just what `self` does, where all
@@ -541,18 +547,17 @@ impl Look {
     /// is, and what moves aside for it in an auto layout, and whether any
     /// clip it's in stays where it was, as one around what it's dragged in
     pub fn moved(&self, other: &Look) -> Option<((f32, f32), bool)> {
-        if self.what != other.what || self.at.len() != other.at.len() || self.clips != other.clips {
+        if self.what != other.what || self.at.len() != other.at.len() || self.scales.len() != other.scales.len() || self.clips != other.clips {
             return None;
         }
         let near = |a: f32, b: f32, by: f32| (a - b).abs() <= by * 1e-6 * a.abs().max(b.abs()).max(1.0);
+        if !self.scales.iter().flatten().zip(other.scales.iter().flatten()).all(|(a, b)| near(*a, *b, 1.0)) {
+            return None;
+        }
         let mut by: Option<(f32, f32, f32)> = None;
         for (a, b) in self.at.iter().zip(&other.at).skip(self.clips) {
             if ![0, 1, 3, 4].into_iter().all(|i| near(a[i], b[i], 1.0)) {
                 return None;
-            }
-            // Those that say nothing of where they are have no place
-            if a[2] == 0.0 && a[5] == 0.0 && b[2] == 0.0 && b[5] == 0.0 {
-                continue;
             }
             let (x, y) = (a[2] - b[2], a[5] - b[5]);
             let size = a[2].abs().max(b[2].abs()).max(a[5].abs()).max(b[5].abs());
@@ -2168,7 +2173,7 @@ impl Tree {
             [values[0], values[1], values[2], values[3], values[4], values[5]]
         };
         let mut hasher = rt::Mixer::new();
-        let mut at = Vec::new();
+        let (mut at, mut scales) = (Vec::new(), Vec::new());
         for (fill, m, alone) in place.clips.iter() {
             (self.content(*fill), alone).hash(&mut hasher);
             at.push(six(m));
@@ -2196,10 +2201,11 @@ impl Tree {
                     m
                 }
                 // Where what's in it is drawn says where it is, but not
-                // its scale, which its effects go by
-                None if parts > 0 => {
+                // its scale, which its effects go by, unless they've a place
+                // of their own, as the box a background blur stays in
+                None if (parts > 0 || matches!(node.op, Op::Group | Op::Metadata | Op::OcclusionScope)) && !node.effect_placed() => {
                     let [a, b, _, c, d, _] = six(&m);
-                    at.push([a, b, 0.0, c, d, 0.0]);
+                    scales.push([a, b, c, d]);
                     m
                 }
                 // A 3D transform no perspective turns moves what's in it
@@ -2219,7 +2225,7 @@ impl Tree {
             };
             stack.extend(Self::parts(node).rev().map(|id| (id, inner, depth + 1)));
         }
-        Look { what: hasher.finish(), at, clips: place.clips.len() }
+        Look { what: hasher.finish(), at, scales, clips: place.clips.len() }
     }
 
     /// Whether mask `op` shows all of `color` wherever its shape is at all,
@@ -5135,6 +5141,29 @@ mod tests {
         assert_eq!(new.len(), 1);
         assert!(![moved, clipped].contains(&new[0]));
         assert_eq!(tree.roots, [clipped, new[0]]);
+    }
+
+    /// What stays while the rest of what's drawn with it moves isn't moved
+    /// with it, though it's at the page's origin or says where only its
+    /// effect is
+    #[test]
+    fn moved_apart() {
+        let look = |x: f32, still: f32, clamp: bool| {
+            let mut tree = Tree::new(Schema::bundled());
+            let mut put = |id, node| tree.forest.nodes.insert(id, Arc::new(Node { id, ..node }));
+            for (id, x) in [(1, still), (2, x), (3, x)] {
+                put(id, Node { op: Op::Fill, transform: Some([1.0, 0.0, x, 0.0, 1.0, 0.0]), ..Node::default() });
+            }
+            let ext = clamp.then(|| Box::new(rt::NodeExt { clamp: Some(rt::Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }), ..Default::default() }));
+            put(4, Node { op: Op::Blur, child: Some(3), ext, ..Node::default() });
+            put(5, Node { op: Op::Group, children: [1, 2, 4].into(), ..Node::default() });
+            tree.look(&Place { id: 5, at: Matrix::default(), clips: [].into() })
+        };
+        let by = |to: Look, from: Look| to.moved(&from).map(|((x, _), _)| x);
+        assert_eq!(by(look(23.0, 3.0, false), look(20.0, 0.0, false)), Some(3.0), "all of it");
+        assert_eq!(by(look(23.0, 0.0, false), look(20.0, 0.0, false)), None, "but what's at the origin");
+        assert_eq!(by(look(23.0, 3.0, true), look(20.0, 0.0, true)), None, "but the box it's blurred in");
+        assert!(look(20.0, 0.0, true).same(&look(20.0, 0.0, true)));
     }
 
     /// What's placed nowhere, in groups that are split, is in no unit, and
