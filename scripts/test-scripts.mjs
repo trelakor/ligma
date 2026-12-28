@@ -1698,14 +1698,14 @@ const FILE_CHECKS = async (half) => {
     }
   });
   // The tab closed as the file is now, and the file opened again: what's
-  // open is cancelled, and the file put back as it was before that, with
-  // what Ligma kept as another page's that's gone
-  const reopened = async () => {
+  // open is cancelled, or ended with `end`, and the file put back as it was
+  // before that, with what Ligma kept as another page's that's gone
+  const reopened = async (end = () => say("Cancel")) => {
     const PREFIX = "ligma-unfinished:";
     const ours = () => Object.keys(localStorage).filter((key) => key.startsWith(PREFIX));
     const stored = ours().map((key) => localStorage.getItem(key));
     const nodes = [...file.nodes.values()].map((node) => [node, { ...node, data: { ...node.data } }]);
-    await say("Cancel");
+    await end();
     is(ours(), [], "kept once it's cancelled");
     for (const page of file.pages) page.selection = [];
     for (const [node, was] of nodes) Object.assign(node, was);
@@ -1744,6 +1744,39 @@ const FILE_CHECKS = async (half) => {
       await reopened();
       is(tree(group), `${name}(${role} 0, source 1)`, `${name} changed`);
       group.remove();
+    }
+  });
+  await check("a tab closed once an effect's been given another shape or path has both back where they were", async () => {
+    const [page] = file.pages;
+    for (const [id, name, role] of [["scatterBrush", "Scatter Brush", "made"], ["shapeFill", "Shape Fill", "fill-copy"]]) {
+      for (const [edit, again] of [[true, false], [false, false], [true, true]]) {
+        const seed = file.layer("seed", page, { width: 4, height: 4 });
+        const source = edit ? effect(id, name, { seeds: id === "shapeFill" ? [{ id: seed.id, weight: 1 }] : [seed.id] }, [role, "source"]).source : file.layer("source", page, { width: 60 });
+        if (edit) source.parent.name = `${name} · source 1`;
+        const frame = file.holder("FRAME", "frame");
+        frame.relativeTransform = [[1, 0, 300], [0, 1, 0]];
+        const next = file.layer("next", frame, { width: 80, relativeTransform: [[1, 0, 20], [0, 1, 5]] });
+        file.layer("last", frame);
+        const before = tree(page);
+        page.selection = edit ? [source.parent] : [source, seed];
+        await press(edit ? `Edit ${name}` : "Add a Ligma effect");
+        if (!edit) await say(name);
+        await until(() => source.parent !== page && document.querySelector("[data-ligma-effects-ui]"), `${name}: not open`);
+        const there = source.parent;
+        page.selection = [next];
+        await say("Use selected");
+        await until(() => next.parent === there, `${name}: not used`);
+        await wait(300);
+        if (again) {
+          page.selection = [source];
+          await say("Use selected");
+          await until(() => source.parent === there, `${name}: not used again`);
+          await wait(300);
+        }
+        await reopened();
+        is([tree(page), next.x, next.data["repeater-role"], source.data["repeater-role"]], [before, 20, undefined, edit ? "source" : undefined], `${name}${edit ? " changed" : ""}`);
+        for (const node of [...page.children]) node.remove();
+      }
     }
   });
   await check("what another tab has open is left alone, and what one that's gone read from is taken out", async () => {

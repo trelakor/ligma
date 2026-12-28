@@ -17,7 +17,8 @@
 ///   `holder` is the layer an effect's in, where those with a made layer's
 ///   role go, but not the `made` that were there before, and `layers` are
 ///   put back as they were. With `wrapped` it's a group made for the effect,
-///   and goes too, what others put in it left in its place. `image` is a 3D
+///   and goes too, what others put in it left in its place. `places` are
+///   layers moved into or out of it, `from` the one they're to be found in. `image` is a 3D
 ///   layer whose image is hidden while its model's drawn over it
 pub const PAGE_JS: &str = r#"(() => {
   if (location.hostname !== "www.figma.com" || window.top !== window || !navigator.locks) return;
@@ -66,7 +67,7 @@ pub const PAGE_JS: &str = r#"(() => {
     return keys.filter((key) => !there.has(PREFIX + key.slice(start.length).split(":")[0]));
   };
   // Whether it was an effect that's put back
-  const putBack = async (figma, { temp = [], image, holder: id, wrapped, layers, made }) => {
+  const putBack = async (figma, { temp = [], image, holder: id, wrapped, name, layers, made, places = [] }) => {
     for (const each of temp) (await figma.getNodeByIdAsync(each))?.remove();
     const model = image && (await figma.getNodeByIdAsync(image));
     const hidden = model && model.getSharedPluginData(PLUGIN, "3d-hidden");
@@ -89,6 +90,18 @@ pub const PAGE_JS: &str = r#"(() => {
       node.visible = visible;
     }
     for (const child of children) if (!made.includes(child.id) && MADE.includes(child.getSharedPluginData(PLUGIN, ROLE))) child.remove();
+    // Swapped, the first of two back in before the other's out, as Figma
+    // takes a group out once it's empty
+    for (const { id, from, parent, index, transform, visible, role } of places) {
+      const node = await figma.getNodeByIdAsync(id);
+      const home = await figma.getNodeByIdAsync(parent);
+      if (!home || node?.parent?.id !== from) continue;
+      home.insertChild(Math.min(index, home.children.length), node);
+      node.relativeTransform = transform;
+      node.visible = visible;
+      node.setSharedPluginData(PLUGIN, ROLE, role);
+    }
+    if (places.length && !holder.removed) holder.name = name;
     // Figma takes empty groups out itself
     if (wrapped && !holder.removed) figma.ungroup(holder);
     return true;

@@ -1762,8 +1762,8 @@ const PAGE_JS: &str = r##"(() => {
   const keepUnfinished = (current, temp = []) => {
     const holder = current.wrap ?? current.group ?? current.source.parent;
     if (!holder) return;
-    current.unfinished ??= { holder: holder.id, wrapped: Boolean(current.wrap), made: madeIn(holder, current.source).map(({ id }) => id), temp };
-    window.__ligmaUnfinished?.keep(current, { ...current.unfinished, layers: current.was });
+    current.unfinished ??= { holder: holder.id, wrapped: Boolean(current.wrap), name: holder.name, made: madeIn(holder, current.source).map(({ id }) => id), temp };
+    window.__ligmaUnfinished?.keep(current, { ...current.unfinished, layers: current.was, places: current.places });
   };
   const doneUnfinished = (current) => {
     current.unfinished = null;
@@ -3348,6 +3348,11 @@ const PAGE_JS: &str = r##"(() => {
     const role = old.getSharedPluginData(PLUGIN, ROLE);
     const from = { parent: node.parent, index: node.parent.children.indexOf(node) };
     const visible = node.visible;
+    // Where they were, the first only where it's not let go to there
+    const placeOf = (each, index, visible, role) => ({ id: each.id, from: holder.id, parent: each.parent.id, index, transform: each.relativeTransform, visible, role });
+    const first = current.group ? (current.places?.[0] ?? { ...placeOf(old, index, current.was[0].visible, role), from: holder.parent.id }) : null;
+    if (current.first?.node === node) current.places = [];
+    else current.places = [...(first ? [first] : []), placeOf(node, from.index, visible, node.getSharedPluginData(PLUGIN, ROLE))];
     current.first ??= { node: old, shown };
     const oldAt = old.absoluteTransform;
     const back = current.home;
