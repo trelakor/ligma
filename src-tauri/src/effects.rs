@@ -14521,7 +14521,7 @@ const PAGE_JS: &str = r##"(() => {
     if (known.sig !== sig) {
       // Changed by someone else, their Ligma makes it again if they've got
       // it, so it's given the time to. Not all others at once after that
-      const ours = now - (pickedAt.get(group.id) ?? -Infinity) < 2000 || selectedGroups(figma).has(group.id);
+      const ours = now - (pickedAt.get(group.id) ?? -Infinity) < 2000 || selectedGroups(figma).has(group.id) || alone(figma);
       Object.assign(known, { sig, changed: now, wait: ours ? 450 : 4000 + Math.random() * 4000 });
       return true;
     }
@@ -14549,6 +14549,16 @@ const PAGE_JS: &str = r##"(() => {
     return false;
   };
   const firstSeen = new Map();
+  // Whether nobody else has the file open, nor another tab, as far as can be
+  // told
+  const alone = (figma) => {
+    let users;
+    try {
+      users = figma.activeUsers.length;
+    } catch {}
+    const known = window.__ligmaAlone?.() ?? null;
+    return users ? users === 1 && known !== false : known === true;
+  };
   // When each group was last the selection's
   const pickedAt = new Map();
   // Ids are the session that made a layer, then its number in it

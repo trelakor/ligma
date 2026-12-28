@@ -96,6 +96,7 @@ const scriptsOf = (all, states = statesOf(all)) => [
     source = hasty.replace("await renderer.png(scene, settings, ...imageSize(width", "window.__modelImage ?? $&")
       .replace("renderer.draw(current.scene, current.settings, width, height, 1, { quick: moving })", "window.__modelImage ? new ImageData(width, height) : $&");
   }
+  if (module === "effects") source = source.replace("const LOOK_AT_ALL = 4000;", "const LOOK_AT_ALL = 1000;");
   // As `lean` in tabs.rs leaves them
   if (read("src-tauri/src/tabs.rs").includes("fn lean(")) source = lean(source);
   return `${source};\n//# sourceURL=ligma/${name && name !== "PANEL_JS" && name !== "PAGE_JS" ? `${module}.${name}` : module}.js`;
@@ -363,9 +364,16 @@ const FILE = () => {
       return children;
     },
   });
+  Object.defineProperty(figma, "activeUsers", { get() { if (!file.users) throw new Error("Not available"); return file.users.map((sessionId) => ({ sessionId })); } });
   Object.defineProperty(figma, "currentPage", { get: () => page, set: (now) => (page = now) });
   Object.defineProperty(figma.viewport, "center", { value: { x: 0, y: 0 } });
+  // Figma's store, among its modules, with who's in the file once that's said
+  const store = { getState: () => ({ multiplayer: { sessionID: 7, allUsers: file.people?.map((sessionID) => ({ sessionID, name: "Someone", currentPageId: "0:1" })) } }), subscribe() {} };
+  const load = Object.assign(() => ({ store }), { m: { 1: () => "This API is intended only for debugging" } });
+  window.rspackChunk_figma_web_bundler = Object.assign([], { push: ([, , run]) => run?.(load) });
   const file = (window.__file = {
+    people: null,
+    users: null,
     nodes,
     pages,
     steps,
@@ -1423,6 +1431,7 @@ const FILE_CHECKS = async (half) => {
     }
     figma.currentPage = file.pages[0];
     file.steps.length = 0;
+    file.people = file.users = null;
   };
   document.getElementById("spot").innerHTML = '<div class="cachedSubtree"><div id="effects-panel"></div></div>';
   const button = async (test, what) => {
@@ -1483,6 +1492,29 @@ const FILE_CHECKS = async (half) => {
     group.insertChild(0, layers[0]);
     await settled();
     is([undone, source.width], [1, 40], "steps undone once what's made is undone");
+  });
+  await check("a shadow changed by a plugin waits for another's Ligma only with someone else there", async () => {
+    const { random } = Math;
+    Math.random = () => 0.99;
+    try {
+      const page = (figma.currentPage = file.pages[1]);
+      const { group, source } = effect("longShadow", "Shadow", { length: 40 }, ["made", "source"]);
+      const made = () => group.children[0].id;
+      page.selection = [source];
+      await settled();
+      page.selection = [];
+      await wait(2100);
+      // As Figma's plugin API says, or its store, which has your own other tabs
+      for (const [what, users, people, soon] of [["someone else", [7, 9], null, false], ["nobody else", [7], null, true], ["another tab", [7], [7, 8], false], ["nobody else, by the store alone,", null, [7], true], ["who knows", null, null, false]]) {
+        Object.assign(file, { users, people });
+        const was = made();
+        source.width += 20;
+        for (const end = performance.now() + 3500; performance.now() < end && made() === was; ) await wait(50);
+        is(made() !== was, soon, `made again in 3 s with ${what} there`);
+      }
+    } finally {
+      Math.random = random;
+    }
   });
   await check("a shadow two people's Ligma follow is made again by one of them", async () => {
     const { random } = Math;

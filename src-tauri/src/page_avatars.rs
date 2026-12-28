@@ -9,7 +9,8 @@
 //! with Figma's own picture in the top right, or, when that's hidden in
 //! its overflow, the function it calls
 
-/// Runs in Figma tabs
+/// Runs in Figma tabs. Sets `window.__ligmaAlone`, which says whether this tab
+/// is the only one with the file open, or null where that can't be told
 pub const PAGE_JS: &str = r##"(() => {
   if (location.hostname !== "www.figma.com" || window.top !== window) return;
   // More than this on a page show as a count
@@ -156,6 +157,15 @@ pub const PAGE_JS: &str = r##"(() => {
       pages.set(page, people);
     }
     return pages;
+  };
+
+  window.__ligmaAlone = () => {
+    try {
+      const { sessionID, allUsers } = figma().store.getState().multiplayer;
+      return allUsers.length > 0 && allUsers.every((user) => user.sessionID === sessionID);
+    } catch {
+      return null;
+    }
   };
 
   let grid = null;
