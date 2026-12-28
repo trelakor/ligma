@@ -466,8 +466,6 @@ pub(super) fn tracing() -> bool {
     *ON.get_or_init(|| super::dev() && std::env::var("LIGMA_NATIVE_TRACE").is_ok_and(|value| value == "1"))
 }
 
-/// With LIGMA_NATIVE_TRACE_UNITS=1 as well, slow tiles are drawn again a
-/// unit at a time to trace what each costs, which holds up drawing
 /// Dev tools: the units drawn with the most paths, traced for each Vello
 /// render
 fn sizing() -> bool {
@@ -491,11 +489,6 @@ fn vello_wholes() -> bool {
         return true;
     }
     super::switched!("LIGMA_NATIVE_VELLO_WHOLES")
-}
-
-fn tracing_units() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| tracing() && std::env::var("LIGMA_NATIVE_TRACE_UNITS").is_ok_and(|value| value == "1"))
 }
 
 /// Lines are written on a thread of their own, so tracing doesn't hold up
@@ -1928,7 +1921,6 @@ struct Pending {
     /// Images in it came sharper since its pictures were made
     blurry: bool,
     pictures: Vec<Drawn>,
-    names: Vec<String>,
     /// The first of `pictures` not drawn yet, and how many to draw at once
     next: usize,
     group: usize,
@@ -11894,7 +11886,6 @@ impl Painter {
         let units: Vec<usize> = (0..self.units.len()).filter(|&i| Rect::intersects2(&self.units[i].bounds, &reach)).collect();
         let mut counts = Counts::default();
         let mut pictures: Vec<Drawn> = Vec::new();
-        let mut names = Vec::new();
         let on_grid = self.frac == (0.0, 0.0);
         // Timing waits for the GPU, so only some tiles are timed
         self.made += 1;
@@ -11925,9 +11916,6 @@ impl Painter {
             if let Some((drawn, drawn_counts)) = self.drawn(unit, level, aa, px * ss as f32, on_grid) {
                 counts += drawn_counts;
                 pictures.push(drawn);
-                if tracing_units() {
-                    names.push(self.scene.node(self.units[unit].slot).map(|node| format!("{} {} {}", node.id, node.type_name, node.effects.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>().join(","))).unwrap_or_default());
-                }
             }
         }
         let pictures = self.unpage(pictures);
@@ -11945,7 +11933,6 @@ impl Painter {
             draft,
             blurry: false,
             pictures,
-            names,
             next: 0,
             group: 2,
             scratch,
@@ -12020,7 +12007,7 @@ impl Painter {
                 pending.group = (pending.group * 2).min(64);
             }
         }
-        let Pending { key, exact, draft, blurry, pictures, names, mut scratch, margin, ss, msaa, offset, counts, timing, started, recorded, played, flushed, before, steps, longest, .. } = pending;
+        let Pending { key, exact, draft, blurry, pictures, mut scratch, margin, ss, msaa, counts, timing, started, recorded, played, flushed, before, steps, longest, .. } = pending;
         let px = key.px();
         let tail = Instant::now();
         if timing {
@@ -12073,29 +12060,6 @@ impl Painter {
                     ms(wall)
                 )
             });
-            // What a slow tile spent its time on, each unit drawn alone
-            if tracing_units() && flushed + gpu > Duration::from_millis(50) {
-                if let Some(mut alone) = self.gpu.surface((TILE + margin * 2) * ss, (TILE + margin * 2) * ss, self.config.samples) {
-                    {
-                        let canvas = alone.canvas();
-                        let at = Instant::now();
-                        play(canvas, &pictures, offset, px * ss as f32);
-                        let _ = self.gpu.context.flush_and_submit_surface(&mut alone, Some(SyncCpu::Yes));
-                        trace(|| format!("    whole tile again {:.1}ms", at.elapsed().as_secs_f64() * 1000.0));
-                    }
-                    for (picture, name) in pictures.iter().zip(&names) {
-                        let canvas = alone.canvas();
-                        canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
-                        let at = Instant::now();
-                        play(canvas, std::slice::from_ref(picture), offset, px * ss as f32);
-                        let _ = self.gpu.context.flush_and_submit_surface(&mut alone, Some(SyncCpu::Yes));
-                        let took = at.elapsed().as_secs_f64() * 1000.0;
-                        if took > 5.0 {
-                            trace(|| format!("    {took:.1}ms {name}"));
-                        }
-                    }
-                }
-            }
         }
         // Margins are rare, so their bigger surfaces aren't kept
         if margin == 0 {
