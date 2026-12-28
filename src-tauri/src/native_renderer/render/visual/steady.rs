@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use super::super::super::present::{COARSE_SHOWN, SHOWN};
 use super::super::super::shader_cache::ASKED;
 use super::super::super::span::{Timed, PASSES};
-use super::super::super::vello::WAITS_FOR_GPU;
+use super::super::super::vello::{SHELF_FROM, SKIA_DREW, WAITS_FOR_GPU};
 use super::memory::gpu_used;
 use super::super::{Device, Gpu, Img, ATLAS_IN_TEST, DRAWN_AGAIN, TILE, TILES_DRAWN, UPLOADED_HERE, WAITED_FOR_TILES};
 use super::stage::{Stage, Till, DECODED, FETCHES, SMALLS};
@@ -1090,6 +1090,30 @@ fn only_what_changed_is_drawn_again() {
             check(test, &again, "before", &shown, &near(scene));
         });
     }
+}
+
+/// What's in perspective is the same to the pixel wherever in the atlas it's
+/// drawn and however much of it is: as each photo came those of others were
+/// drawn again with it, and a view at rest was another each time
+#[test]
+fn in_perspective_the_same_anywhere() {
+    let test = "steady::in_perspective_the_same_anywhere";
+    let look = super::view("turned_things", "half");
+    open("scenes/turned_things", true, |open| {
+        let stage = open.start(look);
+        let shown = stage.still();
+        let (w, h) = (look.size.0 as f64, look.size.1 as f64);
+        for (from, place) in [(0, [0.0, 0.0, w, h]), (101, [0.0, 0.0, w, h]), (0, [30.0, 25.0, 270.0, 17.0]), (333, [170.0, 300.0, 20.0, 18.0])] {
+            let _elsewhere = Set::to(&SHELF_FROM, from);
+            let before = SKIA_DREW.load(Ordering::Relaxed);
+            stage.sharpen(look, &[place]);
+            let again = stage.still();
+            assert!(SKIA_DREW.load(Ordering::Relaxed) > before, "{test}: nothing drawn again at {place:?}");
+            let off = again.rgba.chunks_exact(4).zip(shown.rgba.chunks_exact(4)).filter(|(a, b)| a != b).count();
+            println!("{test}: {off} pixels off drawn {from} further on, of {place:?}");
+            check(test, &again, "before", &shown, &Allow { most: 0, some: 0, line: 0 });
+        }
+    });
 }
 
 /// Images drawn coarser as there was no room for them are drawn as they're

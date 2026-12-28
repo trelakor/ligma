@@ -1538,6 +1538,20 @@ fn mix(mode: Option<rt::BlendMode>) -> Option<BlendMode> {
     Some(BlendMode::new(mix, Compose::SrcOver))
 }
 
+/// What Skia draws of what's in perspective
+const PERSPECTIVE: &str = "3D";
+
+/// How far in what's in perspective is drawn on a surface of its own at most,
+/// then copied to its place in the atlas. Where on it a pixel is rounds where in
+/// the layer that pixel is, and so which texels of a photo it takes and what's
+/// seen at the edge of glass, so it's in the same place each time, whatever
+/// else is drawn along with it and however much of it
+const ASIDE: i32 = 512;
+
+/// How far across the first of what Skia draws is put on each page
+#[cfg(test)]
+pub static SHELF_FROM: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
 /// Places rectangles on a page of the atlas in rows
 struct Shelf {
     width: i32,
@@ -3279,6 +3293,8 @@ pub struct Encoder<'a> {
     drawable: bool,
     /// Skia's surfaces over the pages of the atlas used
     pages: Vec<skia_safe::Surface>,
+    /// What's in perspective is drawn on first, see `ASIDE`
+    aside: Option<skia_safe::Surface>,
     shelf: Shelf,
     /// The view's pixels
     view: IRect,
@@ -3439,6 +3455,7 @@ impl<'a> Encoder<'a> {
             paths,
             drawable,
             pages: Vec::new(),
+            aside: None,
             shelf: Shelf { width: 0, height: 0, x: 0, y: 0, row: 0 },
             view: IRect::from_wh(width, height),
             m: Matrix::default(),
@@ -3520,7 +3537,23 @@ impl<'a> Encoder<'a> {
             surface.canvas().clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
             self.pages.push(surface);
             self.shelf = Shelf { width: tex.width, height: tex.height, x: 0, y: 0, row: 0 };
+            #[cfg(test)]
+            if let from @ 1.. = SHELF_FROM.load(std::sync::atomic::Ordering::Relaxed) {
+                self.shelf.place(from, 1);
+            }
         }
+    }
+
+    /// Clear and at least `width` by `height`, see `ASIDE`
+    fn aside(&mut self, width: i32, height: i32) -> Option<skia_safe::Surface> {
+        let had = self.aside.as_ref().map_or((0, 0), |aside| (aside.width(), aside.height()));
+        if had.0 < width || had.1 < height {
+            let info = skia_safe::ImageInfo::new((width.max(had.0), height.max(had.1)), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+            self.aside = skia_safe::gpu::surfaces::render_target(self.context.as_deref_mut()?, skia_safe::gpu::Budgeted::Yes, &info, 1, skia_safe::gpu::SurfaceOrigin::TopLeft, None, false, false);
+        }
+        let mut aside = self.aside.clone()?;
+        aside.canvas().clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
+        Some(aside)
     }
 
     fn fail(&mut self, why: impl Into<String>) {
@@ -3915,7 +3948,7 @@ impl<'a> Encoder<'a> {
         if info.alone && self.cast.is_none() {
             let facing = self.facing;
             return self.fall_back(
-                "3D",
+                PERSPECTIVE,
                 info.blends,
                 bounds,
                 Some(id),
@@ -4152,7 +4185,7 @@ impl<'a> Encoder<'a> {
         let plan = self.tree.plan(id);
         if !plan.affine {
             let blends = self.cast.is_none() && self.tree.info(id).blends;
-            return self.fall_back("3D", blends, bounds, Some(id), Box::new(move |drawer| drawer.draw(id)));
+            return self.fall_back(PERSPECTIVE, blends, bounds, Some(id), Box::new(move |drawer| drawer.draw(id)));
         }
         let apart = plan.apart && self.cast.is_none();
         if apart && !self.push(BlendMode::default(), 1.0, bounds) {
@@ -6433,11 +6466,23 @@ impl<'a> Encoder<'a> {
                     entry.0 += 1;
                     entry.1 += width as i64 * height as i64;
                     let (tree, images, kit) = (self.tree, self.images, self.kit.ok_or("no Kit")?);
-                    let canvas = self.pages[page].canvas();
+                    // How far into all of it that shows
+                    let within = |from: i32, whole: f64| (from - whole.floor() as i32) % ASIDE;
+                    let (over, down) = (within(left, whole.x0), within(top, whole.y0));
+                    let mut aside = match *name == PERSPECTIVE {
+                        true => Some(self.aside(over + width, down + height).ok_or("no surface aside")?),
+                        false => None,
+                    };
+                    let canvas = aside.as_mut().unwrap_or(&mut self.pages[page]).canvas();
                     canvas.save();
-                    canvas.clip_rect(Rect::from_xywh(x as f32, y as f32, width as f32, height as f32), None, false);
-                    canvas.translate(((x - left) as f32, (y - top) as f32));
-                    canvas.concat(&to_matrix(t));
+                    if *name == PERSPECTIVE {
+                        canvas.clip_rect(Rect::from_xywh(over as f32, down as f32, width as f32, height as f32), None, false);
+                        canvas.concat(&to_matrix(Affine::translate(((over - left) as f64, (down - top) as f64)) * t));
+                    } else {
+                        canvas.clip_rect(Rect::from_xywh(x as f32, y as f32, width as f32, height as f32), None, false);
+                        canvas.translate(((x - left) as f32, (y - top) as f32));
+                        canvas.concat(&to_matrix(t));
+                    }
                     canvas.concat(m);
                     let at = std::time::Instant::now();
                     let mut drawer = Drawer::new(tree, images, kit, canvas, 1.0);
@@ -6459,9 +6504,13 @@ impl<'a> Encoder<'a> {
                     };
                     drop(drawer);
                     canvas.restore();
+                    let aside = aside.map(|mut aside| aside.image_snapshot_with_bounds(IRect::from_xywh(over, down, width, height)).ok_or("nothing drawn aside")).transpose()?;
+                    if let Some(image) = &aside {
+                        self.pages[page].canvas().draw_image(image, (x as f32, y as f32), None);
+                    }
                     let again = |key: &PieceKey| self.vello.as_deref_mut().is_some_and(|vello| vello.drawn_again(key));
                     if let Some(key) = key.filter(|_| asked.missing.is_empty() && asked.sharper.is_empty()).filter(again) {
-                        let image = self.pages[page].image_snapshot_with_bounds(IRect::from_xywh(x, y, width, height));
+                        let image = aside.or_else(|| self.pages[page].image_snapshot_with_bounds(IRect::from_xywh(x, y, width, height)));
                         if let (Some(image), Some(vello)) = (image, self.vello.as_deref_mut()) {
                             let images = asked.used.iter().filter_map(|(key, _)| self.images.get(key).map(|img| (key.clone(), img.image.unique_id()))).collect();
                             vello.keep_piece(key, Piece { image, counts, used: asked.used.clone(), images, view: views });
