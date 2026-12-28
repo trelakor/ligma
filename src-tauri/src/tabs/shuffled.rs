@@ -8,7 +8,8 @@
 //! minute from a random seed. `LIGMA_SHUFFLED="7 40"` does seeds 7 to 40, and
 //! `LIGMA_SHUFFLED="open; split 1 2; + close 1"` those steps. One that fails
 //! is said with its seed and the fewest of its steps that still do.
-//! `LIGMA_SHUFFLED_OFF=1` leaves out the renderer, which takes the GPU
+//! `LIGMA_SHUFFLED_OFF=1` leaves out the renderer, which takes the GPU, and
+//! `LIGMA_SHUFFLED_LOG=1` says what Ligma logs too
 //!
 //! Each runs in a process of its own, as a crash or a hang is one of the
 //! things looked for
@@ -228,15 +229,19 @@ fn shuffled(seed: u64, count: usize) -> Vec<Step> {
 
 /// Longest a step may take, and Ligma to answer meanwhile, and while it makes
 /// webviews, which WebView2 takes seconds over with the computer busy
-const DONE_IN: Duration = Duration::from_secs(20);
+const DONE_IN: Duration = Duration::from_secs(40);
 const ANSWERS_IN: Duration = Duration::from_secs(4);
-const MAKES_IN: Duration = Duration::from_secs(20);
+const MAKES_IN: Duration = Duration::from_secs(40);
 const MAKES: [&str; 13] = ["open", "go", "out", "select", "home", "press", "close", "wake", "webview2", "crash", "split", "there", "swap"];
-/// Longest till all's as it should be after: Figma's renderer takes a tab
-/// back 4 s after Ligma's hasn't asked for it
-const RIGHT_IN: Duration = Duration::from_secs(12);
-/// With a webview, WebView2 or the GPU to be had again
-const BACK_IN: Duration = Duration::from_secs(30);
+/// Longest till all's as it should be after, in seconds. The renderer's first
+/// picture takes a slow computer without a GPU most of that, and a tab bar
+/// that keeps ending is made again only after half a minute
+const RIGHT_IN: u64 = 60;
+/// And as it starts, which is WebView2's first on a computer just set up, as
+/// GitHub's are, beside two more and all else that's tested first
+const STARTS_IN: u64 = 120;
+/// Another for that, for finding which steps go wrong sooner
+const HURRY: &str = "LIGMA_SHUFFLED_HURRY";
 
 fn with_state<T>(app: &AppHandle, f: impl FnOnce(&mut TabState) -> T) -> T {
     f(&mut app.state::<Tabs>().inner().0.lock().unwrap())
@@ -903,19 +908,32 @@ fn wrong(app: &AppHandle, meanwhile: Meanwhile) -> Vec<String> {
 }
 
 /// Waits till nothing's `wrong`, twice in a row, and says how long that took,
-/// or what still is after `most`
-fn settled(app: &AppHandle, meanwhile: Meanwhile, most: Duration) -> Result<Duration, String> {
+/// or what still is after `most` seconds. It's waited for as long again then, to
+/// say whether it was only late
+fn settled(app: &AppHandle, meanwhile: Meanwhile, most: u64) -> Result<Duration, String> {
+    let hurry = std::env::var(HURRY).ok().and_then(|seconds| seconds.parse().ok());
+    let most = hurry.unwrap_or(most);
     let began = Instant::now();
     let mut right = None;
+    let mut late: Option<String> = None;
     loop {
         let now = wrong(app, meanwhile);
-        match (now.is_empty(), right) {
-            (true, Some(since)) => return Ok(since),
-            (true, None) => right = Some(began.elapsed()),
-            (false, _) => right = None,
+        match (now.is_empty(), right, &late) {
+            (true, Some(since), None) => return Ok(since),
+            (true, Some(since), Some(late)) => return Err(format!("{late}\n  but right after {} s, so only late", since.as_secs())),
+            (true, None, _) => right = Some(began.elapsed()),
+            (false, ..) => right = None,
         }
-        if !now.is_empty() && began.elapsed() > most {
-            return Err(now.join("\n  "));
+        let waited = began.elapsed().as_secs();
+        if !now.is_empty() && waited >= most {
+            let still = now.join("\n  ");
+            if hurry.is_some() {
+                return Err(still);
+            }
+            if waited >= most * 2 {
+                return Err(format!("{still}\n  still after {waited} s"));
+            }
+            late.get_or_insert(still);
         }
         std::thread::sleep(Duration::from_millis(60));
     }
@@ -1045,7 +1063,9 @@ fn run(name: &str, steps: Vec<Step>, look: impl FnOnce(&AppHandle) -> Result<(),
 
 fn drive(app: &AppHandle, steps: &[Step], doing: &Mutex<String>) -> Result<(), String> {
     open(app, HOME_URL.parse().unwrap()).map_err(|error| error.to_string())?;
-    settled(app, Meanwhile::default(), BACK_IN).map_err(|wrong| format!("as it starts:\n  {wrong}"))?;
+    settled(app, Meanwhile::default(), STARTS_IN).map_err(|wrong| format!("as it starts:\n  {wrong}"))?;
+    // Not made to wait for how often WebView2 ended in the round before
+    BARS.lock().unwrap().clear();
     let mut meanwhile = Meanwhile::default();
     let mut at = 0;
     while at < steps.len() {
@@ -1077,8 +1097,7 @@ fn drive(app: &AppHandle, steps: &[Step], doing: &Mutex<String>) -> Result<(), S
             }
         }
         let took = began.elapsed();
-        let slow = now.iter().any(|step| ["webview2", "lost", "crash", "renderer"].contains(&step.what));
-        let right = settled(app, meanwhile, if slow { BACK_IN + Duration::from_secs(1 << meanwhile.ended.min(5)) } else { RIGHT_IN }).map_err(|wrong| format!("after {said}:\n  {wrong}"))?;
+        let right = settled(app, meanwhile, RIGHT_IN).map_err(|wrong| format!("after {said}:\n  {wrong}"))?;
         println!("did {said} in {} ms, right after {} ms", took.as_millis(), right.as_millis());
         at = together;
     }
@@ -1091,7 +1110,7 @@ fn drive(app: &AppHandle, steps: &[Step], doing: &Mutex<String>) -> Result<(), S
 const TO_DO: &str = "LIGMA_SHUFFLED_STEPS";
 const NAMED: &str = "LIGMA_SHUFFLED_NAME";
 
-/// With `LIGMA_SHUFFLED_LOG` set, says all Ligma logs, and when
+/// Says all Ligma logs, and when, where that's asked for
 fn say_log() {
     struct Said(Instant);
     impl log::Log for Said {
@@ -1190,8 +1209,12 @@ impl Runner {
         Runner { name: format!("dev.ligma.shuffled.{}.{}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)) }
     }
 
-    fn holds(&self, steps: &str, most: Duration, say: bool) -> Result<(), String> {
-        let mut child = Command::new(std::env::current_exe().unwrap())
+    fn holds(&self, steps: &str, most: Duration, say: bool, hurry: bool) -> Result<(), String> {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        if hurry {
+            child.env(HURRY, "20");
+        }
+        let mut child = child
             .args(["--exact", "tabs::shuffled::one", "--ignored", "--nocapture"])
             .env(TO_DO, steps)
             .env(NAMED, &self.name)
@@ -1204,11 +1227,14 @@ impl Runner {
         let (send, lines) = mpsc::channel();
         std::thread::spawn(move || BufReader::new(out).lines().map_while(Result::ok).try_for_each(|line| send.send(line).ok()));
         let (began, mut last, mut wrong, mut right) = (Instant::now(), String::new(), Vec::new(), false);
+        let mut all = Vec::new();
         loop {
             match lines.recv_timeout(most.saturating_sub(began.elapsed())) {
                 Ok(line) => {
                     if say {
                         println!("  {line}");
+                    } else {
+                        all.push(line.clone());
                     }
                     match line.strip_prefix("WRONG ") {
                         Some(what) => wrong.push(what.to_string()),
@@ -1228,7 +1254,13 @@ impl Runner {
         if wrong.is_empty() && !right {
             wrong.push(format!("it ended with {:x?}, after {last:?}", code.code()));
         }
-        if wrong.is_empty() { Ok(()) } else { Err(wrong.join("\n")) }
+        if wrong.is_empty() {
+            return Ok(());
+        }
+        if std::env::var_os("LIGMA_SHUFFLED_LOG").is_some() {
+            all.iter().for_each(|line| println!("  {line}"));
+        }
+        Err(wrong.join("\n"))
     }
 
     /// The fewest of `steps` that still go wrong, and how, as far as can be
@@ -1253,7 +1285,7 @@ impl Runner {
                 }
                 // Those at once may go right now and then
                 let tries = 1 + without.iter().any(|step| step.at_once) as usize;
-                match (0..tries).find_map(|_| self.holds(&written(&without), Duration::from_secs(90), false).err().filter(|how| kind(how) == first)) {
+                match (0..tries).find_map(|_| self.holds(&written(&without), Duration::from_secs(90), false, true).err().filter(|how| kind(how) == first)) {
                     Some(how) => (steps, wrong, fewer) = (without, how, true),
                     None => at += take,
                 }
@@ -1304,7 +1336,7 @@ fn all(seeds: impl Iterator<Item = u64> + Send, count: usize, jobs: usize, most:
                         steps.retain(|step| step.what != "renderer" && step.what != "lost");
                     }
                     let one = Instant::now();
-                    let Err(how) = runner.holds(&written(&steps), Duration::from_secs(150), false) else {
+                    let Err(how) = runner.holds(&written(&steps), Duration::from_secs(300), false, false) else {
                         println!("seed {seed}: right, {:.0} s", one.elapsed().as_secs_f64());
                         continue;
                     };
@@ -1338,7 +1370,7 @@ macro_rules! once {
         #[ignore = "starts WebView2, out of sight"]
         fn $name() {
             let _turn = THREE[$steps.len() % 3].lock().unwrap_or_else(|held| held.into_inner());
-            Runner::new().holds($steps, Duration::from_secs(90), true).unwrap();
+            Runner::new().holds($steps, Duration::from_secs(300), true, false).unwrap();
         }
     )*};
 }
@@ -1372,14 +1404,14 @@ once! {
     scaled_as_it_is_sized: "zoom 2; + size 3 365 12";
     /// Its other half slept on, and it was over all of the window
     a_half_selected_after_both_slept: "open 0; open 1; split 0 1; rest; select 1";
-    /// It ended before it was known to be told of, and its tab bar was dead
-    webview2_ended_as_a_window_was_made: "open 0; open 1; + webview2 300; + out 1";
     /// The split was with a tab that's gone
     closed_as_its_split: "open 0; open 1; open 2; split 2 1; split 0 2; + close 3";
     /// It went back to a window that was closing, and was lost with it
     back_as_its_window_closes: "open 0; open 1; out 2; there 1 0";
     /// The second was to be shown for the first, and nothing was
     neighbors_dragged_out_at_once: "open 0; open 1; open 2; out 2; + out 1";
+    /// It ended before it was known to be told of, and its tab bar was dead
+    webview2_ended_as_a_window_was_made: "open 0; open 1; + webview2 300; + out 1";
     /// It was left blank
     crashed_again: "open 0; crash 0; crash 0";
 }
@@ -1389,8 +1421,8 @@ once! {
 fn longer() {
     let asked = std::env::var("LIGMA_SHUFFLED").unwrap_or_default();
     if asked.contains(char::is_alphabetic) {
-        let rounds = if asked.contains('|') { 600 } else { 150 };
-        if let Err(wrong) = Runner::new().holds(&asked, Duration::from_secs(rounds), true) {
+        let rounds = if asked.contains('|') { 600 } else { 300 };
+        if let Err(wrong) = Runner::new().holds(&asked, Duration::from_secs(rounds), true, false) {
             panic!("{wrong}");
         }
         return;

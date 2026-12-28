@@ -4271,12 +4271,13 @@ mod tests {
     }
 
     #[cfg(windows)]
+    /// Unless it's ending already
     pub fn end(process: u32) {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
         unsafe {
-            let process = OpenProcess(PROCESS_TERMINATE, false, process).unwrap();
-            TerminateProcess(process, 1).unwrap();
+            let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, process) else { return };
+            let _ = TerminateProcess(process, 1);
             let _ = CloseHandle(process);
         }
     }
