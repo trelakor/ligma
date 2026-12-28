@@ -14737,6 +14737,25 @@ const PAGE_JS: &str = r##"(() => {
         top = made;
         if (off) setOff(top, true);
       }
+      // What's been put in the old groups, with what's made in them, goes
+      // along, under what's made if it was under what they're made from
+      const put = [];
+      for (let at = outer; at && at !== base; at = sourceOf(at)) {
+        const under = sourceOf(at);
+        const made = new Set(madeIn(at, under));
+        const from = at.children.indexOf(under);
+        const own = at.children.map((node, i) => ({ node, below: i < from })).filter(({ node }) => node !== under && !made.has(node));
+        put.unshift(...own.filter(({ below }) => below).reverse(), ...own.filter(({ below }) => !below));
+      }
+      const bring = (holder, low, high) => {
+        for (const { node, below } of put) {
+          const at = node.absoluteTransform;
+          holder.insertChild(holder.children.indexOf(below ? low : high) + (below ? 0 : 1), node);
+          node.relativeTransform = relativeFor(holder, at);
+          if (below) low = node;
+          else high = node;
+        }
+      };
       // The original goes where its copy is, so it stays the layer it was:
       // a main component keeps its instances, and links, comments and
       // effects that point at it or what's in it still do
@@ -14763,6 +14782,8 @@ const PAGE_JS: &str = r##"(() => {
         // Where the old one was, as it was. Figma may have removed it
         // already, if taking the original out left it empty
         top.visible = outer.visible;
+        if (effectOf(top) && top !== base) bring(top, top.children[0], top.children.at(-1));
+        else bring(parent, top, top);
         if (!outer.removed) outer.remove();
         return top;
       }
@@ -14774,12 +14795,15 @@ const PAGE_JS: &str = r##"(() => {
       const made = effectOf(top) && top.type === "GROUP";
       const saved = new Map(made ? top.getSharedPluginDataKeys(PLUGIN).map((key) => [key, top.getSharedPluginData(PLUGIN, key)]) : []);
       const old = [...outer.children];
-      for (const child of made ? [...top.children] : [top]) {
+      const ours = made ? [...top.children] : [top];
+      for (const child of ours) {
         const at = child.absoluteTransform;
         outer.appendChild(child);
         child.relativeTransform = relativeFor(outer, at);
       }
-      for (const child of old) if (!child.removed) child.remove();
+      bring(outer, ours[0], ours.at(-1));
+      const others = new Set(put.map(({ node }) => node));
+      for (const child of old) if (!child.removed && !others.has(child)) child.remove();
       // Being an effect's source, inside its group, isn't what's made
       for (const key of outer.getSharedPluginDataKeys(PLUGIN)) if (!saved.has(key) && key !== ROLE) outer.setSharedPluginData(PLUGIN, key, "");
       for (const [key, value] of saved) outer.setSharedPluginData(PLUGIN, key, value);

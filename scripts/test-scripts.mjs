@@ -1553,6 +1553,21 @@ const FILE_CHECKS = async () => {
       is([layers[0].visible, theirs.map((each) => each.visible)], [on, [true, false]], on ? "shown again" : "hidden");
     }
   });
+  await check("taking an effect out of others leaves what's been put in their groups", async () => {
+    for (const type of ["GROUP", "FRAME"]) {
+      const { group, layers, source } = effect("longShadow", "Long Shadow", { length: 40 }, ["made", "source"], undefined, type);
+      source.remove();
+      const under = effect("repeater", "Repeater", { copies: 1 }, ["copy", "source"], group);
+      under.group.data["repeater-role"] = "source";
+      const theirs = [file.layer("above", group), file.layer("under", under.group)];
+      figma.currentPage.selection = [group];
+      await press("Remove Repeater");
+      await until(() => layers[0].removed, `${type}: not made again`);
+      await wait(100);
+      is(theirs.map((each) => [each.name, each.removed, figma.currentPage.findAll(() => true).includes(each)]), [["above", false, true], ["under", false, true]], type);
+      for (const node of [...figma.currentPage.children]) if (!node.removed) node.remove();
+    }
+  });
   return checks;
 };
 const fileChecks = async () => {
