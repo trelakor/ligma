@@ -122,6 +122,12 @@ impl Fixture {
         Fixture { meta: Value::Null, frames: Vec::new(), images: self.images.iter().map(|(hash, bytes)| (hash.clone(), resized(bytes))).collect(), code: HashMap::new() }
     }
 
+    /// With `other` in place of each image `which` is true of
+    pub fn with_image(&self, which: impl Fn(&[u8]) -> bool, other: &[u8]) -> Fixture {
+        let images = self.images.iter().map(|(hash, bytes)| (hash.clone(), if which(bytes) { other.to_vec() } else { bytes.clone() })).collect();
+        Fixture { meta: self.meta.clone(), frames: self.frames.clone(), images, code: self.code.clone() }
+    }
+
     /// With its images `by` times as big, shown the same size
     pub fn enlarged(&self, by: u32) -> Fixture {
         let enlarged = |bytes: &Vec<u8>| {

@@ -1338,8 +1338,11 @@ fn figma_casts(image: CmdImage, alpha: f32) -> bool {
 fn figma_texel(image: CmdImage, uv: vec2<f32>) -> vec4<f32> {
     var p = floor(uv);
     let outside = (image.x_extend_mode == EXTEND_REFLECT && (p.x < 0.0 || p.x >= image.extents.x)) || (image.y_extend_mode == EXTEND_REFLECT && (p.y < 0.0 || p.y >= image.extents.y));
-    p.x = select(p.x, p.x - floor(p.x / image.extents.x) * image.extents.x, image.x_extend_mode == EXTEND_REPEAT);
-    p.y = select(p.y, p.y - floor(p.y / image.extents.y) * image.extents.y, image.y_extend_mode == EXTEND_REPEAT);
+    // From the middle of the texel, as a GPU may have a number divided by
+    // itself as a little less than 1
+    let into = p - floor((p + 0.5) / image.extents) * image.extents;
+    p.x = select(p.x, into.x, image.x_extend_mode == EXTEND_REPEAT);
+    p.y = select(p.y, into.y, image.y_extend_mode == EXTEND_REPEAT);
     p = clamp(p, vec2(0.0), image.extents - vec2(1.0)) + image.atlas_offset;
     let loaded = textureLoad(image_atlas, vec2<i32>(p), 0);
     var texel = select(premul_alpha(loaded), loaded, image.alpha_type == PREMULTIPLIED_ALPHA);
@@ -1358,7 +1361,7 @@ fn figma_along(at: vec4<f32>, mode: u32, extent: f32, offset: f32) -> vec4<i32> 
     var p = floor(at);
     // The same for the whole tile, so it doesn't diverge
     if mode == EXTEND_REPEAT {
-        p = p - floor(p / extent) * extent;
+        p = p - floor((p + 0.5) / extent) * extent;
     }
     return vec4<i32>(clamp(p, vec4(0.0), vec4(extent - 1.0)) + offset);
 }

@@ -2,11 +2,12 @@
 //! one color that touch do
 
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use super::super::{tiles_from, TILE, WHOLES_IN_TEST};
 use super::bursts::{Cards, GRAY};
 use super::picture::Picture;
-use super::stage::Stage;
+use super::stage::{Fixture, Stage};
 use super::{check, fail, near, open, Look};
 
 /// Has Vello draw all of the view at once while it's there, with no tiles
@@ -170,6 +171,38 @@ fn whats_in_the_last_of_a_part_shows() {
     println!("{test}: {apart}");
     if apart.pixels > 0 {
         fail(test, &[("where a part ends", &there), ("further in", &elsewhere)], &format!("{apart}"));
+    }
+}
+
+/// A tiled image starts again at its first row and column, however long it is.
+/// A GPU may have a number divided by itself as a little less than 1, which
+/// had its last row there again
+#[test]
+fn a_tiled_image_starts_again_at_its_start() {
+    let test = "seams::a_tiled_image_starts_again_at_its_start";
+    super::close();
+    let fixture = Fixture::open(&super::data().join("scenes/images.zip"));
+    let small = |bytes: &[u8]| image::load_from_memory(bytes).is_ok_and(|image| (image.width(), image.height()) == (24, 18));
+    let look = Look::new(650.0, 10.0, 1.0, (140, 120));
+    let mut wrong = Vec::new();
+    for long in [41, 47, 49, 53, 55, 59, 61] {
+        let color = |x: u32, y: u32| [(x % long * 2) as u8, (y % long * 2) as u8, 128];
+        let mut png = Vec::new();
+        image::RgbImage::from_fn(long, long, |x, y| image::Rgb(color(x, y))).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let fixture = Arc::new(fixture.with_image(small, &png));
+        let mut stage = Stage::open(&fixture, true, None);
+        stage.tab("tiled").send(&fixture.frames[0], |header| look.put(header));
+        let shown = stage.still();
+        let places = (0..shown.height).flat_map(|y| (0..shown.width).map(move |x| (x, y)));
+        let off: Vec<_> = places.filter(|&(x, y)| color(x, y).iter().zip(shown.at(x, y)).any(|(want, got)| want.abs_diff(got) > 1)).collect();
+        println!("{test}: {long} long: {} pixels off, first {:?}", off.len(), off.first());
+        if !off.is_empty() {
+            wrong.push((format!("{long} long"), shown));
+        }
+    }
+    if !wrong.is_empty() {
+        let shown: Vec<_> = wrong.iter().map(|(name, picture)| (&name[..], picture)).collect();
+        fail(test, &shown, &format!("{} images have other texels than they should where they start again", wrong.len()));
     }
 }
 
