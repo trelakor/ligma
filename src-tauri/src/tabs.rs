@@ -1523,13 +1523,8 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
             reveal_when_ready(app, id);
         }
     }
+    show_or_hide(app, vec![id])?;
     if let Some(webview) = app.get_webview(&label(id)) {
-        if snapshot.is_some() {
-            webview.hide()?;
-        } else {
-            webview.show()?;
-            webview.set_focus()?;
-        }
         #[cfg(windows)]
         crate::webview2::on_shown(&webview);
         #[cfg(target_os = "linux")]
@@ -1566,16 +1561,15 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
         }
     }
     sync_theme(app);
+    // Chromium can't be relied on to capture a webview it's hiding; on Windows
+    // and Linux the tab bar has `capture_active` take it beforehand
+    #[cfg(target_os = "macos")]
     for &previous in &previous {
         if let Some(webview) = app.get_webview(&label(previous)) {
-            // Chromium can't be relied on to capture a webview it's hiding;
-            // on Windows and Linux the tab bar has `capture_active` take it
-            // beforehand
-            #[cfg(target_os = "macos")]
             capture(app, previous, &webview);
-            webview.hide()?;
         }
     }
+    show_or_hide(app, previous.clone())?;
     crate::native_renderer::tab_shown();
     // A tab past `max_hidden` sleeps now, not at the next timer tick
     if !previous.is_empty() {
@@ -1586,6 +1580,31 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
     }
     push_state(app);
     Ok(())
+}
+
+/// Shows the webviews of those of tabs `ids` that are to be on screen and
+/// hides the others, by how it is once the main thread gets to it, so where
+/// two are selected at once the one it ends with is all that shows
+fn show_or_hide(app: &AppHandle, ids: Vec<u32>) -> tauri::Result<()> {
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        for id in ids {
+            let Some(webview) = handle.get_webview(&label(id)) else { continue };
+            let (shown, active) = {
+                let state = handle.state::<Tabs>();
+                let state = state.inner().0.lock().unwrap();
+                let Some(tab) = state.tabs.iter().find(|tab| tab.id == id) else { continue };
+                let (active, split) = (state.is_active(tab), state.splits.get(&tab.window).is_some_and(|pair| pair.contains(&id)));
+                // Its snapshot's in its place till it's drawn
+                let behind = tab.revealing && tab.snapshot.is_some();
+                ((active || split) && !behind, active)
+            };
+            let _ = if shown { webview.show() } else { webview.hide() };
+            if shown && active {
+                let _ = webview.set_focus();
+            }
+        }
+    })
 }
 
 /// Splits window `window` between tabs `first` and `second`, in that
@@ -1627,11 +1646,9 @@ fn end_split(app: &AppHandle, window: &str) {
     for tab in pair {
         if let Some(webview) = app.get_webview(&label(tab)) {
             crate::split::unclip(tab, &webview);
-            if Some(tab) == other {
-                let _ = webview.hide();
-            }
         }
     }
+    let _ = show_or_hide(app, other.into_iter().collect());
     crate::split::hide_divider(app, window);
     fit_tab_bar(app, window);
     push_state(app);
@@ -2009,10 +2026,7 @@ fn reveal_when_ready(app: &AppHandle, id: u32) {
             state.actives.get(&window).is_some_and(|&active| active == id).then_some(window)
         };
         if let Some(window) = window {
-            if let Some(webview) = app.get_webview(&label(id)) {
-                let _ = webview.show();
-                let _ = webview.set_focus();
-            }
+            let _ = show_or_hide(&app, vec![id]);
             show_snapshot(&app, &window, None);
         }
     });

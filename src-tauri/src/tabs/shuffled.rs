@@ -1173,6 +1173,8 @@ once! {
     another_scale_as_large: "open 0; screen 0 5; screen 0 3";
     /// A tab was cut to its half after the split had ended
     split_ended_as_it_is_laid_out: "open 0; open 1; open 2; select 0; select 1; + select 2; + select 0; + split 0 1; + select 2; + out 1; + reload 0";
+    /// Both were shown, or neither
+    two_selected_at_once: "open 1; open 2; select 0; + go 5 1";
 }
 
 #[test]
