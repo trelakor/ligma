@@ -6131,14 +6131,11 @@
     following ||= requestAnimationFrame(follow);
   };
 
-  // The layers panel's rows, for the cube on 3D layers. Figma's newer
-  // panel, in Design mode, has a row's type icon as its one `role="img"`
-  // outside the row's name; the older one, with layer previews (see
-  // layers.rs), has the `object_row` classes
-  const ROW = '[data-testid="layer-row"], [data-testid="layer-row-with-children"], [class*="object_row--row--"]';
+  // The layers panel's rows, for the cube on 3D layers. A row's type icon is
+  // its one `role="img"` outside the row's name
+  const ROW = '[data-testid="layer-row"], [data-testid="layer-row-with-children"]';
   const ROW_ID = '[data-testid$="-layers-panel-row"]';
   const ROW_CONTENT = '[data-testid="tree-grid-row-content"]';
-  const LAYER_ICON = '[class*="object_row--layerIcon--"]';
   const MARKED = "data-ligma-3d-layer";
 
   const style = document.createElement("style");
@@ -6320,20 +6317,17 @@
   const LABEL = "3D model";
   const NAMES = ["data-tooltip", "aria-label"];
   const iconOf = (row) => {
-    const old = row.querySelector(LAYER_ICON);
-    if (old) return { icon: old, cube: ICONS.cube };
     const content = row.querySelector(ROW_CONTENT);
-    const icon = [...row.querySelectorAll('[role="img"]')].find((each) => !content?.contains(each));
-    return icon ? { icon, cube: ICONS.layer } : null;
+    return [...row.querySelectorAll('[role="img"]')].find((each) => !content?.contains(each));
   };
   // The names Figma gave the icon, put back once it's not a 3D layer's.
   // Only while they're still ours: a row reused for another layer has
   // Figma's names for that one
   const names = new WeakMap();
-  const mark = (icon, cube) => {
+  const mark = (icon) => {
     const ours = icon.appendChild(document.createElement("span"));
     ours.setAttribute(ROOT, "layer-icon");
-    ours.innerHTML = cube;
+    ours.innerHTML = ICONS.layer;
     icon.setAttribute(MARKED, "");
     const before = {};
     for (const name of NAMES) {
@@ -6401,13 +6395,13 @@
     if (first < Infinity) againTimer = setTimeout(markSoon, Math.max(0, first + LOOK_AGAIN - performance.now()));
     for (const [row, model] of found) {
       if (!model && !marked) continue;
-      const { icon, cube } = (row.isConnected && iconOf(row)) || {};
+      const icon = row.isConnected && iconOf(row);
       if (!icon) continue;
       const ours = icon.querySelector(`[${ROOT}="layer-icon"]`);
       if (model && !ours) {
         // Figma drew it again without ours, and maybe with its names
         if (icon.hasAttribute(MARKED)) unmark(icon);
-        mark(icon, cube);
+        mark(icon);
       } else if (!model && icon.hasAttribute(MARKED)) unmark(icon);
     }
     return told;
