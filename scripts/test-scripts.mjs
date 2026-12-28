@@ -1,6 +1,6 @@
-// The scripts Ligma adds to Figma's page, but for most of the renderer's, against a
-// stand-in for the page in a hidden browser of the computer's that reaches no
-// network:
+// The scripts Ligma adds to Figma's page, against a stand-in for the page in a
+// hidden browser of the computer's that reaches no network. What the
+// renderer's do is checked by test-page.mjs, here only what they cost:
 //
 //   npm run test:scripts
 //
@@ -94,6 +94,11 @@ const scriptsOf = (all, states = statesOf(all)) => [
     ? `${read("src-tauri/src/native_renderer/rows.js")};\n//# sourceURL=ligma/rows.js`
     : [],
 );
+// The renderer's: what runs as the page starts, and what Ligma has it run later
+const rendererOf = () => {
+  const [schema, hook, page] = ["rt_schema", "page_hook", "page"].map((file) => read(`src-tauri/src/native_renderer/${file}.js`));
+  return [`(() => {\nconst findSchema = ${lean(schema)};\n${lean(hook)}\n})();\n//# sourceURL=ligma/page_hook.js`, `${lean(page)}\n//# sourceURL=ligma/page.js`];
+};
 
 const browser = [
   process.env.BROWSER,
@@ -669,7 +674,10 @@ const ACTIONS = () => {
   const { figma } = window;
   Object.assign(figma, { root, currentPage: root.children[0] });
 
-  const frame = () => new Promise(requestAnimationFrame);
+  const frame = async () => {
+    await new Promise(requestAnimationFrame);
+    window.__canvas?.();
+  };
   const panel = document.querySelector('[data-testid="objects-panel"]');
   const properties = document.querySelector('[class*="properties_panel--propertiesPanel--"]');
   const spot = document.getElementById("spot");
@@ -763,6 +771,7 @@ const ACTIONS = () => {
       for (let i = 0; i < 20; i++) {
         page = (page + 1) % 6;
         figma.currentPage = root.children[page];
+        window.__canvas?.(page + 1);
         history.pushState(null, "", `/design/test?node-id=0-${page + 1}`);
         panel.replaceChildren();
         await frame();
@@ -771,6 +780,13 @@ const ACTIONS = () => {
         for (let j = 0; j < 12; j++) await frame();
       }
     },
+    // Two a frame
+    "editing 200 layers": () => each(100, (i) => {
+      const input = properties.querySelectorAll("input")[1];
+      input.value = i;
+      input.setAttribute("value", i);
+      for (const [id] of lists[page].slice(i * 2, i * 2 + 2)) window.__nodes.get(id).width = i;
+    }),
   };
   // Runs one, with what's asked for by it counted or not, as counting takes
   // longer than most of it
@@ -824,6 +840,92 @@ const ACTIONS = () => {
     return wrong;
   };
   return Object.keys(window.__actions);
+};
+
+// Figma's canvas, which sends its render worker a frame each time, all of the
+// page's scene as another's shown, and downloads the page's images. And
+// Ligma, which takes them and asks for those images
+const CANVAS = async (page) => {
+  const { port1, port2 } = new MessageChannel();
+  const to = "/__ligma_native/secret/";
+  let passed = 0;
+  port2.onmessage = () => passed++;
+  let answered = 0;
+  port1.addEventListener("message", ({ data }) => (answered += data.result.frameApplied));
+  let info = { x: 0, y: 0, width: 1000, height: 600, offsetX: 0, offsetY: 0, zoomScale: 0.5, isZooming: false, isPanning: false };
+  document.querySelector("canvas").parentElement.style.cssText = "width: 1000px; height: 600px";
+  window._fullscreen_ = {
+    getViewportInfo: () => info,
+    updateViewportInfo(x, y, width, height, offsetX, offsetY, zoomScale, isZooming, isPanning) {
+      info = { x, y, width, height, offsetX, offsetY, zoomScale, isZooming, isPanning };
+    },
+    onFrame() {},
+  };
+  const ring = new ArrayBuffer((8 << 20) + 64);
+  const positions = new Float64Array(ring, 0, 4);
+  const IMAGES = 4;
+  const images = await Promise.all(
+    Array.from({ length: 6 * IMAGES }, async (_, n) => {
+      const text = new TextEncoder().encode(`image ${n} `);
+      const bytes = Uint8Array.from({ length: 100_000 }, (_, i) => text[i % text.length]);
+      const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-1", bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
+      return { hash, url: `${location.origin}/figma-alpha/img/${hash.slice(0, 4)}/${hash.slice(4, 8)}/${hash.slice(8)}?n=${n}` };
+    }),
+  );
+  let [sent, read, root, wrong] = [0, 0, 1, 0];
+  const ask = async ({ hash, url }) => {
+    const request = new XMLHttpRequest();
+    request.open("GET", url);
+    request.responseType = "arraybuffer";
+    request.send();
+    const key = window.__ligmaNative.image(hash);
+    for (let i = 0; i < 300 && window.__ligmaNative.status(key).state === "pending"; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    if (window.__ligmaNative.status(key).state === "done") read++;
+    window.__ligmaNative.drop(key);
+  };
+  window.__canvas = (shown) => {
+    root = shown ?? root;
+    const n = ++sent;
+    const frame = {
+      renderTreeForest: [new Uint8Array(shown ? 300_000 : 600).fill(n)],
+      renderLayers: { staticLayer: { treeRootId: 1 }, dynamicLayers: [] },
+      updateMode: shown ? 0 : 1,
+      canvasRootNodeId: root,
+      releasedNodeIds: [n],
+      canvasToPixels: { scale: 0.5, offset: { x: -n, y: 64.5 } },
+      devicePixelRatio: 1,
+      backgroundColor: { red: 0.25, green: 0.5, blue: 0.75, alpha: 1 },
+      checkerboardStyle: 2,
+      pixelGrid: true,
+      uiCommands: new Uint8Array(1800).fill(3),
+      transportRevision: BigInt(n),
+      sceneGeneration: BigInt(n),
+    };
+    port1.postMessage({ jsonrpc: "2.0", id: n, method: "sendCanvasFrameToRenderWorker", params: { frame } });
+    // Ligma's taken it
+    if (positions[1] === positions[0]) wrong++;
+    positions[1] = positions[0];
+    if (shown && window.__ligmaNative) for (const image of images.slice((shown - 1) * IMAGES, shown * IMAGES)) ask(image);
+  };
+  const share = (what, buffer) => window.chrome.webview.dispatchEvent(Object.assign(new Event("sharedbufferreceived"), { additionalData: { [what]: true }, getBuffer: () => buffer }));
+  const hook = window.__ligmaHook;
+  window.__canvas(1);
+  (0, eval)(page);
+  share("ligmaFrames", ring);
+  share("ligmaNative", new ArrayBuffer(19 * 8));
+  window.__ligmaNative.pushTo(to);
+  hook.push(to);
+  wrong = 0;
+  window.__canvas(1);
+  if (!hook.replace(true)) throw new Error("Ligma can't draw");
+  // What isn't as it should be with all that came
+  window.__drawn = () => [
+    ...(hook.error || hook.toWorker || !hook.replacing ? [`Ligma doesn't draw: ${hook.error}`] : []),
+    ...(passed ? [`${passed} frames given to Figma's worker`] : []),
+    ...(wrong ? [`${wrong} of ${sent} frames not in the memory Ligma reads`] : []),
+    ...(answered < sent - 1 ? [`${answered} of ${sent} frames answered as taken`] : []),
+    ...(read < IMAGES * 40 ? [`${read} images read`] : []),
+  ];
 };
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -880,7 +982,10 @@ const launch = async (html, sources) => {
     if (method === "Runtime.exceptionThrown") errors.add((params.exceptionDetails.exception?.description ?? params.exceptionDetails.text).split("\n").slice(0, 2).join(" "));
     if (method !== "Fetch.requestPaused") return;
     const { requestId, request } = params;
-    if (new URL(request.url).pathname !== "/design/test") return send("Fetch.failRequest", { requestId, errorReason: "Aborted" });
+    const { pathname, searchParams } = new URL(request.url);
+    if (pathname.startsWith("/__ligma_native/")) return send("Fetch.fulfillRequest", { requestId, responseCode: 204 });
+    if (pathname.startsWith("/figma-alpha/img/")) return send("Fetch.fulfillRequest", { requestId, responseCode: 200, body: Buffer.alloc(100_000, `image ${searchParams.get("n")} `).toString("base64") });
+    if (pathname !== "/design/test") return send("Fetch.failRequest", { requestId, errorReason: "Aborted" });
     send("Fetch.fulfillRequest", { requestId, responseCode: 200, responseHeaders: [{ name: "content-type", value: "text/html" }], body: Buffer.from(html).toString("base64") });
   };
   const evaluate = async (expression) => {
@@ -928,17 +1033,20 @@ const launch = async (html, sources) => {
 
 // What each action costs the page with `sources` in it: what's counted by
 // script, how many elements are styled again, and the time the page's main
-// thread is busy, by script too. And its memory, once opened and after them all
-const acted = async (sources) => {
-  const { send, evaluate, timed, traced, errors } = await launch(PAGE, [`(${BEFORE})()`, ...sources]);
+// thread is busy, by script too. And its memory, once opened, after switching
+// page and after them all. `[hook, page]` are the renderer's, if it's on
+const acted = async (sources, [hook, page] = []) => {
+  const { send, evaluate, timed, traced, errors } = await launch(PAGE, [`(${BEFORE})()`, ...sources, ...(hook ? ["(window.chrome ??= {}).webview = new EventTarget()", hook] : [])]);
   const metrics = async () => Object.fromEntries((await send("Performance.getMetrics")).metrics.map(({ name, value }) => [name, value]));
   const held = async () => {
     for (let i = 0; i < 3; i++) await send("HeapProfiler.collectGarbage");
     const { JSHeapUsedSize, Nodes, JSEventListeners } = await metrics();
-    return { kb: JSHeapUsedSize / 1024, nodes: Nodes, listeners: JSEventListeners };
+    const { backingStorageSize = 0 } = await send("Runtime.getHeapUsage");
+    return { kb: JSHeapUsedSize / 1024, buffers: backingStorageSize / 1024, nodes: Nodes, listeners: JSEventListeners };
   };
   await send("Performance.enable");
   const names = await evaluate(`(${ACTIONS})()`);
+  if (hook) await evaluate(`(${CANVAS})(${JSON.stringify(page)})`);
   await wait(3500);
   const memory = [await held()];
   const actions = {};
@@ -950,16 +1058,18 @@ const acted = async (sources) => {
     const before = await metrics();
     const ms = await timed(() => act(false));
     actions[name] = { by, styled, ms, busy: ((await metrics()).TaskDuration - before.TaskDuration) * 1000 };
+    if (!/switching|editing/.test(name)) continue;
+    await wait(1500);
+    memory.push(await held());
   }
-  await wait(1500);
-  memory.push(await held());
   const colors = sources.length ? await evaluate("window.__colors()") : [];
-  return { actions, memory, errors, colors };
+  const drawn = hook ? await evaluate("window.__drawn()") : [];
+  return { actions, memory, errors, colors, drawn };
 };
 
 let failed = 0;
 try {
-  const costs = Promise.all([acted([]), acted(scriptsOf(true))]);
+  const costs = Promise.all([acted([]), acted(scriptsOf(true)), acted(scriptsOf(true), rendererOf())]);
   costs.catch(() => {});
   const { send, evaluate, errors, timed } = await launch(PAGE, [`(${BEFORE})()`, `window.__row = ${JSON.stringify(row(0))}`, ...scriptsOf(!!process.env.ALL)]);
   const { checks, did } = await evaluate(`(${CHECKS})()`);
@@ -971,7 +1081,7 @@ try {
     times[name] = await timed(() => evaluate(run));
   }
 
-  const [alone, ours] = await costs;
+  const [alone, ours, drawing] = await costs;
   const total = (counts = {}) => Object.values(counts).reduce((sum, n) => sum + n, 0);
   const rows = Object.entries(ours.actions).map(([name, { by, styled, ms, busy }]) => {
     const page = alone.actions[name];
@@ -985,13 +1095,22 @@ try {
   check("typing, dragging, pointing at layers and menus have no more of the page styled again than without Ligma", few.filter(({ more }) => more > 10).map(({ name, more }) => `${name}: ${more} more elements`));
   check("only layers whose rows change are measured and looked up", rows.filter(({ name, counts: [, , layouts, lookups] }) => /typing|pointing|scrolling|undoing/.test(name) && (layouts > 1000 || lookups > 1000)).map(({ name, counts }) => `${name}: ${counts[2]} measured, ${counts[3]} looked up`));
   check("frame colors look as they would with every row done over", ours.colors);
-  const [opened, after] = ours.memory.map((memory, i) => ({ mb: (memory.kb - alone.memory[i].kb) / 1024, nodes: memory.nodes - alone.memory[i].nodes, listeners: memory.listeners }));
-  check("Ligma's scripts hold little in a big file, and no more after 20 page switches", [
-    ...(opened.mb > 3.2 ? [`${opened.mb.toFixed(1)} MB once opened`] : []),
-    ...(after.mb > opened.mb + 0.8 ? [`${(after.mb - opened.mb).toFixed(1)} MB more after`] : []),
-    ...(after.nodes > opened.nodes + 5 || after.listeners > opened.listeners ? [`${after.nodes - opened.nodes} nodes and ${after.listeners - opened.listeners} listeners more after`] : []),
-  ]);
-  check("no script failed there either", [...ours.errors]);
+  // Over a page with less of Ligma's in it, once opened, after switching page
+  // and after editing
+  const heldOver = (more, less) => more.memory.map((memory, i) => Object.fromEntries(Object.entries(memory).map(([what, held]) => [what, held - less.memory[i][what]])));
+  const grown = ([opened, switched, edited], most, more) => [
+    ...(opened.kb > most ? [`${opened.kb.toFixed(0)} KB once opened`] : []),
+    ...(switched.kb > opened.kb + more ? [`${(switched.kb - opened.kb).toFixed(0)} KB more after switching page`] : []),
+    ...(edited.kb > switched.kb + 100 ? [`${(edited.kb - switched.kb).toFixed(0)} KB more after editing`] : []),
+    ...[switched, edited].filter(({ nodes, listeners, buffers }) => nodes > opened.nodes + 5 || listeners > opened.listeners || buffers > opened.buffers + 100).map((held) => `then ${JSON.stringify(held)} after ${JSON.stringify(opened)}`),
+  ];
+  const held = { "Ligma's scripts": heldOver(ours, alone), "Its renderer's": heldOver(drawing, ours) };
+  check("Ligma's scripts hold little in a big file, and no more after 20 page switches and 200 edits", grown(held["Ligma's scripts"], 3200, 800));
+  // The memory frames are shared through is 8 MB of it
+  check("nor do its renderer's, with a frame for each and images read", [...grown(held["Its renderer's"], 1000, 500), ...(held["Its renderer's"][0].buffers > 8.5 * 1024 ? [`${held["Its renderer's"][0].buffers.toFixed(0)} KB of buffers`] : [])]);
+  check("each frame reaches Ligma, none Figma's worker, and the images asked for are read", drawing.drawn);
+  check("Ligma drawing the canvas has no more of the page styled again", few.filter(({ name, styled }) => drawing.actions[name].styled > styled + 10).map(({ name, styled }) => `${name}: ${drawing.actions[name].styled - styled} more elements`));
+  check("no script failed there either", [...ours.errors, ...drawing.errors]);
   if (!ref) {
     const { wrong, count } = changed(root, read);
     check(`each of the ${count} scripts means the same without its comments and in ASCII`, wrong);
@@ -1010,13 +1129,14 @@ try {
     const most = Object.entries(times[name]).sort((a, b) => b[1] - a[1]).slice(0, 6);
     console.log(`  ${most.map(([script, value]) => `${script} ${value.toFixed(1)}`).join(", ")}`);
   }
-  console.log(`\nWith all settings on, over a page without Ligma\n${"".padEnd(28)}${["events", "observers", "layouts", "lookups", "reads", "restyled", "alone", "page ms", "alone", "longest"].map((name) => wide(name)).join("")}`);
+  console.log(`\nWith all settings on, over a page without Ligma\n${"".padEnd(28)}${["events", "observers", "layouts", "lookups", "reads", "restyled", "alone", "page ms", "alone", "longest", "drawing"].map((name) => wide(name)).join("")}`);
   for (const { name, ms, styled, more, counts, busy, longest } of rows) {
-    console.log(name.padEnd(28) + [...counts, styled, styled - more, ...[busy[1], busy[0], longest[1]].map((value) => value.toFixed(1))].map((value) => wide(value)).join(""));
+    console.log(name.padEnd(28) + [...counts, styled, styled - more, ...[busy[1], busy[0], longest[1], ["page_hook", "page"].reduce((sum, script) => sum + (drawing.actions[name].ms[script] ?? 0), 0)].map((value) => value.toFixed(1))].map((value) => wide(value)).join(""));
     const most = Object.entries(ms).sort((a, b) => b[1] - a[1]).slice(0, 6);
     console.log(`  ${most.map(([script, value]) => `${script} ${value.toFixed(1)}`).join(", ")}`);
   }
-  for (const [name, { mb, nodes, listeners }] of Object.entries({ "Held once opened": opened, "Held after": after })) console.log(`${name.padEnd(28)}${mb.toFixed(1)} MB of JS, ${nodes} nodes, ${listeners} listeners`);
+  console.log(`\n${"Held, KB".padEnd(28)}${["opened", "switched", "edited", "buffers", "nodes", "listeners"].map((name) => wide(name)).join("")}`);
+  for (const [name, all] of Object.entries(held)) console.log(name.padEnd(28) + [...all.map(({ kb }) => kb.toFixed(0)), all[2].buffers.toFixed(0), all[2].nodes, all[2].listeners].map((value) => wide(value)).join(""));
   console.log(`\n${failed ? `${failed} of ${checks.length} failed` : `all ${checks.length} passed`}`);
   await send("Browser.close").catch(() => {});
 } finally {
