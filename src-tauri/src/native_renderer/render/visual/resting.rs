@@ -1,9 +1,9 @@
 //! What a view at rest between whole pixels shows
 
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::super::{pace, NO_SLICE, SEEMS_SLOW, SLICES, TILE};
+use super::super::{pace, FITS, NO_SLICE, SEEMS_SLOW, SLICES, TILE};
 use super::bursts::{Cards, ACROSS, APART, GRAY};
 use super::picture::Picture;
 use super::stage::{Look, Stage, Till};
@@ -134,4 +134,39 @@ fn photos_over_the_budget() {
     println!("{asked} asked for");
     assert!(still.is_ok(), "still drawing after 40s, {asked} photos asked for");
     assert!(asked < 60, "{asked} photos of 300 asked for again");
+}
+
+/// Images are gone over for ones to let go of as the view moves, not each
+/// second of a drag that leaves it where it is
+#[test]
+fn images_left_alone_in_a_drag() {
+    let look = Look::new(-20.0, -20.0, SCALE, SIZE).on_pixels();
+    super::close();
+    let mut cards = Cards::new();
+    let group = cards.group(60, 0, GRAY, 0);
+    cards.show(&[group]);
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    stage.tab("images in a drag").send(&cards.page.whole(), |header| look.put(header));
+    stage.still();
+    let page = &mut cards.page;
+    let card = page.ids().into_iter().find(|&id| page.node(id).op() == "STATIC_TRANSFORM_BINDING").expect("a card");
+    let mut x = 0.0;
+    let mut drag = |stage: &mut Stage, look: Look, fits: usize| {
+        let (began, before) = (Instant::now(), FITS.load(Ordering::SeqCst));
+        while began.elapsed() < Duration::from_millis(3500) {
+            x = (x + 5.0) % 90.0;
+            stage.send(&page.edit(&[card], |_, _, node| node.put((x, 60.0))), |header| look.put(header));
+            stage.now();
+            if FITS.load(Ordering::SeqCst) - before > fits {
+                break;
+            }
+        }
+        FITS.load(Ordering::SeqCst) - before
+    };
+    // One for how it was opened
+    let still = drag(&mut stage, look, 1);
+    let moved = drag(&mut stage, look.moved(30.0, 0.0), 0);
+    println!("gone over {still} times with the view still, {moved} once it moved");
+    assert!(still <= 1, "gone over {still} times with the view still");
+    assert!(moved > 0, "not gone over once the view moved");
 }

@@ -1257,6 +1257,10 @@ fn private() -> usize {
     held.PrivateUsage
 }
 
+/// Times images have been gone over for ones to let go of while drawing
+#[cfg(test)]
+pub(super) static FITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Times it's being given back, or about to be
 #[cfg(test)]
 pub static GIVING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2755,6 +2759,9 @@ pub struct Painter {
     /// Whether images were made as small as the view needs since it last
     /// moved, and since an image last came, which it's been since `came`
     fitted_still: bool,
+    /// Whether the view's moved, or images came, since they were last fitted
+    /// to where it is while drawing
+    fit_next: bool,
     came: Instant,
     /// When what's free of the heaps was last due to be given back, and what
     /// had stirred by then
@@ -3148,6 +3155,7 @@ impl Painter {
             rested: false,
             refitted: true,
             fitted_still: true,
+            fit_next: false,
             came: Instant::now(),
             heaps_seen: (Instant::now(), 0),
             freed: true,
@@ -3545,8 +3553,12 @@ impl Painter {
                 self.refitted = false;
                 self.freed = false;
                 // Images sized for where the view was go while it moves on,
-                // not only once it stops
-                if self.zoom.1.elapsed() >= SETTLE && self.fitted.elapsed() > Duration::from_secs(1) {
+                // not only once it stops. Going over a big file's takes
+                // milliseconds, which a drag's next frame waited for each
+                // second, with nothing to let go of since the last time
+                if self.zoom.1.elapsed() >= SETTLE && self.fitted.elapsed() > Duration::from_secs(1) && std::mem::take(&mut self.fit_next) {
+                    #[cfg(test)]
+                    FITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.fitted = Instant::now();
                     self.fit_images(false);
                 } else if self.fit_due() {
@@ -8356,7 +8368,7 @@ impl Painter {
                 let _ = maker.work.send(Making::Tiles(SPARE));
             }
         }
-        self.fitted_still = false;
+        (self.fitted_still, self.fit_next) = (false, true);
         self.dirty = true;
     }
 
@@ -8526,7 +8538,7 @@ impl Painter {
             return;
         }
         self.came = Instant::now();
-        self.fitted_still = false;
+        (self.fitted_still, self.fit_next) = (false, true);
         {
             let _span = super::span::span("drop tiles");
             match photo {
