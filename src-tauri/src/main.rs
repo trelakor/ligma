@@ -426,7 +426,15 @@ fn main() {
             report::catch_panics(app.handle());
             #[cfg(target_os = "macos")]
             wkwebview::disable_screen_time();
-            app.manage(FontAgent(Mutex::new(start_font_agent())));
+            app.manage(FontAgent(Mutex::new(None)));
+            // Not waited on, as finding that none answers takes a while. Held
+            // locked till it's started, for `shut_down` to find it
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let agent = handle.state::<FontAgent>();
+                let mut agent = agent.0.lock().unwrap();
+                *agent = start_font_agent();
+            });
             app.manage(auth::Pending::default());
             // A sign-in cut short by a crash may still have Figma's
             // `figma://` borrowed
