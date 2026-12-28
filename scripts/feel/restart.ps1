@@ -6,6 +6,9 @@ param([switch]$NoBuild, [switch]$Trace, [switch]$Vello, [switch]$Figma, [string]
 $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 $tauri = Resolve-Path "$PSScriptRoot\..\..\src-tauri"
 $release = "$tauri\target\release"
+# Older builds only leave updates off in a target folder. Anywhere else they
+# install the latest release over the user's own Ligma as they're closed
+if ($Exe -and $Exe -notmatch '[\\/]target[\\/]') { "$Exe isn't in a target folder, not started"; exit 1 }
 if (-not $NoBuild) {
   Push-Location $tauri
   # The running copy keeps going while it builds, with what it has open moved
@@ -26,7 +29,7 @@ if (-not $NoBuild) {
 }
 Get-Process ligma, ligma-* -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null }
 Start-Sleep 3
-Get-Process ligma, ligma-* -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process ligma, ligma-* -ErrorAction SilentlyContinue | Where-Object Name -notlike "*installer*" | Stop-Process -Force
 # The renderer's picked in Settings, which is kept as it was before
 $path = "$env:APPDATA\dev.ligma.client\settings.json"
 Copy-Item $path "$env:TEMP\ligma-settings.last.json" -Force
