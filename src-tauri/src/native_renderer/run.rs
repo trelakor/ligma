@@ -1,5 +1,5 @@
-//! Runs the native renderer: its window, the threads that keep the scene and
-//! viewport in step with the Figma tab, and the dev tools
+//! Runs the native renderer: the threads that keep the scene and viewport in
+//! step with the Figma tab, and the dev tools
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -12,42 +12,35 @@ use base64::Engine as _;
 use serde::Serialize;
 use serde_json::{json, Value};
 use skia_safe::Rect;
-use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Webview, WebviewBuilder, WebviewUrl, WindowEvent};
+use tauri::{AppHandle, Manager, Webview, WindowEvent};
 
 use super::adjust::Adjust;
-use super::draw::{Img, RENDER, RENDER_LIMIT};
-use super::gpu_memory::GpuMemory;
-use super::present::{Device, Hub, Output, Screen};
+use super::draw::Img;
+use super::present::{Device, Hub, Screen};
 use super::render::{Gpu, Msg, Offscreen, Painter, Request, View};
 use super::rest::{Nudge, Resting, LULL, TICKS};
-use super::scene::{Batch, Begin, Changes, Scene};
 use super::uploads::Uploads;
-use super::{stats, OVERLAY, WINDOW};
+use super::stats;
 
 const PAGE_JS: &str = include_str!("page.js");
 
 /// Characters per `slice()`
 const CHUNK: usize = 8 << 20;
 
-/// Height of the overlay bar, in logical pixels
-const BAR: f64 = 34.0;
-
 /// What the threads share
 struct Ctx {
     app: AppHandle,
     stop: Arc<AtomicBool>,
     messages: Sender<Msg>,
-    /// The tab whose page is mirrored
+    /// The tab drawn
     webview: Mutex<Option<Webview>>,
-    /// Asks the sync loop to read the whole page again
-    resync: AtomicBool,
     /// Image fills' original bytes, kept to decode again at a bigger size
     /// when zooming in, without asking Figma again
     encoded: Mutex<Encoded>,
     /// The image a tab's cropping, by the tab's label and the image's key,
     /// once it's read for the overlay to show whole
     cropped: Mutex<Option<(String, String, skia_safe::Image)>>,
-    /// Memory the mirrored tab writes its view to every frame, and the tab
+    /// Memory the tab drawn writes its view to every frame, and the tab
     shared: Mutex<Option<(String, crate::webview2::Shared)>>,
     /// What the render and present threads share
     hub: Arc<Hub>,
@@ -71,18 +64,16 @@ struct Ctx {
     /// The tab that couldn't share memory, not asked again till it loads
     /// again
     unshared: Mutex<Option<String>>,
-    /// The size in pixels the render thread was last told to draw at, which
-    /// in place of Figma's canvas is the canvas's
+    /// The size in pixels the render thread was last told to draw at, that
+    /// of Figma's canvas
     canvas: Mutex<(u32, u32)>,
-    /// Frames of the render tree are drawn, rather than the plugin API's
-    /// scene
+    /// Frames of the render tree are drawn, rather than waited for
     tree: AtomicBool,
     /// Images the render thread asks for
     requests: Arc<super::render::Requests>,
-    /// What `sync`, `poll_view` and `sample_memory` rest on
+    /// What `sync` and `poll_view` rest on
     tabs: Nudge,
     views: Nudge,
-    memory: Nudge,
 }
 
 impl Ctx {
@@ -96,7 +87,7 @@ impl Ctx {
     fn stopped(&self) {
         frames().tell();
         self.requests.stop();
-        for nudge in [&self.tabs, &self.views, &self.memory] {
+        for nudge in [&self.tabs, &self.views] {
             nudge.tell();
         }
     }
@@ -466,7 +457,6 @@ fn take_frames(ctx: Arc<Ctx>) {
     let new = || Tab { overlay: super::overlay::Decoder::new(), ..Default::default() };
     let give_up = |why: &str| {
         log::warn!("native renderer: {why}, so Figma's renderer draws the tab");
-        set_status(why);
         let framing = ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
         *ctx.given_up.lock().unwrap() = framing;
         stop_framing(&ctx, Stop::GivenUp);
@@ -680,7 +670,6 @@ fn answer_sample(ctx: &Ctx, body: &[u8]) {
 fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, mut frame: super::tree::Frame, since: f64, shown: bool) {
     if !ctx.tree.swap(true, Ordering::Relaxed) {
         super::mark(|| "drawing Figma's render tree".into());
-        set_status("Drawing");
         ctx.tabs.tell();
     }
     // Read even where it's shown already, as the next may refer back to it
@@ -1025,10 +1014,6 @@ fn let_go_if_off() {
     bodies.partly.clear();
 }
 
-fn set_status(status: impl Into<String>) {
-    stats().lock().unwrap().status = status.into();
-}
-
 /// For Show stats: input longer ago than this isn't what a frame of Figma's
 /// answers, and a frame made this long after the page's frame started was
 /// made outside it
@@ -1048,14 +1033,13 @@ fn open_at_last(mut open: impl FnMut() -> Result<(), String>, mut wait: impl FnM
     for ms in [1000, 2000, 4000, 8000, 16000, 0] {
         let Err(error) = open() else { return };
         log::warn!("native renderer: {error}");
-        set_status(format!("Couldn't start: {error}"));
         if ms > 0 {
             wait(ms);
         }
     }
 }
 
-pub fn stop(app: &AppHandle) {
+pub fn stop() {
     // Taken with the lock let go at once, as giving tabs back waits on the
     // main thread, which may be waiting on the lock
     let taken = CTX.lock().unwrap().take();
@@ -1086,9 +1070,6 @@ pub fn stop(app: &AppHandle) {
         ctx.stopped();
     }
     let_go_if_off();
-    if let Some(window) = app.get_window(WINDOW) {
-        let _ = window.destroy();
-    }
 }
 
 /// Starts the renderer over on a GPU that's been removed or reset, as by a
@@ -1096,11 +1077,11 @@ pub fn stop(app: &AppHandle) {
 /// keeps failing leaves Figma drawing its own canvas
 fn restart_lost(app: &AppHandle) {
     static RESTARTED: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
-    stop(app);
+    stop();
     let mut restarted = RESTARTED.lock().unwrap();
     restarted.retain(|at| at.elapsed() < RESTARTS_IN);
     if restarted.len() >= RESTARTS {
-        set_status("Stopped, the GPU kept failing");
+        log::warn!("native renderer: stopped, as the GPU kept failing");
         // Hidden ones too, which would go on handing over frames no one takes
         for webview in app.webviews().into_values().filter(|webview| webview.label().starts_with("tab-")) {
             let _ = webview.eval("window.__ligmaHook?.pushTo && window.__ligmaHook.push(null)");
@@ -1120,38 +1101,10 @@ fn open(app: &AppHandle) -> Result<(), String> {
     if CTX.lock().unwrap().is_some() || !super::on() {
         return Ok(());
     }
-    *stats().lock().unwrap() = super::Stats { dev: super::dev(), status: "Starting".into(), ..Default::default() };
-    // Drawn in place of Figma's canvas, under the tab in the main window, or
-    // for comparing the two side by side, in a window of its own
-    let window = if separate_window() {
-        let window = match app.get_window(WINDOW) {
-            Some(window) => window,
-            None => tauri::window::WindowBuilder::new(app, WINDOW)
-                .title("Native renderer (experimental)")
-                .inner_size(1200.0, 800.0)
-                .build()
-                .map_err(|error| error.to_string())?,
-        };
-        let overlay = WebviewBuilder::new(OVERLAY, WebviewUrl::App("native.html".into()));
-        let scale = window.scale_factor().unwrap_or(1.0);
-        let size = window.inner_size().map_err(|error| error.to_string())?;
-        window
-            .add_child(overlay.bounds(tauri::Rect {
-                position: LogicalPosition::new(0.0, 0.0).into(),
-                size: LogicalSize::new(size.width as f64 / scale, BAR).into(),
-            }))
-            .map_err(|error| error.to_string())?;
-        Some(window)
-    } else {
-        None
-    };
-    let host = match &window {
-        Some(window) => window.clone(),
-        None => app.get_window(crate::tabs::MAIN).ok_or("no main window")?,
-    };
+    *stats().lock().unwrap() = super::Stats::default();
+    let host = app.get_window(crate::tabs::MAIN).ok_or("no main window")?;
     let size = host.inner_size().map_err(|error| error.to_string())?;
     let hwnd = host.hwnd().map_err(|error| error.to_string())?.0 as isize;
-    let output = if window.is_some() { Output::Window(hwnd) } else { Output::Layer(hwnd) };
 
     let (messages, receive) = mpsc::channel();
     let requests = Arc::new(super::render::Requests::default());
@@ -1161,11 +1114,10 @@ fn open(app: &AppHandle) -> Result<(), String> {
         stop: Arc::new(AtomicBool::new(false)),
         messages,
         webview: Mutex::new(None),
-        resync: AtomicBool::new(false),
         encoded: Mutex::new(Encoded::default()),
         cropped: Mutex::new(None),
         shared: Mutex::new(None),
-        hub: Arc::new(Hub::new((size.width, size.height))),
+        hub: Arc::new(Hub::new()),
         replaced: Mutex::new(Vec::new()),
         parked: Mutex::new(Vec::new()),
         closed: Mutex::new(Vec::new()),
@@ -1178,7 +1130,6 @@ fn open(app: &AppHandle) -> Result<(), String> {
         requests: requests.clone(),
         tabs: Nudge::new(),
         views: Nudge::new(),
-        memory: Nudge::new(),
     });
     {
         // Turned off as it started, which found nothing to stop, or started
@@ -1207,7 +1158,7 @@ fn open(app: &AppHandle) -> Result<(), String> {
             Ok(mut gpu) => {
                 behind();
                 gpu.watch(wake, hub.clone());
-                let _ = started.send(Ok(gpu.adapter.clone()));
+                let _ = started.send(Ok(()));
                 Painter::new(gpu, asks, jobs, kept, hub).run(receive);
             }
             Err(error) => {
@@ -1215,13 +1166,13 @@ fn open(app: &AppHandle) -> Result<(), String> {
             }
         })
         .map_err(|error| error.to_string());
-    let adapter = spawned.and_then(|_| start.recv().map_err(|error| error.to_string())).and_then(|started| started);
-    let adapter = adapter.and_then(|adapter| {
+    let started = spawned.and_then(|_| start.recv().map_err(|error| error.to_string())).and_then(|started| started);
+    let started = started.and_then(|()| {
         let (shown, show) = mpsc::channel();
         let (hub, device) = (ctx.hub.clone(), device.clone());
         std::thread::Builder::new()
             .name("native-present".into())
-            .spawn(move || match device.and_then(|device| Screen::new(&device, output, size.width, size.height)) {
+            .spawn(move || match device.and_then(|device| Screen::new(&device, hwnd, size.width, size.height)) {
                 Ok(screen) => {
                     let _ = shown.send(Ok(()));
                     ahead();
@@ -1232,25 +1183,30 @@ fn open(app: &AppHandle) -> Result<(), String> {
                 }
             })
             .map_err(|error| error.to_string())?;
-        show.recv().map_err(|error| error.to_string()).and_then(|shown| shown).map(|()| adapter)
+        show.recv().map_err(|error| error.to_string()).and_then(|shown| shown)
     });
-    match adapter {
-        Ok(adapter) => stats().lock().unwrap().adapter = adapter,
-        Err(error) => {
-            ctx.stop.store(true, Ordering::Relaxed);
-            ctx.hub.stop.store(true, Ordering::Relaxed);
-            let _ = ctx.messages.send(Msg::Quit);
-            // Turned off and on as it started, another may be running
-            take_own(&CTX, &ctx);
-            return Err(error);
-        }
+    if let Err(error) = started {
+        ctx.stop.store(true, Ordering::Relaxed);
+        ctx.hub.stop.store(true, Ordering::Relaxed);
+        let _ = ctx.messages.send(Msg::Quit);
+        // Turned off and on as it started, another may be running
+        take_own(&CTX, &ctx);
+        return Err(error);
     }
 
     // Held weakly, as the window keeps its handlers after the renderer stops
     let weak = Arc::downgrade(&ctx);
     host.on_window_event(move |event| {
-        let Some(events) = weak.upgrade() else { return };
-        window_event(&events, event);
+        let WindowEvent::Destroyed = event else { return };
+        let Some(ctx) = weak.upgrade() else { return };
+        ctx.stop.store(true, Ordering::SeqCst);
+        ctx.hub.stop.store(true, Ordering::Relaxed);
+        ctx.hub.poke();
+        let _ = ctx.messages.send(Msg::Quit);
+        ctx.stopped();
+        if take_own(&CTX, &ctx) {
+            TICKS.lock().unwrap().run(false);
+        }
     });
 
     TICKS.lock().unwrap().run(true);
@@ -1260,7 +1216,6 @@ fn open(app: &AppHandle) -> Result<(), String> {
     }
     spawn("native-view", ctx.clone(), poll_view);
     spawn("native-frames", ctx.clone(), take_frames);
-    spawn("native-memory", ctx.clone(), sample_memory);
     // Images come from the page in parallel, as each mostly waits on it
     for _ in 0..FETCHES {
         let requests = requests.clone();
@@ -1271,40 +1226,6 @@ fn open(app: &AppHandle) -> Result<(), String> {
     drop(device);
     sync(ctx);
     Ok(())
-}
-
-/// The renderer following the window it draws in
-fn window_event(events: &Arc<Ctx>, event: &WindowEvent) {
-    match event {
-        WindowEvent::Resized(size) if events.app.get_window(WINDOW).is_some() => {
-            *events.hub.size.lock().unwrap() = (size.width, size.height);
-            events.hub.poke();
-            let _ = events.messages.send(Msg::Resize(size.width, size.height));
-            if let Some(overlay) = events.app.get_webview(OVERLAY) {
-                let scale = events.app.get_window(WINDOW).and_then(|window| window.scale_factor().ok()).unwrap_or(1.0);
-                let _ = overlay.set_size(LogicalSize::new(size.width as f64 / scale, BAR));
-            }
-        }
-        // Only the window drawn in has this handler, which may be gone from
-        // the app's windows by now
-        WindowEvent::Destroyed => {
-            events.stop.store(true, Ordering::SeqCst);
-            events.hub.stop.store(true, Ordering::Relaxed);
-            events.hub.poke();
-            let _ = events.messages.send(Msg::Quit);
-            events.stopped();
-            if take_own(&CTX, events) {
-                TICKS.lock().unwrap().run(false);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// `LIGMA_NATIVE_WINDOW=1` draws in a window of its own, beside Figma's
-/// canvas, rather than in its place
-pub fn separate_window() -> bool {
-    std::env::var("LIGMA_NATIVE_WINDOW").is_ok_and(|value| value == "1")
 }
 
 fn spawn(name: &str, ctx: Arc<Ctx>, work: impl FnOnce(Arc<Ctx>) + Send + 'static) {
@@ -1358,13 +1279,8 @@ fn eval_shown(ctx: &Ctx, webview: &Webview, script: &str) -> Option<Value> {
 
 /// Waits for the job kept under `key` in the page and reads its result,
 /// handed over by the page as it's done where it can be (see `Pushed`),
-/// otherwise read from it in pieces
-fn read_key(webview: &Webview, key: &str, timeout: Duration) -> Result<Vec<u8>, String> {
-    read_key_while(webview, key, timeout, || true)
-}
-
-/// `read_key`, given up on once it isn't `wanted`
-fn read_key_while(webview: &Webview, key: &str, timeout: Duration, wanted: impl Fn() -> bool) -> Result<Vec<u8>, String> {
+/// otherwise read from it in pieces. Given up on once it isn't `wanted`
+fn read_key(webview: &Webview, key: &str, timeout: Duration, wanted: impl Fn() -> bool) -> Result<Vec<u8>, String> {
     let read = read_kept(webview, key, timeout, wanted);
     // Read or failed, the page needn't keep it
     let _ = webview.eval(format!("window.__ligmaNative.drop({})", serde_json::to_string(key).unwrap()));
@@ -1430,7 +1346,7 @@ fn job(webview: &Webview, call: &str, timeout: Duration) -> Result<String, Strin
 fn job_while(webview: &Webview, call: &str, timeout: Duration, wanted: impl Fn() -> bool) -> Result<String, String> {
     let key = eval_value(webview, &format!("window.__ligmaNative.{call}")).ok_or("the tab didn't answer")?;
     let key = key.as_str().ok_or("no job")?;
-    String::from_utf8(read_key_while(webview, key, timeout, wanted)?).map_err(|error| error.to_string())
+    String::from_utf8(read_key(webview, key, timeout, wanted)?).map_err(|error| error.to_string())
 }
 
 /// The code of custom effect `id`, used in `tab`, as Figma bundles it to run
@@ -1475,9 +1391,8 @@ fn look_again(told: Duration, waits: Waits) -> Duration {
     Duration::from_millis(if told < often { soon } else { 500 })
 }
 
-/// Keeps the mirrored scene in step with the active tab's page
+/// Has the active tab hand over its frames, and Ligma draw it
 fn sync(ctx: Arc<Ctx>) {
-    let mut mirrored: Option<(String, String)> = None;
     let mut told = Instant::now();
     // Looked at often for a moment after it's told of a tab shown, closed,
     // loaded again or with frames to hand over, and seldom else
@@ -1512,10 +1427,8 @@ fn sync(ctx: Arc<Ctx>) {
             }
         }
         let Some(file) = file else {
-            set_status("Open a Figma Design file");
             *ctx.webview.lock().unwrap() = None;
             ctx.requests.ask_of(None);
-            mirrored = None;
             TICKS.lock().unwrap().opens(false);
             pause(&ctx, Waits::Told);
             continue;
@@ -1526,16 +1439,10 @@ fn sync(ctx: Arc<Ctx>) {
             Some(Value::Null) => eval_shown(&ctx, &file.webview, &crate::tabs::lean(PAGE_JS)),
             ready => ready,
         };
-        match ready.as_ref().and_then(Value::as_str) {
-            Some("ready") => {}
-            // The tab loaded again, so what was read from it is gone
-            Some("installed") => mirrored = None,
-            _ => {
-                set_status("Waiting for the file to load");
-                TICKS.lock().unwrap().opens(false);
-                pause(&ctx, Waits::Loads);
-                continue;
-            }
+        if !matches!(ready.as_ref().and_then(Value::as_str), Some("ready" | "installed")) {
+            TICKS.lock().unwrap().opens(false);
+            pause(&ctx, Waits::Loads);
+            continue;
         }
         *ctx.webview.lock().unwrap() = Some(file.webview.clone());
         ctx.requests.ask_of(Some(file.webview.label()));
@@ -1579,17 +1486,16 @@ fn sync(ctx: Arc<Ctx>) {
                     *to.shared.lock().unwrap() = Some((label, shared));
                 }
                 None => {
-                    log::info!("native renderer: the tab can't share memory, so its view is asked for");
+                    log::info!("native renderer: the tab can't share memory, so its view comes with its frames only");
                     *to.unshared.lock().unwrap() = Some(label);
                 }
             });
         }
         // Figma's own scene, handed over frame by frame, where the tab was
-        // hooked as it loaded. The plugin API's is read only where it can't be
-        if !separate_window() && start_framing(&ctx, &file.webview) {
+        // hooked as it loaded
+        if start_framing(&ctx, &file.webview) {
             let since = ctx.framing.lock().unwrap().as_ref().map(|(_, at)| at.elapsed()).unwrap_or_default();
             if ctx.tree.load(Ordering::Relaxed) {
-                mirrored = None;
                 take_over(&ctx, &file.webview);
                 let replaced = ctx.replaced.lock().unwrap().iter().any(|replaced| replaced.label() == file.webview.label());
                 TICKS.lock().unwrap().opens(!replaced);
@@ -1600,69 +1506,20 @@ fn sync(ctx: Arc<Ctx>) {
                 continue;
             }
             if since < Duration::from_secs(5) {
-                set_status("Waiting for Figma's scene");
                 TICKS.lock().unwrap().opens(true);
                 sleep(50);
                 continue;
             }
         }
-        // A tab hooked as it loaded hands over Figma's own scene once Figma's
-        // renderer starts, seconds into a big file. Reading the plugin API's
-        // meanwhile took a minute on one, slowing Figma all along, and
-        // nothing's drawn from it once there's a tree
-        // A tab without it, where hooking Figma failed, is left to Figma's
-        // own renderer: reading the plugin API's scene instead froze a big
-        // file for seconds at a time, and drew it no better
-        if !separate_window() {
-            let given_up = ctx.given_up.lock().unwrap().as_deref() == Some(file.webview.label());
-            match eval_shown(&ctx, &file.webview, "window.__ligmaHook ? !window.__ligmaHook.error : false") {
-                Some(Value::Bool(true)) | None if !given_up => set_status("Waiting for Figma's scene"),
-                // Till it loads again
-                _ => {
-                    set_status("Figma's renderer draws this tab, as Ligma couldn't take over from it");
-                    TICKS.lock().unwrap().opens(false);
-                    pause(&ctx, Waits::Told);
-                    continue;
-                }
-            }
-            // For good in a prototype, or a file with no canvas to show
-            TICKS.lock().unwrap().opens(false);
-            let tells = ctx.unshared.lock().unwrap().as_deref() != Some(file.webview.label());
-            pause(&ctx, if tells { Waits::Told } else { Waits::Untold });
-            continue;
-        }
-        let page = eval_value(&file.webview, "window.__ligmaNative.view()?.page ?? null")
-            .and_then(|page| page.as_str().map(str::to_owned));
-        let Some(page) = page else {
-            set_status("Waiting for the file to load");
-            // Checked often, as the page is read the moment Figma has it
-            sleep(50);
-            continue;
-        };
-        let key = (file.key.clone(), page);
-        if mirrored.as_ref() != Some(&key) || ctx.resync.swap(false, Ordering::Relaxed) {
-            if !start_pushing(&file.webview) {
-                log::info!("native renderer: the tab can't hand over what it reads, so it's asked for it");
-            }
-            match snapshot(&ctx, &file.webview) {
-                Ok(()) => mirrored = Some(key),
-                Err(error) => {
-                    set_status(format!("Couldn't read the page: {error}"));
-                    sleep(2000);
-                    continue;
-                }
-            }
-            continue;
-        }
-        if !separate_window() {
-            take_over(&ctx, &file.webview);
-        }
-        match changes(&ctx, &file.webview) {
-            Ok(true) => ctx.resync.store(true, Ordering::Relaxed),
-            Ok(false) => {}
-            Err(error) => log::warn!("native renderer changes: {error}"),
-        }
-        sleep(200);
+        // A tab hooked as it loaded hands over its scene once Figma's renderer
+        // starts, seconds into a big file. One without it, where hooking Figma
+        // failed, is left to Figma's own renderer
+        let given_up = ctx.given_up.lock().unwrap().as_deref() == Some(file.webview.label());
+        let hooked = !given_up && matches!(eval_shown(&ctx, &file.webview, "window.__ligmaHook ? !window.__ligmaHook.error : false"), Some(Value::Bool(true)) | None);
+        // For good in a prototype, or a file with no canvas to show
+        TICKS.lock().unwrap().opens(false);
+        let tells = !hooked || ctx.unshared.lock().unwrap().as_deref() != Some(file.webview.label());
+        pause(&ctx, if tells { Waits::Told } else { Waits::Untold });
     }
 }
 
@@ -1697,7 +1554,6 @@ fn take_over(ctx: &Ctx, webview: &Webview) {
         Some(Value::Null) => {
             ctx.replaced.lock().unwrap().retain(|replaced| replaced.label() != label);
             if ctx.hooked.lock().unwrap().insert(label) {
-                set_status("Loading the tab again for the native renderer");
                 hook(webview);
             }
         }
@@ -1755,89 +1611,6 @@ pub fn reload_tabs(app: &AppHandle, on: bool) {
 
 fn give_back(webview: &Webview) {
     let _ = eval(webview, "window.__ligmaHook?.replace(false) ?? null", Duration::from_secs(2));
-}
-
-/// Reads the current page, streamed in nearest the view first, each part
-/// drawn as it comes
-fn snapshot(ctx: &Ctx, webview: &Webview) -> Result<(), String> {
-    set_status("Reading the page");
-    super::mark(|| "reading the page".into());
-    let start = Instant::now();
-    let begin = eval_value(webview, "window.__ligmaNative.snapshot()").ok_or("the tab didn't answer")?;
-    let begin: Begin = serde_json::from_value(begin).map_err(|error| error.to_string())?;
-    let page = begin.page.clone();
-    let stream = begin.stream.clone();
-    let _ = ctx.messages.send(Msg::Begin(Box::new(Scene { tab: Some(webview.label().into()), ..Scene::new(begin) })));
-    let (mut transfer, mut parse, mut bytes, mut first) = (Duration::ZERO, Duration::ZERO, 0usize, None);
-    let mut next = 0;
-    let in_page = loop {
-        if ctx.stop.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let read_start = Instant::now();
-        let json = read_key(webview, &format!("{stream}{next}"), Duration::from_secs(120))?;
-        next += 1;
-        transfer += read_start.elapsed();
-        // The one after the last says it's done, or why it stopped
-        if json.len() < 256 && !json.starts_with(b"{\"items\"") {
-            let end: Value = serde_json::from_slice(&json).map_err(|error| error.to_string())?;
-            match end.get("done") {
-                Some(_) => {
-                    super::mark(|| format!("page read: {:.0} ms working, {:.0} ms waiting for the page", end["work"].as_f64().unwrap_or(0.0), end["waited"].as_f64().unwrap_or(0.0)));
-                    break end["ms"].as_f64().unwrap_or(0.0);
-                }
-                None => return Err(end["error"].as_str().unwrap_or("failed").to_string()),
-            }
-        }
-        bytes += json.len();
-        let parse_start = Instant::now();
-        let batch: Batch = serde_json::from_slice(&json).map_err(|error| error.to_string())?;
-        let prepared = batch.prepare();
-        parse += parse_start.elapsed();
-        let _ = ctx.messages.send(Msg::Changes(prepared));
-        if first.is_none() {
-            super::mark(|| "first part of the page read".into());
-            first = Some(start.elapsed());
-            stats().lock().unwrap().page = page.clone();
-            set_status("Drawing, reading the rest of the page");
-        }
-    };
-    let first = first.unwrap_or_default().as_secs_f64() * 1000.0;
-    {
-        let mut stats = stats().lock().unwrap();
-        stats.first_batch_ms = first;
-        stats.snapshot_ms = in_page;
-        stats.transfer_ms = transfer.as_secs_f64() * 1000.0;
-        stats.parse_ms = parse.as_secs_f64() * 1000.0;
-        stats.snapshot_bytes = bytes;
-        stats.page = page;
-        stats.status = "Drawing".into();
-    }
-    log::info!(
-        "native renderer: read the page, {:.1} MB, first part in {first:.0} ms, all in {:.0} ms ({in_page:.0} ms in the page, {:.0} ms moving it, {:.0} ms parsing)",
-        bytes as f64 / 1e6,
-        start.elapsed().as_secs_f64() * 1000.0,
-        transfer.as_secs_f64() * 1000.0,
-        parse.as_secs_f64() * 1000.0,
-    );
-    Ok(())
-}
-
-/// Passes on the page's changes. True if it has to be read again
-fn changes(ctx: &Ctx, webview: &Webview) -> Result<bool, String> {
-    let result = eval_value(webview, "window.__ligmaNative.changes()").ok_or("the tab didn't answer")?;
-    let changes: Changes = match result {
-        Value::String(key) => serde_json::from_slice(&read_key(webview, &key, Duration::from_secs(60))?).map_err(|error| error.to_string())?,
-        Value::Null => return Ok(false),
-        value => serde_json::from_value(value).map_err(|error| error.to_string())?,
-    };
-    if changes.resync {
-        return Ok(true);
-    }
-    if !changes.updates.is_empty() || !changes.removed.is_empty() {
-        let _ = ctx.messages.send(Msg::Changes(changes.prepare()));
-    }
-    Ok(false)
 }
 
 /// Memory a tab shares with Ligma to hand it frames of Figma's render tree,
@@ -2141,7 +1914,6 @@ fn poll_view(ctx: Arc<Ctx>) {
             restart_lost(&ctx.app);
             return;
         }
-        let start = Instant::now();
         // Told of as a tab's shown or moved, so this is only in case it
         // isn't
         if std::mem::take(&mut told) || placed.elapsed() > PLACED {
@@ -2166,7 +1938,7 @@ fn poll_view(ctx: Arc<Ctx>) {
                 }
                 // Only followed closely while it moves: what's drawn moves
                 // with Figma's frames, which carry it
-                if changed.elapsed() > LULL && !separate_window() {
+                if changed.elapsed() > LULL {
                     told = ctx.views.wait(Duration::from_millis(50));
                 } else {
                     sleep_fine(Duration::from_millis(1));
@@ -2176,24 +1948,7 @@ fn poll_view(ctx: Arc<Ctx>) {
         }
         // Frames carry it in place of Figma's canvas, and there's none to
         // draw without them, so a page with none isn't asked over and over
-        if !separate_window() {
-            told = ctx.views.wait(Duration::from_millis(50));
-            continue;
-        }
-        if let Some(webview) = current(&ctx) {
-            let view = eval_value(&webview, "window.__ligmaNative?.view() ?? null")
-                .and_then(|value| serde_json::from_value::<View>(value).ok());
-            if let Some(view) = view {
-                send_view(&ctx, view);
-            }
-        }
-        // No file's open
-        if current(&ctx).is_none() {
-            told = ctx.views.wait(Duration::from_millis(100));
-            continue;
-        }
-        let elapsed = start.elapsed();
-        std::thread::sleep(Duration::from_millis(8).saturating_sub(elapsed));
+        told = ctx.views.wait(Duration::from_millis(50));
     }
 }
 
@@ -2289,35 +2044,11 @@ fn send_view(ctx: &Ctx, view: View) {
 /// Drawn in place of Figma's canvas, the render thread draws at the
 /// canvas's size, as the layer shows it
 fn follow_canvas(ctx: &Ctx, view: &View) {
-    if separate_window() {
-        return;
-    }
     let size = view.canvas();
     let mut canvas = ctx.canvas.lock().unwrap();
     if *canvas != size {
         *canvas = size;
         let _ = ctx.messages.send(Msg::Resize(size.0, size.1));
-    }
-}
-
-fn sample_memory(ctx: Arc<Ctx>) {
-    let Some(mut memory) = GpuMemory::new() else {
-        return;
-    };
-    while !ctx.stop.load(Ordering::Relaxed) {
-        // Only what shows it reads it, and each sample takes a few percent of
-        // a core. The stats panel samples its own
-        if !(super::dev() || separate_window()) {
-            ctx.memory.wait(NEVER);
-            continue;
-        }
-        let sample = memory.sample();
-        {
-            let mut stats = stats().lock().unwrap();
-            stats.vram_ligma = sample.ligma;
-            stats.vram_webview = sample.webview;
-        }
-        sleep(500);
     }
 }
 
@@ -2335,22 +2066,6 @@ fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
             continue;
         };
         let here = || !ctx.stop.load(Ordering::Relaxed) && current(&ctx).is_some_and(|shown| shown.label() == webview.label());
-        // Figma can take a while to render a node, the first time a custom
-        // effect runs most of all, so image fills don't wait behind it
-        if let Some(id) = key.strip_prefix(RENDER) {
-            let (ctx, id, requests) = (ctx.clone(), id.to_string(), requests.clone());
-            std::thread::spawn(move || match fetch_node(&webview, &id, width) {
-                Ok(mut img) => {
-                    requests.uploads.upload(&mut img);
-                    let _ = ctx.messages.send(Msg::Image(key, img, Some(width)));
-                }
-                Err(error) => {
-                    log::warn!("native renderer render {key}: {error}");
-                    let _ = ctx.messages.send(Msg::Failed(key));
-                }
-            });
-            continue;
-        }
         super::mark(|| format!("image {} asked", key.get(..8).unwrap_or(&key)));
         let fetched = fetch_image(&ctx, &webview, Some(&requests.uploads), &key, width, here);
         requests.fetched(&key, width, fetched.as_ref().ok().map(|(img, _)| img.original));
@@ -2756,36 +2471,15 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, uploads: Option<&Uploads>, key: &st
         Some(bytes) => bytes,
         None => {
             let asked = Instant::now();
-            let mut started_in_page = Duration::ZERO;
-            let mut tries = 0;
-            let bytes = loop {
-                tries += 1;
-                let key = eval_while(webview, &format!("window.__ligmaNative.image({})", serde_json::to_string(hash).unwrap()), Duration::from_secs(30), &here);
-                let key: Value = match key.and_then(|key| serde_json::from_str(&key).ok()) {
-                    Some(key) => key,
-                    None if !here() => return Err(super::effects::LEFT.into()),
-                    None => return Err("the tab didn't answer".into()),
-                };
-                started_in_page = started_in_page.max(asked.elapsed());
-                let key = key.as_str().ok_or("no job")?.to_string();
-                let bytes = read_key_while(webview, &key, Duration::from_secs(120), &here)?;
-                // Handed over under another key while it was asked for
-                if !bytes.starts_with(b"{\"under\":") {
-                    break bytes;
-                }
-                let under: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-                let under = under["under"].as_str().ok_or("no key")?;
-                // Or taken by another size of it asked for at the same time.
-                // Handed over long before it was asked for, it's gone, and
-                // the page reads it again
-                let found = pushed().wait(under, Instant::now() + Duration::from_secs(5)).or_else(|| ctx.encoded.lock().unwrap().get(hash).map(|bytes| bytes.to_vec()));
-                match found {
-                    Some(bytes) => break bytes,
-                    None if tries < 2 => continue,
-                    None => return Err("lost on its way".into()),
-                }
+            let key = eval_while(webview, &format!("window.__ligmaNative.image({})", serde_json::to_string(hash).unwrap()), Duration::from_secs(30), &here);
+            let key: Value = match key.and_then(|key| serde_json::from_str(&key).ok()) {
+                Some(key) => key,
+                None if !here() => return Err(super::effects::LEFT.into()),
+                None => return Err("the tab didn't answer".into()),
             };
-            let bytes = Arc::new(bytes);
+            let started_in_page = asked.elapsed();
+            let key = key.as_str().ok_or("no job")?.to_string();
+            let bytes = Arc::new(read_key(webview, &key, Duration::from_secs(120), &here)?);
             super::mark(|| format!("image {short} read, the job started after {} ms, read after {} ms", started_in_page.as_millis(), asked.elapsed().as_millis()));
             spill(hash, &bytes);
             ctx.encoded.lock().unwrap().insert(hash, bytes.clone());
@@ -3039,24 +2733,6 @@ fn premultiplied(image: image::RgbaImage) -> Option<skia_safe::Image> {
     skia_safe::images::raster_from_data(&info, skia_safe::Data::new_with_owner(pixels), (iw * 4) as usize)
 }
 
-/// Node `id` as Figma renders it, about `width` pixels wide
-fn fetch_node(webview: &Webview, id: &str, width: f64) -> Result<Img, String> {
-    let call = format!("render({}, {}, {RENDER_LIMIT})", serde_json::to_string(id).unwrap(), width.max(1.0));
-    let data = job(webview, &call, Duration::from_secs(180))?;
-    let value: Value = serde_json::from_str(&data).map_err(|error| error.to_string())?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(value["png"].as_str().ok_or("no image")?)
-        .map_err(|error| error.to_string())?;
-    let rb: [f32; 4] = serde_json::from_value(value["rb"].clone()).map_err(|_| "no bounds")?;
-    let scale = value["scale"].as_f64().ok_or("no scale")? as f32;
-    let image = image::load_from_memory(&bytes).map_err(|error| error.to_string())?.into_rgba8();
-    let (iw, ih) = image.dimensions();
-    let image = premultiplied(image).ok_or("couldn't make the image")?;
-    // Figma's export starts at the render bounds and rounds its size up
-    let area = Rect::from_xywh(rb[0], rb[1], iw as f32 / scale, ih as f32 / scale);
-    Ok(Img { image, original: (iw, ih), area: Some(area), opaque: false, stale: false, uploaded: None })
-}
-
 /// Figma's render of node `id` at `scale`, and the bounds it covers
 fn fetch_render(webview: &Webview, id: &str, scale: f64) -> Result<(image::RgbaImage, Rect), String> {
     let data = job(webview, &format!("exportNode({}, {scale})", serde_json::to_string(id).unwrap()), Duration::from_secs(120))?;
@@ -3146,24 +2822,20 @@ fn compare_node(ctx: &Ctx, id: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-pub fn action(app: &AppHandle, action: &str) -> Result<String, String> {
+/// The dev tools, by name
+pub fn action(action: &str) -> Result<String, String> {
     let ctx = CTX.lock().unwrap().clone().ok_or("not running")?;
-    let _ = app;
     match action {
-        "tint" | "untint" => {
-            let _ = ctx.messages.send(Msg::Tint(action == "tint"));
-            Ok(String::new())
-        }
-        _ if action.starts_with("audit:") && super::dev() => {
+        _ if action.starts_with("audit:") => {
             let report = audit(&ctx, &action["audit:".len()..])?;
             Ok(report.to_string())
         }
-        "profile" if super::dev() => Ok(super::profile::report()),
-        "profile-reset" if super::dev() => {
+        "profile" => Ok(super::profile::report()),
+        "profile-reset" => {
             super::profile::reset();
             Ok("reset".into())
         }
-        "rastercheck" if super::dev() => {
+        "rastercheck" => {
             // The view drawn with units drawn into images of their own and
             // without, which should come out the same
             let view = ctx.hub.view.lock().unwrap().clone().ok_or("no view")?;
@@ -3214,7 +2886,7 @@ pub fn action(app: &AppHandle, action: &str) -> Result<String, String> {
             }
             Ok(json!({ "differ": differ, "worst": worst, "noise": noise, "noiseWorst": noise_worst, "pixels": width as u64 * height as u64, "withMs": with_ms, "withoutMs": without_ms, "dir": dir }).to_string())
         }
-        "live" if super::dev() => {
+        "live" => {
             let (send, receive) = mpsc::channel();
             let _ = ctx.messages.send(Msg::Live(send));
             let (shown, fresh, width, height) =
@@ -3236,7 +2908,7 @@ pub fn action(app: &AppHandle, action: &str) -> Result<String, String> {
             let _ = diff.save(dir.join("diff.png"));
             Ok(json!({ "dir": dir, "differ": differ, "pixels": width as u64 * height as u64 }).to_string())
         }
-        _ if action.starts_with("profile:") && super::dev() => {
+        _ if action.starts_with("profile:") => {
             let parts: Vec<&str> = action["profile:".len()..].split(',').collect();
             let [id, x, y, px, ss] = parts[..] else { return Err("profile:id,x,y,px,ss".into()) };
             let num = |v: &str| v.parse::<f32>().map_err(|e| e.to_string());
@@ -3244,7 +2916,7 @@ pub fn action(app: &AppHandle, action: &str) -> Result<String, String> {
             let _ = ctx.messages.send(Msg::Profile { id: id.to_string(), x: num(x)?, y: num(y)?, px: num(px)?, ss: num(ss)? as i32, reply: send });
             receive.recv_timeout(Duration::from_secs(120)).map_err(|_| "the renderer didn't answer".to_string())
         }
-        _ if action.starts_with("shown:") && super::dev() => {
+        _ if action.starts_with("shown:") => {
             let (send, receive) = mpsc::channel();
             let _ = ctx.messages.send(Msg::Shown(send));
             let (pixels, width, height) = receive.recv_timeout(Duration::from_secs(30)).ok().flatten().ok_or("the renderer didn't answer")?;
@@ -3253,32 +2925,28 @@ pub fn action(app: &AppHandle, action: &str) -> Result<String, String> {
             Ok(String::new())
         }
         // left,top,right,bottom on the canvas
-        _ if action.starts_with("describe:") && super::dev() => {
+        _ if action.starts_with("describe:") => {
             let v: Vec<f32> = action["describe:".len()..].split(',').filter_map(|value| value.trim().parse().ok()).collect();
             let [left, top, right, bottom] = v[..] else { return Err("describe:left,top,right,bottom".into()) };
             let (send, receive) = mpsc::channel();
             let _ = ctx.messages.send(Msg::Describe { area: skia_safe::Rect::from_ltrb(left, top, right, bottom), reply: send });
             receive.recv_timeout(Duration::from_secs(30)).map_err(|_| "the renderer didn't answer".to_string())
         }
-        "purge" if super::dev() => {
+        "purge" => {
             let (send, receive) = mpsc::channel();
             let _ = ctx.messages.send(Msg::Purge(send));
             let [before, purged, freed] = receive.recv_timeout(Duration::from_secs(10)).map_err(|_| "the renderer didn't answer")?;
             Ok(format!("{} MB, {} MB purged, {} MB freed", before / 1_000_000, purged / 1_000_000, freed / 1_000_000))
         }
-        "census" if super::dev() => Ok(super::gpu_census::report()),
-        "holes" if super::dev() => {
+        "census" => Ok(super::gpu_census::report()),
+        "holes" => {
             let mut stats = stats().lock().unwrap();
             let longest = stats.longest_hole_ms;
             stats.longest_hole_ms = 0.0;
             let total = std::mem::take(&mut stats.hole_total_ms);
             Ok(format!("{longest:.0}/{total:.0}"))
         }
-        "resync" => {
-            ctx.resync.store(true, Ordering::Relaxed);
-            Ok(String::new())
-        }
-        _ if action.starts_with("compare") && super::dev() => {
+        _ if action.starts_with("compare") => {
             let id = match action.strip_prefix("compare:") {
                 Some(id) => id.to_string(),
                 None => {
@@ -3287,11 +2955,9 @@ pub fn action(app: &AppHandle, action: &str) -> Result<String, String> {
                     id.and_then(|id| id.as_str().map(str::to_owned)).ok_or("select a layer first")?
                 }
             };
-            let shown = compare_node(&ctx, &id)?.display().to_string();
-            stats().lock().unwrap().report = Some(shown.clone());
-            Ok(shown)
+            Ok(compare_node(&ctx, &id)?.display().to_string())
         }
-        _ if super::dev() && action.starts_with("probe:") => {
+        _ if action.starts_with("probe:") => {
             let (send, receive) = mpsc::channel();
             let _ = ctx.messages.send(Msg::Probe { spec: action["probe:".len()..].to_string(), reply: send });
             receive.recv_timeout(Duration::from_secs(120)).map_err(|_| "the renderer didn't answer".to_string())

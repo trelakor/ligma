@@ -35,9 +35,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionDesktopDevice, IDCompositionTarget, IDCompositionVisual2, DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_UNSPECIFIED};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_IGNORE;
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIAdapter1, IDXGIFactory2, IDXGIFactory4, IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    IDXGIAdapter1, IDXGIFactory2, IDXGIFactory4, IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
@@ -397,8 +397,6 @@ pub struct Hub {
     /// The latest with nothing out of date where the render thread's view
     /// is, which the latest may not be by the time the GPU's drawn this one
     pub clean: Mutex<Option<Arc<Snapshot>>>,
-    /// The window's size in pixels
-    pub size: Mutex<(u32, u32)>,
     /// Drawn in place of Figma's canvas, under the tab: the active Figma
     /// tab, and where its webview is in the window, in pixels
     pub origin: Mutex<Option<(String, (i32, i32))>>,
@@ -433,12 +431,11 @@ pub struct Hub {
 }
 
 impl Hub {
-    pub fn new(size: (u32, u32)) -> Self {
+    pub fn new() -> Self {
         Hub {
             view: Mutex::new(None),
             snapshot: Mutex::new(None),
             clean: Mutex::new(None),
-            size: Mutex::new(size),
             origin: Mutex::new(None),
             stop: AtomicBool::new(false),
             lost: AtomicBool::new(false),
@@ -1149,14 +1146,8 @@ impl Patterns {
     }
 }
 
-/// Where frames go: a window of their own, or a layer of the main window's
-/// under its webviews, where the tab shows it through its canvas
-pub enum Output {
-    Window(isize),
-    Layer(isize),
-}
-
-/// The layer under the webviews, and where it is
+/// Where frames go: a layer of the main window's under its webviews, where
+/// the tab shows it through its canvas
 struct Composed {
     device: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
@@ -1167,7 +1158,7 @@ struct Composed {
 
 pub struct Screen {
     context: DirectContext,
-    layer: Option<Composed>,
+    layer: Composed,
     swap_chain: IDXGISwapChain3,
     /// Signaled when the swap chain takes another frame, so each frame is
     /// drawn as late as it can be, with the view as it is then
@@ -1273,7 +1264,8 @@ impl Screen {
         super::hud::tab_drawn();
     }
 
-    pub fn new(device: &Device, output: Output, width: u32, height: u32) -> Result<Self, String> {
+    /// Frames go under the webviews of window `hwnd`
+    pub fn new(device: &Device, hwnd: isize, width: u32, height: u32) -> Result<Self, String> {
         let queue_desc = D3D12_COMMAND_QUEUE_DESC { Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0, ..Default::default() };
         let queue = unsafe { device.device.CreateCommandQueue(&queue_desc) }.map_err(|error| format!("queue: {error}"))?;
         let fence: ID3D12Fence = unsafe { device.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(|error| format!("fence: {error}"))?;
@@ -1291,7 +1283,7 @@ impl Screen {
         options.runtime_program_cache_size = 1024;
         let mut context = unsafe { gpu::direct_contexts::make_d3d(&backend, &options) }.ok_or("Skia couldn't start on D3D12")?;
         context.set_resource_cache_limit(CACHE_MOST);
-        let desc = |composition: bool| DXGI_SWAP_CHAIN_DESC1 {
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: width.max(1),
             Height: height.max(1),
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -1299,35 +1291,24 @@ impl Screen {
             BufferCount: 2,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Scaling: if composition { DXGI_SCALING_STRETCH } else { DXGI_SCALING_NONE },
-            AlphaMode: if composition { DXGI_ALPHA_MODE_IGNORE } else { DXGI_ALPHA_MODE_UNSPECIFIED },
+            Scaling: DXGI_SCALING_STRETCH,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
             Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
             ..Default::default()
         };
-        let (swap_chain, layer): (IDXGISwapChain3, Option<Composed>) = match output {
-            Output::Window(hwnd) => {
-                let chain: IDXGISwapChain1 = unsafe { device.factory.CreateSwapChainForHwnd(&backend.queue, HWND(hwnd as *mut _), &desc(false), None, None) }
-                    .map_err(|error| format!("swap chain: {error}"))?;
-                (chain.cast().map_err(|error| format!("swap chain: {error}"))?, None)
-            }
-            Output::Layer(hwnd) => {
-                let factory: IDXGIFactory2 = device.factory.cast().map_err(|error| error.to_string())?;
-                let chain: IDXGISwapChain1 = unsafe { factory.CreateSwapChainForComposition(&backend.queue, &desc(true), None) }
-                    .map_err(|error| format!("swap chain: {error}"))?;
-                // Behind the window's webviews, not over them
-                let layer = unsafe {
-                    let composition: IDCompositionDesktopDevice = DCompositionCreateDevice2(None).map_err(|error| format!("composition: {error}"))?;
-                    let target = composition.CreateTargetForHwnd(HWND(hwnd as *mut _), false).map_err(|error| format!("composition target: {error}"))?;
-                    let visual = composition.CreateVisual().map_err(|error| format!("composition visual: {error}"))?;
-                    target.SetRoot(&visual).map_err(|error| format!("composition root: {error}"))?;
-                    composition.Commit().map_err(|error| format!("composition: {error}"))?;
-                    Composed { device: composition, _target: target, visual, at: None }
-                };
-                let chain3: IDXGISwapChain3 = chain.cast().map_err(|error| format!("swap chain: {error}"))?;
-                unsafe { layer.visual.SetContent(&chain3) }.map_err(|error| format!("composition content: {error}"))?;
-                (chain3, Some(layer))
-            }
+        let factory: IDXGIFactory2 = device.factory.cast().map_err(|error| error.to_string())?;
+        let chain: IDXGISwapChain1 = unsafe { factory.CreateSwapChainForComposition(&backend.queue, &desc, None) }.map_err(|error| format!("swap chain: {error}"))?;
+        // Behind the window's webviews, not over them
+        let layer = unsafe {
+            let composition: IDCompositionDesktopDevice = DCompositionCreateDevice2(None).map_err(|error| format!("composition: {error}"))?;
+            let target = composition.CreateTargetForHwnd(HWND(hwnd as *mut _), false).map_err(|error| format!("composition target: {error}"))?;
+            let visual = composition.CreateVisual().map_err(|error| format!("composition visual: {error}"))?;
+            target.SetRoot(&visual).map_err(|error| format!("composition root: {error}"))?;
+            composition.Commit().map_err(|error| format!("composition: {error}"))?;
+            Composed { device: composition, _target: target, visual, at: None }
         };
+        let swap_chain: IDXGISwapChain3 = chain.cast().map_err(|error| format!("swap chain: {error}"))?;
+        unsafe { layer.visual.SetContent(&swap_chain) }.map_err(|error| format!("composition content: {error}"))?;
         let waitable = unsafe {
             let chain: IDXGISwapChain2 = swap_chain.cast().map_err(|error| error.to_string())?;
             let _ = chain.SetMaximumFrameLatency(1);
@@ -1603,10 +1584,7 @@ impl Screen {
             }
             self.timed = nth;
             self.clocks.view(view.x, view.y, view.w, view.h);
-            let size = match &self.layer {
-                Some(_) => view.canvas(),
-                None => *hub.size.lock().unwrap(),
-            };
+            let size = view.canvas();
             if size != self.size && size.0 > 0 && size.1 > 0 {
                 if let Err(error) = self.resize(size) {
                     log::warn!("native renderer: {error}");
@@ -1618,52 +1596,50 @@ impl Screen {
                 shown = None;
                 look = None;
             }
-            if self.layer.is_some() {
-                let showing = hub.origin.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
-                let whole_tab = hub.whole_tab.lock().unwrap().clone();
-                let away = showing.as_deref() != whole_tab.as_deref();
-                if away && complete.as_ref().is_some_and(|complete| complete.tab == whole_tab) && !left.iter().any(|(kept, ..)| kept.tab == whole_tab) {
-                    if let (Some(kept), Some(view)) = (complete.clone(), complete_view.clone()) {
-                        left.push((kept, view, Instant::now()));
-                        if left.len() > LEFT_TABS {
-                            left.remove(0);
-                        }
+            let showing = hub.origin.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
+            let whole_tab = hub.whole_tab.lock().unwrap().clone();
+            let away = showing.as_deref() != whole_tab.as_deref();
+            if away && complete.as_ref().is_some_and(|complete| complete.tab == whole_tab) && !left.iter().any(|(kept, ..)| kept.tab == whole_tab) {
+                if let (Some(kept), Some(view)) = (complete.clone(), complete_view.clone()) {
+                    left.push((kept, view, Instant::now()));
+                    if left.len() > LEFT_TABS {
+                        left.remove(0);
                     }
                 }
-                left.retain(|(kept, _, at)| at.elapsed() <= LEFT_KEPT && (away || kept.tab != whole_tab));
-                let back = left.iter().position(|(kept, ..)| showing.is_some() && kept.tab.as_deref() == showing.as_deref()).map(|index| left.remove(index));
-                // Some of it was drawn again before this looked, which shows
-                // over how it was, or it'd have holes
-                let begun = back.as_ref().is_some_and(|(kept, ..)| kept.tab == snapshot.tab);
-                if let (true, Some((kept, kept_view, _))) = (begun, &back) {
-                    complete = Some(kept.clone());
-                    complete_view = Some(kept_view.clone());
-                }
-                if let Some((kept, kept_view, _)) = back.filter(|_| !begun) {
-                    hub.whole_tab.lock().unwrap().clone_from(&kept.tab);
-                    // As it was last seen, out of date or not
-                    let (pieces, ..) = cover_over(&kept.layers, kept.layers.len(), kept.content, &kept_view, self.size);
-                    let _ = self.place(placed(&hub, &kept_view));
-                    self.frame(&kept, &pieces, &kept_view, None, kept.changes, None);
-                    self.tab_drawn();
-                    room = false;
-                    shown = Some((kept.serial, kept_view.clone(), None, self.size));
-                    look = None;
-                    complete = Some(kept);
-                    complete_view = Some(kept_view);
-                    continue;
-                }
-                // Another tab's, not shown over this one
-                if snapshot.tab.is_some() && snapshot.tab.as_deref() != showing.as_deref() && snapshot.tab != whole_tab {
-                    let _ = self.place(None);
-                    seen = hub.wait(seen, self.longest(None));
-                    continue;
-                }
-                let at = placed(&hub, &view);
-                if self.place(at) {
-                    shown = None;
-                    look = None;
-                }
+            }
+            left.retain(|(kept, _, at)| at.elapsed() <= LEFT_KEPT && (away || kept.tab != whole_tab));
+            let back = left.iter().position(|(kept, ..)| showing.is_some() && kept.tab.as_deref() == showing.as_deref()).map(|index| left.remove(index));
+            // Some of it was drawn again before this looked, which shows
+            // over how it was, or it'd have holes
+            let begun = back.as_ref().is_some_and(|(kept, ..)| kept.tab == snapshot.tab);
+            if let (true, Some((kept, kept_view, _))) = (begun, &back) {
+                complete = Some(kept.clone());
+                complete_view = Some(kept_view.clone());
+            }
+            if let Some((kept, kept_view, _)) = back.filter(|_| !begun) {
+                hub.whole_tab.lock().unwrap().clone_from(&kept.tab);
+                // As it was last seen, out of date or not
+                let (pieces, ..) = cover_over(&kept.layers, kept.layers.len(), kept.content, &kept_view, self.size);
+                let _ = self.place(placed(&hub, &kept_view));
+                self.frame(&kept, &pieces, &kept_view, None, kept.changes, None);
+                self.tab_drawn();
+                room = false;
+                shown = Some((kept.serial, kept_view.clone(), None, self.size));
+                look = None;
+                complete = Some(kept);
+                complete_view = Some(kept_view);
+                continue;
+            }
+            // Another tab's, not shown over this one
+            if snapshot.tab.is_some() && snapshot.tab.as_deref() != showing.as_deref() && snapshot.tab != whole_tab {
+                let _ = self.place(None);
+                seen = hub.wait(seen, self.longest(None));
+                continue;
+            }
+            let at = placed(&hub, &view);
+            if self.place(at) {
+                shown = None;
+                look = None;
             }
             let now = (snapshot.serial, view.clone(), overlay.as_ref().map(|drawn| drawn.unique_id()), self.size);
             if shown.as_ref() == Some(&now) {
@@ -1839,7 +1815,7 @@ impl Screen {
                 drop(whole_tab);
                 // Shown now it's drawn whole for the tab shown, presented
                 // again next, as the layer shows nothing till then
-                if self.layer.is_some() && self.place(placed(&hub, &view)) {
+                if self.place(placed(&hub, &view)) {
                     shown = None;
                     look = None;
                 }
@@ -1877,9 +1853,7 @@ impl Screen {
     /// Moves the layer to `at` in the window, or hides it. True where it's
     /// shown again, which shows nothing till a frame's presented again
     fn place(&mut self, at: Option<(i32, i32)>) -> bool {
-        let Some(layer) = &mut self.layer else {
-            return false;
-        };
+        let layer = &mut self.layer;
         if layer.at == at {
             return false;
         }
@@ -1961,7 +1935,7 @@ impl Screen {
             canvas.restore();
         }
         #[cfg(test)]
-        if let Some(tap) = self.tap.as_mut().filter(|_| !super::span::watched() && !super::render::bare() && self.layer.as_ref().is_none_or(|layer| layer.at.is_some())) {
+        if let Some(tap) = self.tap.as_mut().filter(|_| !super::span::watched() && !super::render::bare() && self.layer.at.is_some()) {
             let mut rgba = vec![0; (size.0 * size.1 * 4) as usize];
             let info = skia_safe::ImageInfo::new((size.0 as i32, size.1 as i32), ColorType::RGBA8888, AlphaType::Premul, None);
             let read = canvas.read_pixels(&info, &mut rgba, size.0 as usize * 4, (0, 0));
@@ -2091,7 +2065,7 @@ impl Screen {
                 rendered.as_secs_f64() * 1000.0,
                 (view.x * px as f64).round(),
                 (view.y * px as f64).round(),
-                self.layer.as_ref().and_then(|layer| layer.at),
+                self.layer.at,
                 snapshot.seq,
                 (coarse / area).min(1.0),
                 snapshot.serial,
@@ -2115,7 +2089,8 @@ impl Screen {
         let _span = super::span::span("stats");
         let mut stats = stats().lock().unwrap();
         stats.holes(false);
-        stats.record_frame(rendered.as_secs_f64() * 1000.0, counts.native, counts.approximate, counts.skipped, view.zoom, snapshot.pending);
+        stats.frame_ms = rendered.as_secs_f64() * 1000.0;
+        (stats.native, stats.approximate, stats.zoom) = (counts.native, counts.approximate, view.zoom);
     }
 }
 
@@ -2341,7 +2316,7 @@ mod tests {
     /// one timed, and they're timed all the same
     #[test]
     fn times_frames_after_a_reload() {
-        let hub = Hub::new((400, 300));
+        let hub = Hub::new();
         let mut timed = 0;
         let mut times = |seq: u64| {
             hub.frame_view(seq, view(seq as f64, 1.0), None, false, Some(Made { at: seq as f64, figma: 1.0 }));

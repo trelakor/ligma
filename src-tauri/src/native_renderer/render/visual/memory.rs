@@ -3022,7 +3022,7 @@ fn gpu_done_event_stays() {
     }
     let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
     let (wake, messages) = std::sync::mpsc::channel();
-    gpu.watch(wake, std::sync::Arc::new(super::super::super::present::Hub::new((64, 64))));
+    gpu.watch(wake, std::sync::Arc::new(super::super::super::present::Hub::new()));
     let event = gpu.done.as_ref().unwrap().0;
     drop(messages);
     let done = gpu.signal();

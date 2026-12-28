@@ -22,18 +22,14 @@
 //! - `run.rs` ties it together
 //!
 //! For development, `LIGMA_NATIVE_RENDERER=1` turns it on whatever the
-//! setting. `LIGMA_NATIVE_WINDOW=1` draws in a window of its own beside
-//! Figma's canvas, from the scene `page.js` reads through the plugin API
-//! (`scene.rs`, `draw.rs`), with frame times, memory and approximations along
-//! its top (`dist/native.html`). `LIGMA_NATIVE_DEV=1` offers the dev tools in
-//! `run::action`, which write what they find to Ligma's log folder
+//! setting, and `LIGMA_NATIVE_DEV=1` offers the dev tools in `run::action`,
+//! which write what they find to Ligma's log folder
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use serde::Serialize;
 use tauri::{AppHandle, Webview};
 
 use crate::settings::Settings;
@@ -118,11 +114,6 @@ mod vello;
 mod vello_blur;
 #[cfg(windows)]
 mod vello_glass;
-
-/// The window of its own `LIGMA_NATIVE_WINDOW=1` draws in, and the overlay
-/// webview in it
-pub const WINDOW: &str = "native-renderer";
-pub const OVERLAY: &str = "native-overlay";
 
 static ON: AtomicBool = AtomicBool::new(false);
 
@@ -275,7 +266,7 @@ pub fn apply_settings(app: &AppHandle, settings: &Settings) {
     if on {
         start(app);
     } else {
-        stop(app);
+        stop();
     }
     #[cfg(windows)]
     run::reload_tabs(app, on);
@@ -288,8 +279,8 @@ fn start(app: &AppHandle) {
 }
 
 #[cfg(windows)]
-fn stop(app: &AppHandle) {
-    run::stop(app);
+fn stop() {
+    run::stop();
 }
 
 #[cfg(not(windows))]
@@ -298,102 +289,43 @@ fn start(_app: &AppHandle) {
 }
 
 #[cfg(not(windows))]
-fn stop(_app: &AppHandle) {}
+fn stop() {}
 
-/// For Show stats and the overlay
-#[derive(Clone, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+/// For Show stats and the dev tools
+#[derive(Default)]
 pub struct Stats {
-    pub status: String,
-    pub adapter: String,
-    pub dev: bool,
-    pub page: String,
-    /// Nodes in the mirrored scene
-    pub nodes: usize,
-    /// In the last frame: nodes drawn, those of them only drawn close to
-    /// Figma's look, and those left out as too small to see
+    /// In the last frame: nodes drawn, and those of them only drawn close to
+    /// Figma's look
     pub native: u32,
     pub approximate: u32,
-    pub skipped: u32,
-    /// Why the first approximate node in view is
-    pub approximate_reason: Option<String>,
     /// Last frame's encoding and rendering until the GPU finished, in ms
     pub frame_ms: f64,
-    /// Over the last 120 frames
-    pub frame_p95: f64,
-    pub frames: u64,
-    /// Parts of the view still being encoded
-    pub pending: bool,
     pub zoom: f64,
-    pub images: usize,
     pub image_bytes: usize,
-    /// Tiles of the view kept on the GPU, and Skia's own GPU cache
+    /// Tiles of the view kept on the GPU
     pub tiles: usize,
+    #[cfg(test)]
     pub tile_bytes: usize,
-    pub cache_bytes: usize,
     /// Time to draw a tile, mean over the last ones, in ms: recording its
     /// pictures, playing them back, and the GPU's work
     pub tile_record_ms: f64,
     pub tile_play_ms: f64,
     pub tile_gpu_ms: f64,
-    pub tiles_drawn: u64,
     /// The last tiles drawn with Vello, all together, and the last whole
     /// view, from starting till the GPU was done, in ms
     pub vello_tiles_ms: f64,
     pub whole_ms: f64,
-    /// GPU memory on the card of Ligma's own process (the native renderer)
-    /// and of WebView2's (Figma), in bytes
-    pub vram_ligma: u64,
-    pub vram_webview: u64,
-    /// Reading the page: until its first part was in, in the page, moving
-    /// it over, and parsing it
-    pub first_batch_ms: f64,
-    pub snapshot_ms: f64,
-    pub transfer_ms: f64,
-    pub parse_ms: f64,
-    pub snapshot_bytes: usize,
     /// Longest the view went with part of it not drawn yet, in ms, since
     /// the renderer started or `holes` was reset
     pub longest_hole_ms: f64,
-    #[serde(skip)]
     pub holes_since: Option<std::time::Instant>,
     /// Dev tools: ms frames have shown holes for, all told, and the last
     /// frame shown and whether it had any
-    #[serde(skip)]
     pub hole_total_ms: f64,
-    #[serde(skip)]
     pub last_frame: Option<(std::time::Instant, bool)>,
-    /// Where the last comparison went
-    pub report: Option<String>,
-    #[serde(skip)]
-    pub recent: std::collections::VecDeque<f64>,
 }
 
 impl Stats {
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_frame(&mut self, frame_ms: f64, native: u32, approximate: u32, skipped: u32, zoom: f64, pending: bool) {
-        self.frame_ms = frame_ms;
-        self.native = native;
-        self.approximate = approximate;
-        self.skipped = skipped;
-        self.zoom = zoom;
-        self.pending = pending;
-        self.frames += 1;
-        self.recent.push_back(frame_ms);
-        if self.recent.len() > 120 {
-            self.recent.pop_front();
-        }
-    }
-
-    /// With how long the last frames took, which is only worked out when
-    /// it's asked for
-    fn timed(mut self) -> Self {
-        let mut sorted: Vec<f64> = self.recent.iter().copied().collect();
-        sorted.sort_by(f64::total_cmp);
-        self.frame_p95 = percentile(&sorted, 0.95);
-        self
-    }
-
     /// Whether the frame just shown has parts of the view not drawn yet
     pub fn holes(&mut self, holes: bool) {
         let now = std::time::Instant::now();
@@ -414,39 +346,19 @@ impl Stats {
     }
 }
 
-/// `p` (0 to 1) of `sorted`
-pub fn percentile(sorted: &[f64], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
-    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
-}
-
 pub fn stats() -> &'static Mutex<Stats> {
     static STATS: OnceLock<Mutex<Stats>> = OnceLock::new();
-    STATS.get_or_init(|| Mutex::new(Stats { dev: dev(), ..Default::default() }))
+    STATS.get_or_init(Mutex::default)
 }
 
-fn from_overlay(webview: &Webview) -> bool {
-    webview.label() == OVERLAY
-}
-
-#[tauri::command]
-pub async fn get_native_stats(webview: Webview) -> Option<Stats> {
-    from_overlay(&webview).then(|| stats().lock().unwrap().clone().timed())
-}
-
-/// An overlay button: "tint" or "untint" the nodes only drawn close to
-/// Figma's look, read the page again ("resync"), or with `LIGMA_NATIVE_DEV`,
-/// one of the dev tools
+/// A dev tool, which Ligma's own tab bar can use in a dev build
 #[tauri::command]
 pub async fn native_action(app: AppHandle, webview: Webview, action: String) -> Result<String, String> {
-    // Ligma's own tab bar too in a dev build, for its dev tools
-    if !from_overlay(&webview) && !(dev() && webview.label() == crate::tabs::MAIN) {
+    if !dev() || webview.label() != crate::tabs::MAIN {
         return Err("not allowed".into());
     }
-    // Dev tools: as the settings window does
-    if dev() && action == "switch" {
+    // As the settings window does
+    if action == "switch" {
         let switched = move || crate::settings::update_blocking(&app, |settings| {
             settings.native_renderer = !settings.native_renderer;
             true
@@ -455,7 +367,7 @@ pub async fn native_action(app: AppHandle, webview: Webview, action: String) -> 
         return Ok(settings.is_some_and(|settings| settings.native_renderer).to_string());
     }
     #[cfg(windows)]
-    return run::action(&app, &action);
+    return run::action(&action);
     #[cfg(not(windows))]
     {
         let _ = (app, action);

@@ -397,7 +397,6 @@ fn main() {
             mcp_bridge::get_mcp_config,
             mcp_clients::get_mcp_clients,
             mcp_clients::set_mcp_client,
-            native_renderer::get_native_stats,
             native_renderer::native_action,
             plugins::import_plugin,
             plugins::set_plugin_enabled,

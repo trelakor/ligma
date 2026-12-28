@@ -43,7 +43,7 @@ use super::effects::{Job, Kept, Run};
 use super::images::Images;
 use super::present::{checker_paint, cover, grid_paint, view_at, Device, Fence, Hub, Layer, LayerKind, Patterns, Snapshot, Tex, CHECKER, GRID_COLOR, GRID_LINES};
 use super::rt::{IdMap, IdSet};
-use super::scene::{Kind, Prepared, Scene};
+use super::scene::{Kind, Scene};
 use super::tree::{Ahead, Drawer, Fitted, Frame, Place, Tree, WholeScene};
 use super::stats;
 
@@ -144,10 +144,7 @@ impl View {
 }
 
 pub enum Msg {
-    /// A page starts streaming in, empty
-    Begin(Box<Scene>),
-    /// A frame of Figma's render tree, which once it comes is drawn in place
-    /// of the scene read through the plugin API
+    /// A frame of Figma's render tree
     Frame(Box<Frame>),
     /// One sent before with a whole scene, as much of it made as can be away
     /// from the thread that draws, and whether it's still wanted, see
@@ -161,7 +158,6 @@ pub enum Msg {
     Octaves(Vec<f32>),
     /// Those of other seeds, as the page worked them out, see `Tree::seeded`
     Seeded(HashMap<i32, Vec<f32>>),
-    Changes(Prepared),
     View(View),
     /// Image `key`, and the width it was asked for at, if it was
     Image(String, Img, Option<f64>),
@@ -186,7 +182,6 @@ pub enum Msg {
     /// touching what's drawn or shown, and send back where the time went
     /// (see `Painter::probe`)
     Probe { spec: String, reply: Sender<String> },
-    Tint(bool),
     /// The GPU has passed a fence, so what it drew can be shown
     Gpu,
     /// Dev tools: whether units are drawn into images of their own
@@ -4152,7 +4147,6 @@ impl Painter {
                 self.dirty = true;
                 return Some(Duration::ZERO);
             }
-            self.update_reason(&view, px, width, height);
             return None;
         }
         let ready = |tiles: &IdMap<TileKey, Tile>, key: &TileKey| tiles.get(key).is_some_and(|tile| !tile.stale && (!tile.draft || key.px != pxb));
@@ -4238,7 +4232,6 @@ impl Painter {
                 self.dirty = true;
             }
         }
-        self.update_reason(&view, px, width, height);
         if vello {
             let waiting = pyramid.iter().any(|key| Some(key.px) == furthest && !self.tiles.contains_key(key));
             return match (rough.is_empty(), waiting) {
@@ -4829,8 +4822,7 @@ impl Painter {
             let quiet = IMAGES_QUIET.saturating_sub(self.image_came_at.elapsed()).min(FAR_EVERY.saturating_sub(self.far_redrawn.elapsed()));
             return Some(quiet.max(VELLO_STILL.saturating_sub(self.moved.elapsed())).max(Duration::from_millis(1)));
         }
-        let view = self.view.clone()?;
-        self.update_reason(&view, px, width, height);
+        self.view.as_ref()?;
         self.opening = None;
         None
     }
@@ -7931,22 +7923,9 @@ impl Painter {
         if std::mem::take(&mut self.fresh) {
             super::mark(|| "drew new images".into());
         }
-        // The driver's asked, so not each frame the view only moves
         if drawn {
             self.update_memory();
         }
-    }
-
-    /// The approximate reason of a unit in view, if any, for the overlay
-    fn update_reason(&mut self, view: &View, px: f32, width: i32, height: i32) {
-        let view_area = Rect::from_xywh(view.x as f32, view.y as f32, width as f32 / px, height as f32 / px);
-        let aa = self.supersample(px) < 4;
-        let reason = self
-            .units
-            .iter()
-            .filter(|unit| Rect::intersects2(&unit.bounds, &view_area))
-            .find_map(|unit| self.pictures.get(&(unit.slot, unit.section, self.level(unit, px, true), aa)).and_then(|recorded| recorded.reason.clone()));
-        stats().lock().unwrap().approximate_reason = reason;
     }
 
     /// False to stop
@@ -8021,92 +8000,8 @@ impl Painter {
                     }
                 }
             }
-            // The plugin API's scene, which the render tree replaces
-            Msg::Begin(_) | Msg::Changes(_) if self.tree.is_some() => {}
+            // Views come with its frames
             Msg::View(_) if self.tree.is_some() => {}
-            Msg::Begin(scene) => {
-                self.scene = *scene;
-                self.tab.clone_from(&self.scene.tab);
-                self.pictures.clear();
-                self.unrecorded.clear();
-                self.thumbs.clear();
-                self.clear_rasters();
-                self.clear_tiles();
-                self.vello_cant.clear();
-                self.chunked_cant = None;
-                // Another file's renders and effects of nodes with the same
-                // ids would show for these
-                self.images.retain(|key, _| !by_node_id(key));
-                self.asked.retain(|key, _| !by_node_id(key));
-                self.kept.lock().unwrap().outdate(|key| !by_node_id(key));
-                self.waiting_areas.clear();
-                self.effects_waiting.clear();
-                for (key, _) in self.effects_later.drain(..) {
-                    self.asked.remove(&key);
-                }
-                self.kit.forget_patterns(None);
-                self.rebuild_units();
-                stats().lock().unwrap().nodes = 0;
-                self.dirty = true;
-            }
-            Msg::Changes(changes) => {
-                let before: HashMap<usize, Rect> = self.units.iter().map(|unit| (unit.slot, unit.bounds)).collect();
-                let (touched, changed) = self.scene.apply(changes);
-                self.rebuild_units();
-                let mut areas: Vec<Rect> = touched.iter().filter_map(|slot| before.get(slot).copied()).collect();
-                areas.extend(self.units.iter().filter(|unit| touched.contains(&unit.slot)).map(|unit| unit.bounds));
-                let scene = &self.scene;
-                // Patterns whose source came, went or changed are out of
-                // date wherever they're used
-                let stale = |recorded: &Recorded| {
-                    recorded.sources.iter().any(|(id, there)| match scene.by_id.get(id) {
-                        Some(&source) => !there || touched.contains(&scene.unit_of(source)),
-                        None => *there,
-                    })
-                };
-                for unit in &self.units {
-                    if self.pictures.iter().any(|(&(slot, _, _, _), recorded)| slot == unit.slot && stale(recorded)) {
-                        areas.push(unit.bounds);
-                    }
-                }
-                let changed_units: Vec<(usize, bool)> = self
-                    .pictures
-                    .iter()
-                    .filter(|(&(slot, _, _, _), recorded)| touched.contains(&slot) || stale(recorded))
-                    .map(|(&(slot, section, _, _), _)| (slot, section))
-                    .chain(touched.iter().flat_map(|&slot| [(slot, false), (slot, true)]))
-                    .collect();
-                self.pictures.retain(|&(slot, _, _, _), recorded| scene.node(slot).is_some() && !touched.contains(&slot) && !stale(recorded));
-                // Figma's renders of nodes that changed are asked for again,
-                // and shown until they come
-                self.images.retain(|key, img| {
-                    let Some(id) = key.strip_prefix(RENDER).or_else(|| key.strip_prefix(EFFECT).map(|id| id.split('>').next().unwrap_or(id))) else {
-                        return true;
-                    };
-                    let Some(&slot) = scene.by_id.get(id) else {
-                        self.asked.remove(key);
-                        return false;
-                    };
-                    // Effects only change with their node, Figma's renders
-                    // are of the whole unit
-                    let changed = if key.starts_with(EFFECT) { scene.changed(id, &changed) } else { touched.contains(&scene.unit_of(slot)) };
-                    if changed {
-                        img.stale = true;
-                        self.asked.remove(key);
-                    }
-                    true
-                });
-                self.kept.lock().unwrap().outdate(|key| {
-                    let id = key.strip_prefix(EFFECT).map_or(key, |id| id.split('>').next().unwrap_or(id));
-                    !scene.changed(id, &changed)
-                });
-                self.kit.forget_patterns(None);
-                self.bump(changed_units, false);
-                trace(|| format!("changes touched={} areas={}", touched.len(), areas.len()));
-                self.drop_tiles(&areas);
-                stats().lock().unwrap().nodes = self.scene.live_nodes();
-                self.dirty = true;
-            }
             Msg::View(view) => self.set_view(view),
             Msg::Failed(key) => {
                 #[cfg(test)]
@@ -8210,18 +8105,6 @@ impl Painter {
                 self.dirty = true;
             }
             Msg::Gpu => {}
-            Msg::Tint(on) => {
-                self.tint = on;
-                self.pictures.clear();
-                self.thumbs.clear();
-                self.clear_rasters();
-                self.clear_tiles();
-                self.kit.forget_patterns(None);
-                if let Some(tree) = &self.tree {
-                    tree.forget_patterns(None);
-                }
-                self.dirty = true;
-            }
             Msg::Render { view, width, height, reply } => {
                 let _ = reply.send(self.render_view(&view, width, height));
                 self.release();
@@ -8572,7 +8455,7 @@ impl Painter {
             self.effects_due.clear();
             return false;
         }
-        matches!(message, Msg::Frame(..) | Msg::View(..) | Msg::Resize(..) | Msg::Unpark(..) | Msg::Closed(..) | Msg::Begin(..) | Msg::Changes(..))
+        matches!(message, Msg::Frame(..) | Msg::View(..) | Msg::Resize(..) | Msg::Unpark(..) | Msg::Closed(..))
     }
 
     /// How long what's drawn waits at most for the effects an edit needs run
@@ -9004,7 +8887,6 @@ impl Painter {
             let (count, at) = self.units_due.map_or((0, frame.header.at), |(count, _, at)| (count, at));
             self.units_due = Some((count + 1, frame.header.seq, at));
         }
-        stats().lock().unwrap().nodes = self.tree.as_ref().map_or(0, |tree| tree.forest.nodes.len());
         self.set_view(frame.view());
         self.dirty = true;
     }
@@ -10217,11 +10099,12 @@ impl Painter {
         #[cfg(test)]
         visual::MEMORY_LOOKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut stats = stats().lock().unwrap();
-        stats.images = self.images.len();
         stats.image_bytes = self.images.bytes();
         stats.tiles = self.tiles.len();
-        stats.tile_bytes = self.drawn_count() * (TILE * TILE * 4) as usize;
-        stats.cache_bytes = self.gpu.context.resource_cache_usage().resource_bytes;
+        #[cfg(test)]
+        {
+            stats.tile_bytes = self.drawn_count() * (TILE * TILE * 4) as usize;
+        }
     }
 
     /// Unit `unit`'s version, see `versions`
@@ -12068,7 +11951,6 @@ impl Painter {
             mix(&mut stats.tile_record_ms, recorded.as_secs_f64() * 1000.0);
             mix(&mut stats.tile_play_ms, (played + flushed).as_secs_f64() * 1000.0);
             mix(&mut stats.tile_gpu_ms, gpu.as_secs_f64() * 1000.0);
-            stats.tiles_drawn += 1;
             drop(stats);
             let vram = if tracing() { self.gpu.used() >> 20 } else { 0 };
             let wall = started.elapsed();

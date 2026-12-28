@@ -545,11 +545,11 @@ fn moves() {
     });
 }
 
-/// A frame's times are only noted as it's shown, not sorted
+/// Noting a frame as it's shown takes no memory
 #[test]
 fn frames_are_noted() {
     let mut stats = super::super::super::Stats::default();
-    let mut note = |times: usize| (0..times).for_each(|at| stats.record_frame(at as f64, 1, 0, 0, 1.0, false));
+    let mut note = |times: usize| (0..times).for_each(|at| stats.holes(at % 3 == 0));
     note(200);
     let before = made();
     note(1000);

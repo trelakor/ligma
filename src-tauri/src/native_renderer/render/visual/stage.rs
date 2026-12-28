@@ -14,7 +14,7 @@ use super::super::super::adjust::Adjust;
 use super::super::super::draw::Img;
 use super::super::super::effects;
 use super::super::super::overlay::Overlay;
-use super::super::super::present::{cover, Canvas, Device, Hub, Output, Presented, Screen};
+use super::super::super::present::{cover, Canvas, Device, Hub, Presented, Screen};
 use super::super::super::rt::Schema;
 use super::super::super::run;
 use super::super::super::shader_cache::SLOW;
@@ -466,7 +466,7 @@ impl Stage {
         let number = device.name.bytes().fold(0xcbf29ce484222325, |hash: u64, byte| (hash ^ byte as u64).wrapping_mul(0x100000001b3));
         super::GPU.store(number, Ordering::Relaxed);
         let size = (64, 64);
-        let hub = Arc::new(Hub::new(size));
+        let hub = Arc::new(Hub::new());
         let images = Arc::new(Images {
             fixture: Mutex::new(fixture.clone()),
             requests: requests.clone(),
@@ -523,7 +523,7 @@ impl Stage {
         let screen = {
             let (hub, watched, showing) = (hub.clone(), watched.clone(), showing.clone());
             std::thread::Builder::new().name("native-present".into()).spawn(move || {
-                let mut screen = Screen::new(&screens, Output::Layer(window()), size.0, size.1).expect("a window to show frames in");
+                let mut screen = Screen::new(&screens, window(), size.0, size.1).expect("a window to show frames in");
                 screen.tap = Some(Box::new(move |frame| {
                     let seq = if let Presented::Frame { seq, .. } = &frame { *seq } else { 0 };
                     showing.store(seq, Ordering::SeqCst);
@@ -675,7 +675,6 @@ impl Stage {
     /// The canvas's size alone, as comes just before the view as it is then
     pub fn resize(&mut self, size: (u32, u32)) {
         self.size = size;
-        *self.hub.size.lock().unwrap() = size;
         self.tell(Msg::Resize(size.0, size.1));
     }
 
