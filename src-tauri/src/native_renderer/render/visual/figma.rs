@@ -92,6 +92,7 @@ figma! {
     clear [x1 x2]
     turned3d [x1 x2 small]
     frosted [x1 x2 half small]
+    ties [x1 x2 half]
     panes [x1 x2 half]
     seen_through [x1 x2 half]
     turned_blends [x1 x2 half small]

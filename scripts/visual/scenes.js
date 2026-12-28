@@ -1498,6 +1498,32 @@ const SCENES = {
     });
   },
 
+  // Boxes, clips, lines and rounds in patterns whose edges are right on the
+  // middles of texels or just past them
+  async ties() {
+    let made = 0;
+    const over = (scalingFactor, make, bg) => async (x, y, p) => {
+      const f = frame(p, 2000 + (made % 6) * 140, 120 * Math.floor(made++ / 6), 110, 90, bg ? solid(1) : [], { clipsContent: true });
+      make(f); group([f]);
+      const n = rect(p, x, y, 140, 120);
+      await n.setFillsAsync([{ type: "PATTERN", sourceNodeId: f.id, tileType: "RECTANGULAR", scalingFactor, spacing: { x: 0, y: 0 }, horizontalAlignment: "START" }]);
+      return n;
+    };
+    const boxes = (o, d, more = {}) => (f) => { rect(f, 10 + o, 10, 20 - o, 20, solid(0.8, 0, 0), more); rect(f, 40, 10, 20 + d, 20, solid(0, 0.5, 0), more); rect(f, 10, 40 + o, 20, 20 - o, solid(0, 0, 0.8), more); rect(f, 40, 40, 20, 20 + d, solid(0), more); rect(f, 74 + o, 44 + o, 20, 20, solid(0.6, 0, 0.6), more); };
+    const clips = (o) => (f) => { for (const [x, y, w, h] of [[10 + o, 10, 20 - o, 20], [40, 10, 20 + o, 20], [10, 40 + o, 20, 20 - o], [40, 40, 20, 20 + o]]) { const g = frame(f, x, y, w, h, [], { clipsContent: true }); rect(g, -5, -5, 60, 60, solid(0.1, 0.3, 0.7)); } };
+    const lines = (o) => (f) => { rect(f, 10 + o, 10 + o, 40, 40, [], { strokes: solid(0), strokeWeight: 3 + o, strokeAlign: "INSIDE" }); rect(f, 60, 10, 30, 30, [], { strokes: solid(0.8, 0, 0), strokeWeight: 3, strokeAlign: "CENTER" }); rect(f, 60, 50, 30, 30, solid(0, 0.6, 0.4), { cornerRadius: 6.5 }); };
+    const fives = (f) => { for (let i = 0; i < 6; i++) rect(f, 5 + i * 20, 5, 10, 80, solid(0.1, 0.5, 0.2)); };
+    const downs = (f) => { for (let i = 0; i < 5; i++) rect(f, 5, 5 + i * 20, 100, 10, solid(0.5, 0.1, 0.2)); };
+    const rounds = (f) => { for (let i = 0; i < 6; i++) oval(f, 5 + (i % 3) * 32, 5 + Math.floor(i / 3) * 40, 25 + i, 25 + i, solid(0.1, 0.2, 0.7)); };
+    await cells({
+      a: over(0.5, boxes(0.5, 0.5), true), b: over(0.5, boxes(0.5, 0.5)), c: over(0.5, boxes(1.5, 1.5), true), d: over(1, boxes(0.25, 0.25), true), e: over(1, boxes(0.75, 0.75)),
+      f: over(0.5, clips(0.5), true), g: over(0.5, clips(0.5)), h: over(0.25, clips(2)), i: over(0.5, lines(0.5), true), j: over(0.25, lines(2)),
+      k: over(0.25, fives), l: over(0.25, fives, true), m: over(0.25, downs), n: over(0.25, downs, true), o: over(0.75, fives),
+      p: over(0.25, boxes(2, 2), true), q: over(0.25, boxes(2, 2)), r: over(0.25, rounds, true), s: over(0.5, rounds), t: over(0.5, boxes(0.5, 0.5, { cornerRadius: 5 }), true),
+      u: over(0.5, boxes(0.45, 0.45), true), v: over(0.5, boxes(0.55, 0.55), true), w: over(0.5, boxes(0.49, 0.49), true), x: over(0.5, boxes(0.51, 0.51), true), y: over(0.3, fives, true),
+    });
+  },
+
   // Many layers turned in 3D that each blur or bend what's behind them
   async panes() {
     const turn = (n, rotateX, rotateY, translateZ = 0, more = {}) => Object.assign(n, { transform3d: { type: "FIXED_ORDER", translateZ, rotateX, rotateY, rotateZ: 0 }, ...more });

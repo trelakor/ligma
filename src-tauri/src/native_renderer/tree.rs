@@ -2599,7 +2599,7 @@ impl<'a> Drawer<'a> {
         self.fresh |= place.clips.iter().any(|(.., alone)| *alone);
         for (fill, at, _) in place.clips.iter() {
             if let Some(outline) = self.tree.outline(*fill) {
-                self.canvas.clip_path(&self.volatile(outline.with_transform(at)), ClipOp::Intersect, self.smooth());
+                self.canvas.clip_path(&self.cutting(outline.with_transform(at)), ClipOp::Intersect, self.smooth());
                 super::emit::clip(self.canvas);
             }
         }
@@ -2616,6 +2616,23 @@ impl<'a> Drawer<'a> {
     fn device_scale(&self) -> f32 {
         let m = self.ctm();
         m.scale_x().hypot(m.skew_y()).max(m.skew_x().hypot(m.scale_y())) * self.px
+    }
+
+    /// `volatile` to clip by. An upright box Figma cuts at whole texels, each
+    /// edge to the nearest, the next where it's right between two, not at
+    /// those whose middles are in it, and so does Skia
+    fn cutting(&self, mut path: Path) -> Path {
+        if !self.hard || path.is_rect().is_none() {
+            return self.volatile(path);
+        }
+        // Right between but for how where it is rounds, too
+        let to = self.ctm();
+        let least = 1.0 / 128.0 / self.px;
+        if to.is_scale_translate() {
+            path = path.with_offset((least / to.scale_x(), least / to.scale_y()));
+        }
+        path.set_is_volatile(true);
+        path
     }
 
     fn volatile(&self, mut path: Path) -> Path {
@@ -3578,7 +3595,8 @@ impl<'a> Drawer<'a> {
                     None => this.draw(color),
                 };
                 let alone = op == MaskOpType::Normal && !self.cast && !self.tree.clips_as_box(alpha);
-                let one = !self.aa || replaces || (self.single_draw(color) && !self.tree.info(color).blends);
+                // In a pattern's tile no edge is, and Figma cuts at whole texels
+                let one = !self.aa || self.hard || replaces || (self.single_draw(color) && !self.tree.info(color).blends);
                 let edges = self.edges.len();
                 let cut = (self.lens.is_some() && self.aa && !self.cast && op == MaskOpType::Normal).then(|| self.tree.clip_of(alpha, false)).flatten();
                 let cut = cut.and_then(|(fill, by)| Some(self.reaching(self.tree.outline(fill)?, &by)));
@@ -3597,7 +3615,7 @@ impl<'a> Drawer<'a> {
                             }
                             count(1, 1);
                             self.canvas.save();
-                            self.canvas.clip_path(&self.volatile(self.past_edge(outline, &at).with_transform(&at)), ClipOp::Intersect, self.smooth());
+                            self.canvas.clip_path(&self.cutting(self.past_edge(outline, &at).with_transform(&at)), ClipOp::Intersect, self.smooth());
                             super::emit::clip(self.canvas);
                             self.edges.extend(cut);
                             if replaces {
