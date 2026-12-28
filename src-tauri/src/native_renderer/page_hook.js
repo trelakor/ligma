@@ -2279,7 +2279,7 @@ onmessage = async (event) => {
   // none with yet, and of those it's yet to be told of. The oldest past it
   // are kept only `SAFETY` across then and there: a file's hundreds decoded
   // in a few seconds, or during a pan, took 2.4 MB each
-  const PREVIEWS_MOST = 96 << 20;
+  const PREVIEWS_MOST = 48 << 20;
   // Images Figma decodes larger than it draws, made smaller on a canvas, it
   // writes as bytes (`written`) rather than copying from a bitmap, and those
   // are kept the same way

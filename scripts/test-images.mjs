@@ -812,11 +812,11 @@ const CHECKS = async () => {
     }
     is([real((await decode(await picture(1500, 900))).bitmap)[0], canvas.width > 0], [1024, true], "pixels of one once it's off the page");
   });
-  await check("of many photos at once, no more than 96 MB are kept larger than 128 px, for Figma to be told of or draw", async () => {
+  await check("of many photos at once, no more than 48 MB are kept larger than 128 px, for Figma to be told of or draw", async () => {
     const file = await picture(1920, 1080, { type: "image/jpeg" });
     const COUNT = 60;
     const large = (bitmaps) => bitmaps.filter((bitmap) => real(bitmap)[0] === 1024).length;
-    const most = Math.floor((96 << 20) / (1024 * 576 * 4));
+    const most = Math.floor((48 << 20) / (1024 * 576 * 4));
     // The view on the move till all are decoded
     const { still } = hook;
     let rested;
@@ -841,7 +841,7 @@ const CHECKS = async () => {
     const textures = [...bitmaps, ...more].map((bitmap) => textured(bitmap));
     for (const bitmap of [...bitmaps, ...more]) bitmap.close();
     const kept = hook.images.keptMB - before;
-    ok(kept < 110, `${kept} MB kept`);
+    ok(kept < 60, `${kept} MB kept`);
     // The latest is as it was, and any is whole for an export
     const small = await shrunk(file, 1024);
     is(apart(await readTexture(textures.at(-1), 1024, 576), await texturedWhole(small)), 0, "apart from the 1024 px copy");
