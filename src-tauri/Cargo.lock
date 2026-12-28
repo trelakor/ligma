@@ -2482,6 +2482,7 @@ dependencies = [
  "lz4_flex",
  "mac-notification-sys",
  "mach-dxcompiler-rs",
+ "moxcms",
  "notify-rust",
  "objc2",
  "ort",

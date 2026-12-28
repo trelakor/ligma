@@ -1524,6 +1524,16 @@ const SCENES = {
     });
   },
 
+  // The same few colors in each of the kinds of files people bring to Figma,
+  // made up by charts.py
+  async formats() {
+    const chart = (data, more) => (x, y, p) => { rect(p, x, y + 40, 140, 30, solid(0.1)); return rect(p, x, y, 140, 105, image(figma.createImage(Uint8Array.from(atob(data), (c) => c.charCodeAt(0))).hash, "FILL", more)); };
+    await cells({
+      ...Object.fromEntries(Object.entries(CHARTS).map(([name, data]) => [name, chart(data)])),
+      "a PNG in Display P3, toned": chart(CHARTS["a PNG in Display P3"], { filters: { exposure: 0.2, contrast: 0.3, saturation: -0.4 } }),
+    });
+  },
+
   // Many layers turned in 3D that each blur or bend what's behind them
   // Glass whose corners aren't alike, or are smoothed, on the page and turned
   async glass_corners() {

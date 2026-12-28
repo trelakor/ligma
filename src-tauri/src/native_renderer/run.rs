@@ -19,6 +19,7 @@ use super::draw::Img;
 use super::present::{Device, Hub, Screen};
 use super::render::{Gpu, Msg, Offscreen, Painter, Request, View};
 use super::rest::{Nudge, Resting, LULL, TICKS};
+use super::told::Told;
 use super::uploads::Uploads;
 use super::{image_files, stats};
 use crate::webview2::Answer;
@@ -2630,7 +2631,7 @@ pub(super) type Small = (image::RgbaImage, (u32, u32), u32);
 
 #[cfg(test)]
 pub(super) fn small_of(bytes: &[u8], width: f64) -> Option<Small> {
-    let (mut image, original, halved) = decode(bytes, width).ok()?;
+    let (mut image, original, halved) = as_told(bytes, width, &Told::of(bytes)).ok()?;
     if halved != 3 && bytes.starts_with(&[0xff, 0xd8]) {
         return None;
     }
@@ -2661,11 +2662,12 @@ pub(super) fn ready_from((image, original, level): &Small, width: f64, adjust: O
 /// from, and copied with `uploads` already where it's big
 pub(super) fn ready_keeping(bytes: &[u8], width: f64, adjust: Option<Adjust>, small: Option<&std::path::Path>, uploads: Option<&Uploads>) -> Result<(Img, bool), String> {
     let kept = |size: (u32, u32)| halvings(size.0.max(size.1), side(size, width));
-    if let Some(img) = uploads.filter(|_| adjust.is_none()).and_then(|uploads| uploads.png(bytes, kept)) {
+    let told = Told::of(bytes);
+    if let Some(img) = uploads.filter(|_| adjust.is_none() && !told.is_turned()).and_then(|uploads| uploads.png(bytes, kept)) {
         let whole = kept(img.original) == halvings(img.original.0.max(img.original.1), f64::INFINITY);
         return Ok((img, whole));
     }
-    let (mut image, original, halved) = decode(bytes, width)?;
+    let (mut image, original, halved) = as_told(bytes, width, &told)?;
     let longest = original.0.max(original.1);
     // Kept whole, or halved as many times as it can be and still be big
     // enough, each time by averaging 2 by 2 texels, which is how Figma
@@ -2721,6 +2723,11 @@ fn finish(mut image: image::RgbaImage, original: (u32, u32), kept: u32, adjust: 
 /// wide
 fn side((w, h): (u32, u32), width: f64) -> f64 {
     (w.max(h) as f64 * (width.max(1.0) * 1.25 / w.max(1) as f64)).ceil()
+}
+
+/// Image `bytes` as `decode` has it, turned and in the colors as it's `told`
+fn as_told(bytes: &[u8], width: f64, told: &Told) -> Result<(image::RgbaImage, (u32, u32), u32), String> {
+    decode(bytes, told.width(width)).map(|decoded| told.show(decoded))
 }
 
 /// Image `bytes` decoded, its size, and how many times it's been halved

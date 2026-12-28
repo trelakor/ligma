@@ -122,6 +122,9 @@ brotli = "9"
 # JPEG images decoded straight to an eighth, a quarter or half their size
 # where that's all the view needs (src/native_renderer/run.rs)
 jpeg-decoder = { version = "0.3", default-features = false }
+# Photos' colors as they are in sRGB (src/native_renderer/told.rs), which the
+# image crate has along already
+moxcms = "0.8"
 # PNG images halved as they're decoded (src/native_renderer/shrink.rs)
 png = "0.18"
 # figma:// registration in src/figma_scheme.rs

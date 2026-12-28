@@ -15,7 +15,7 @@
 import base64, hashlib, json, os, re, struct, sys, time, zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "feel"))
-import cdp  # noqa: E402
+import cdp, charts  # noqa: E402
 
 DATA = os.path.normpath(os.path.join(HERE, "..", "..", "src-tauri", "tests", "visual"))
 
@@ -53,6 +53,8 @@ return frames.map((f) => [f.header, b64(f.forest), b64(f.ui), f.to])
 IMAGES = r"""
 const hashes = new Set();
 for (const n of figma.currentPage.findAll(() => true)) for (const key of ["fills", "strokes"]) for (const paint of Array.isArray(n[key]) ? n[key] : []) if (paint.imageHash) hashes.add(paint.imageHash);
+// Of a GIF that moves Figma draws a picture it makes of it, which isn't told
+if (hashes.has("fbdd6659d6eb516660f8f10d8cd20a67e6480fd8")) hashes.add("eee18635b3a3e0970b1a891132c277af7bb65d1a");
 const out = {};
 for (const hash of hashes) {
   const u = await figma.getImageByHash(hash).getBytesAsync();
@@ -115,7 +117,8 @@ return btoa(s)
 """
 
 def js(*names):
-    return "".join(open(os.path.join(HERE, name), encoding="utf-8").read() for name in names)
+    text = "".join(open(os.path.join(HERE, name), encoding="utf-8").read() for name in names)
+    return f"const CHARTS = {json.dumps(charts.made())};\n{text}" if "CHARTS" in text else text
 
 class Frame:
     def __init__(self, header, forest, ui, to):

@@ -133,6 +133,7 @@ scenes! {
     stickers [x1 x2 half]
     glass_corners [x1 x2]
     ties [x1 x2 half]
+    formats [x1]
     panes [x1 x2 half]
     seen_through [x1 x2 half]
     turned_blends [x1 x2 half small]

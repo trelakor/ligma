@@ -105,6 +105,8 @@ mod tree;
 #[cfg(windows)]
 mod texels;
 #[cfg(windows)]
+mod told;
+#[cfg(windows)]
 mod uploads;
 #[cfg(windows)]
 mod validation;
