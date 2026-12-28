@@ -508,7 +508,7 @@ impl Hub {
 
     /// Frame `seq` of the render tree: its view, what Figma draws over the
     /// canvas in it, whether it `edits` the scene, and how long it took
-    pub fn frame_view(&self, seq: u64, view: View, overlay: Overlay, edits: bool, made: Option<Made>, _sent: f64) {
+    pub fn frame_view(&self, seq: u64, view: View, overlay: Overlay, edits: bool, made: Option<Made>) {
         let mut frames = self.frames.lock().unwrap();
         // Lost track: those before go
         if frames.back().is_some_and(|last| last.seq >= seq) {
@@ -2344,7 +2344,7 @@ mod tests {
         let hub = Hub::new((400, 300));
         let mut timed = 0;
         let mut times = |seq: u64| {
-            hub.frame_view(seq, view(seq as f64, 1.0), None, false, Some(Made { at: seq as f64, figma: 1.0 }), 0.0);
+            hub.frame_view(seq, view(seq as f64, 1.0), None, false, Some(Made { at: seq as f64, figma: 1.0 }));
             let picked = hub.pick(seq, timed).ok().unwrap();
             timed = picked.nth;
             // Picked again with nothing new, it isn't timed again

@@ -727,7 +727,7 @@ fn show(ctx: &Ctx, drawn: super::overlay::Overlay, frame: &super::tree::Frame, s
         };
         super::present::Made { at: frame.header.at, figma: figma.max(0.0) as f32 }
     }).filter(|_| frame.header.at >= since);
-    ctx.hub.frame_view(frame.header.seq, view, drawn, frame.edits(), made, frame.header.at);
+    ctx.hub.frame_view(frame.header.seq, view, drawn, frame.edits(), made);
     super::render::trace(|| format!("frame {} came {:.1}ms after Figma sent it ox={:.2} oy={:.2} sent={:.2} page={}", frame.header.seq, super::render::since_epoch_ms() - frame.header.at, frame.header.ox, frame.header.oy, frame.header.at, frame.header.page.as_ref().map_or_else(String::new, |page| page.to_string())));
 }
 

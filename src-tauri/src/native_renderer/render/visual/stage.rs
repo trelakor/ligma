@@ -725,7 +725,7 @@ impl Stage {
         if size != self.size {
             self.resize(size);
         }
-        self.hub.frame_view(self.seq, frame.view(), self.over.take(), frame.edits(), None, 0.0);
+        self.hub.frame_view(self.seq, frame.view(), self.over.take(), frame.edits(), None);
         frame.hold = self.images.requests.hold(&frame);
         self.tell(Msg::Frame(Box::new(frame)));
     }
