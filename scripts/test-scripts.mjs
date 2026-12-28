@@ -1778,6 +1778,30 @@ const FILE_CHECKS = async (part, parts) => {
       }, { menu });
     }
   });
+  await check("an answer for an AI tool that Ligma's given up on is let go of", async () => {
+    const { setTimeout } = window;
+    const later = [];
+    let ask;
+    window.__asked = (message) => (ask = message);
+    document.body.append(document.createElement("canvas"));
+    try {
+      (0, eval)(window.__mcpRunner);
+      const mcp = window.__ligmaMcp;
+      is([mcp.start({ id: "a", method: "read" }), mcp.start({ id: "b", method: "read" })], ["ok", "ok"], "started");
+      is(ask?.id, "b", "asked");
+      window.setTimeout = (run, ms) => (ms >= 10000 ? later.push(run) : setTimeout(run, ms));
+      window.__answer("a", { big: 1 });
+      window.__answer("b", { big: 2 });
+      window.setTimeout = setTimeout;
+      is(JSON.parse(mcp.take("a")).result, { big: 1 }, "taken in time");
+      for (const run of later) run();
+      is(mcp.take("b"), null, "after a while");
+    } finally {
+      Object.assign(window, { setTimeout });
+      document.body.lastElementChild.remove();
+      for (const name of ["__asked", "__answer", "__ligmaMcp"]) delete window[name];
+    }
+  });
   await check("what Figma never answers fails", async () => {
     const node = file.layer("held");
     node.exportAsync = () => new Promise(() => {});
@@ -3193,9 +3217,10 @@ const FILE_CHECKS = async (part, parts) => {
 };
 const FILE_PAGES = 4;
 // What runs a development plugin
+const MCP_RUNNER = read("src-tauri/src/mcp_bridge.rs").replace(/\r\n/g, "\n").match(/const RUNNER_JS: &str = r#"([^]*?)"#;/)[1].replace("__FIND_HOST__", "() => null").replace("__PLUGIN_JS__", "figma.ui.onmessage = window.__asked; window.__answer = (id, result) => figma.ui.postMessage({ tag: \"@figwright/bridge\", id, result });");
 const RUNNER = read("src-tauri/src/plugins.rs").replace(/\r\n/g, "\n").match(/const RUNNER_JS: &str = r#"([^]*?)"#;/)[1].replace("__FIND_HOST__", "() => null");
 const fileChecks = async (part) => {
-  const { evaluate, errors } = await launch(PAGE, [`(${BEFORE})()`, `(${FILE})()`, `window.__runner = ${JSON.stringify(RUNNER)}`, ...scriptsOf(true)]);
+  const { evaluate, errors } = await launch(PAGE, [`(${BEFORE})()`, `(${FILE})()`, `Object.assign(window, { __runner: ${JSON.stringify(RUNNER)}, __mcpRunner: ${JSON.stringify(MCP_RUNNER)} })`, ...scriptsOf(true)]);
   const checks = await evaluate(`(${FILE_CHECKS})(${part}, ${FILE_PAGES})`);
   return [...checks, ["no script failed while the file's edited", errors.size ? [...errors].join("\n        ") : null]];
 };

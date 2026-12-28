@@ -499,6 +499,13 @@ const RUNNER_JS: &str = r#"(() => {
   const BRIDGE = "@figwright/bridge";
   const YIELD = "@figwright/yield";
   const answers = new Map();
+  // One Ligma's given up on, as it does after a while or with the tab
+  // asleep, isn't asked for again, and may be a picture of megabytes
+  const KEPT_FOR = 60000;
+  const answered = (id, answer) => {
+    answers.set(id, answer);
+    setTimeout(() => answers.delete(id), KEPT_FOR);
+  };
   const waiting = new Set();
   let api = null;
   let onmessage = null;
@@ -518,7 +525,7 @@ const RUNNER_JS: &str = r#"(() => {
       } else if (message?.tag === BRIDGE && waiting.has(message.id)) {
         waiting.delete(message.id);
         lastUsed = Date.now();
-        answers.set(message.id, message);
+        answered(message.id, message);
         logged("end", message.id, message);
       }
     },
@@ -593,7 +600,7 @@ __PLUGIN_JS__
   const fail = (id, error) => {
     waiting.delete(id);
     const answer = { tag: BRIDGE, kind: "tool-error", id, code: "INTERNAL_ERROR", message: error instanceof Error ? error.message : String(error) };
-    answers.set(id, answer);
+    answered(id, answer);
     logged("end", id, answer);
   };
 
