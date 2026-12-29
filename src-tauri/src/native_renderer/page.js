@@ -611,7 +611,7 @@
       const late = new Promise((resolve) => setTimeout(resolve, ${ANSWERED_IN_MS}, false));
       return (await Promise.race([Promise.all(parts), late])) && !refused;
     };
-    onmessage = async ({ data: { id, url, hash, to, shared, number } }) => {
+    onmessage = async ({ data: { id, url, hash, kept, to, shared, number } }) => {
       if (shared) {
         const waiting = memory?.waiting.splice(0) ?? [];
         const bytes = new Uint8Array(shared);
@@ -620,9 +620,12 @@
         return;
       }
       try {
-        const response = await fetch(url, { cache: "force-cache" });
-        if (!response.ok) throw new Error(String(response.status));
-        const buffer = await response.arrayBuffer();
+        const downloaded = async () => {
+          const response = await fetch(url, { cache: "force-cache" });
+          if (!response.ok) throw new Error(String(response.status));
+          return response.arrayBuffer();
+        };
+        const buffer = kept ? await kept.arrayBuffer().catch(downloaded) : await downloaded();
         if (hash && hex(await crypto.subtle.digest("SHA-1", buffer)) !== hash) throw new Error("not the image");
         if (to && memory && buffer.byteLength && (await share(to, new Uint8Array(buffer)))) {
           // Let go of now, not whenever the worker next collects garbage,
@@ -685,10 +688,13 @@
   // Handed to Ligma under `key` when there's one and Ligma takes them, once
   // they're known to be the image `hash` is of, if it is of one
   const read = async (url, hash, key) => {
-    const viaWorker = inWorker({ url, hash, to: key && pushTo ? location.origin + pushTo + key : null });
+    // Not downloaded where it's kept on the disk (see image_cache.js), as
+    // Figma's own download of it isn't one either, for the browser to have
+    const kept = hash && (await window.__ligmaImageCache?.find(hash));
+    const viaWorker = inWorker({ url, hash, kept, to: key && pushTo ? location.origin + pushTo + key : null });
     if (viaWorker) return viaWorker;
-    const response = await fetch(url, { cache: "force-cache" });
-    if (!response.ok) throw new Error(`${response.status}`);
+    const response = kept || (await fetch(url, { cache: "force-cache" }));
+    if (!kept && !response.ok) throw new Error(`${response.status}`);
     const buffer = await response.arrayBuffer();
     if (hash && hex(await crypto.subtle.digest("SHA-1", buffer)) !== hash) throw new Error("not the image");
     return new Uint8Array(buffer);

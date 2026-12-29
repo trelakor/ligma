@@ -44,6 +44,7 @@ On Windows a few of them go through tabs, windows and splits at random, in a hid
 | --- | --- |
 | `src-tauri/src/native_renderer/`, `src-tauri/vendor/vello*` | `npm run test:renderer` |
 | `page_hook.js`, `page.js`, `stats_panel.js`, `image_files.js`, `idle_worker.js`, `modules.rs` | `npm run test:page`, and `npm run test:images` where it's how images or textures are handled |
+| `image_cache.js`, or its settings | `npm run test:image-cache` |
 | Any other script Ligma adds to Figma's page | `npm run test:scripts` |
 | How `effects.rs` makes an effect again as its original changes | `npm run test:effects` |
 

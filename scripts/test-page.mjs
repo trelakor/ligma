@@ -589,6 +589,37 @@ await check("images are handed over whole in memory shared with Ligma, or as req
     });
   }
 });
+await check("images kept on the disk aren't downloaded, unless they can't be read", async () => {
+  const images = madeUp(3, 70_000);
+  const [kept, gone, missing] = images.keys();
+  const downloaded = [];
+  const answer = async (url) => {
+    const hash = /\/img\/(.*)$/.exec(url)[1].replaceAll("/", "");
+    downloaded.push(hash);
+    return { ok: true, arrayBuffer: async () => images.get(hash).slice().buffer };
+  };
+  page.__ligmaImageCache = {
+    find: async (hash) => {
+      if (hash === missing) return null;
+      return { arrayBuffer: async () => (hash === gone ? Promise.reject(new Error("gone")) : images.get(hash).slice().buffer) };
+    },
+  };
+  try {
+    await withWorker(answer, async (native) => {
+      const states = [];
+      for (const hash of [kept, gone, missing]) {
+        const key = askFor(native, hash);
+        const since = performance.now();
+        while (native.status(key).state === "pending" && performance.now() - since < 3000) await wait(5);
+        states.push(native.status(key).state);
+      }
+      is(states.join(" "), "done done done", "how they came");
+      is(downloaded.join(" "), [gone, missing].join(" "), "downloaded");
+    });
+  } finally {
+    delete page.__ligmaImageCache;
+  }
+});
 await check("emoji's pictures come from where Figma has them, of the version and size it last asked for", async () => {
   const asked = [];
   let offline = false;
