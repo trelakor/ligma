@@ -1042,3 +1042,29 @@ fn costs() {
     }
     assert_eq!(stage.refused(), 0);
 }
+
+/// Photos that come sharper while the view's still are drawn again where they
+/// are alone, not with all of the view, and it looks as if drawn whole
+#[test]
+fn photos_that_come_are_drawn_alone() {
+    let test = "others::photos_that_come_are_drawn_alone";
+    super::close();
+    // Off whole pixels, which it's drawn whole at rest for
+    let look = Look::new(-10.3, -10.4, 1.0, (1600, 1000));
+    let (_cards, stage) = photos(400, look);
+    let before = stage.still();
+    let parts = || super::super::PARTS_DRAWN.load(Ordering::Relaxed);
+    let (was, pixels) = (parts(), super::super::WORK[2].load(Ordering::Relaxed));
+    assert!(was > 0, "{test}: never drawn whole at rest");
+    const TIMES: usize = 12;
+    for time in 0..TIMES {
+        let at = [60.0 + 110.0 * time as f64, 300.0];
+        stage.sharpen(look, &[[at[0], at[1], 40.0, 40.0]]);
+        stage.rest(Till::Still);
+    }
+    let drawn = (super::super::WORK[2].load(Ordering::Relaxed) - pixels) / TIMES;
+    println!("{test}: {was} parts at first, {} more, {drawn} pixels each", parts() - was);
+    assert_eq!(parts(), was, "{test}: all of it drawn again");
+    assert!(drawn > 0 && drawn < 1600 * 1000 / 4, "{test}: {drawn} pixels drawn for each");
+    check(test, &stage.still(), "once they came", &before, &SQUARES);
+}

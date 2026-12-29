@@ -1111,6 +1111,9 @@ static WHOLES_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// let go of and drawn again
 #[cfg(test)]
 pub(super) static TILES_DRAWN: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+/// Parts Vello's drawn of whole views at rest, see `Chunked`
+#[cfg(test)]
+pub(super) static PARTS_DRAWN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// When Vello began drawing tiles, and at which level, while a test watches
 #[cfg(test)]
 static LEVELS_DRAWN: std::sync::Mutex<Option<Vec<(Instant, f32)>>> = std::sync::Mutex::new(None);
@@ -1487,8 +1490,8 @@ struct Unchecked {
     patch: Vec<Rect>,
     /// And where photos came since, see `Whole::soft`
     soft: Vec<Rect>,
-    /// Images in it came sharper since
-    blurry: bool,
+    /// Where images came sharper since, see `Whole::blurry`
+    blurry: Vec<Rect>,
     /// The frame it's drawn as of
     seq: u64,
     /// As `Whole::came`
@@ -1512,9 +1515,10 @@ struct Chunked {
     /// `Painter::edits` when it started: its parts drawn before any since
     /// are out of date
     edits: u64,
-    /// Images in parts drawn came sharper since. It's drawn to its end, as
-    /// one started again each time would never be while many come
-    blurry: bool,
+    /// Where images came sharper since its first part was drawn, see
+    /// `Whole::blurry`. It's drawn to its end, as one started again each
+    /// time would never be while many come
+    blurry: Vec<Rect>,
     /// Where photos came since in parts drawn, in units, to have them before
     /// it's shown: what's shown meanwhile has them, and they'd go and come
     /// back
@@ -1624,9 +1628,11 @@ struct Whole {
     seq: u64,
     /// `Painter::arrivals` as of which it has all photos
     came: u64,
-    /// Parts of it drawn again since by Vello, or images in it came sharper
-    /// since, to draw it all again at rest
-    patched: bool,
+    /// Where edits were drawn between layers since, or images came sharper,
+    /// in units, to draw again at rest. Where Vello drew all there is again
+    /// it's as good as drawn whole: all of it was drawn again at rest for
+    /// each photo that came, most of what a file still loading took
+    blurry: Vec<Rect>,
 }
 
 impl Whole {
@@ -1702,6 +1708,20 @@ fn reach_of(area: &Rect, (x, y): (i32, i32), phase: (f32, f32), px: f32) -> skia
     let at = Rect::from_ltrb(area.left * px - x, area.top * px - y, area.right * px - x, area.bottom * px - y).round_out();
     skia_safe::IRect::with_outset(&at, (DIRT_REACH, DIRT_REACH))
 }
+
+/// What's in `rect` of a texture, in units, that drawing `rect` again leaves
+/// as good as new, see `reach_of`
+fn within_rect(rect: &skia_safe::IRect, (x, y): (i32, i32), phase: (f32, f32), px: f32) -> Rect {
+    // A pixel more, as it's rounded out, but of one cut short at the view's
+    // edge
+    let inset = |length: i32| (DIRT_REACH + 1).min((length - 1) / 2);
+    let rect = Rect::from(rect.with_inset((inset(rect.width()), inset(rect.height()))));
+    let (x, y) = (x as f32 + phase.0, y as f32 + phase.1);
+    Rect::from_ltrb((rect.left + x) / px, (rect.top + y) / px, (rect.right + x) / px, (rect.bottom + y) / px)
+}
+
+/// Most of a whole view's parts to draw again at rest noted apart
+const BLURRY: usize = 256;
 
 /// Notes `area` out of date in `dirt`, as one rect around all of it once
 /// there's more than `most`, as many make each frame slower to compose
@@ -4396,7 +4416,9 @@ impl Painter {
         // and drawing all of it can take the GPU hundreds of milliseconds
         let still = self.moved.elapsed() >= PHASE_STILL;
         let sharp = in_view.iter().all(|key| self.tiles.get(key).is_some_and(|tile| !tile.stale && tile.exact));
-        let whole_at = self.whole.as_ref().is_some_and(|whole| whole.covers((ox, oy, pxb), width, height) && whole.layer.phase == phase && whole.is_done() && !whole.rough && whole.vello && !whole.patched);
+        let whole_at = self.whole.as_ref().is_some_and(|whole| whole.covers((ox, oy, pxb), width, height) && whole.layer.phase == phase && whole.is_done() && !whole.rough && whole.vello);
+        let blurry_at = whole_at && self.whole.as_ref().is_some_and(|whole| !whole.blurry.is_empty());
+        let whole_at = whole_at && !blurry_at;
         let unchecked_at = self.unchecked.as_ref().is_some_and(|unchecked| unchecked.at == (ox, oy, pxb) && unchecked.layer.covers(unchecked.at, width, height) && unchecked.layer.phase == phase);
         // Tiles land on whole pixels, so where Figma draws the view from a
         // fraction of one, it's drawn from there too once it's still
@@ -4417,6 +4439,15 @@ impl Painter {
         };
         let chunk = self.vello_ready() && self.tree.is_some() && settle.is_zero() && (sharp || zoomed) && between && !whole_at && !unchecked_at && !cant && !vello_wholes();
         if chunk && still {
+            if blurry_at && self.chunked.is_none() {
+                if self.whole_busy() {
+                    return Some(Duration::from_millis(1));
+                }
+                if self.sharpen_whole() {
+                    self.dirty = true;
+                    return Some(Duration::ZERO);
+                }
+            }
             if let Some(next) = self.fill_chunked(px, (ox, oy, width, height), phase) {
                 return next;
             }
@@ -4726,7 +4757,7 @@ impl Painter {
             Ok((tex, counts, stats, rough)) => {
                 let fence = self.gpu.signal();
                 let renders = self.vello.as_ref().map_or(0, |vello| vello.renders);
-                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None, photos: None }, fence, at, renders, started, stats, rough, patch: Vec::new(), soft: Vec::new(), blurry: false, seq: self.seq, came: self.arrivals });
+                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None, photos: None }, fence, at, renders, started, stats, rough, patch: Vec::new(), soft: Vec::new(), blurry: Vec::new(), seq: self.seq, came: self.arrivals });
                 if let Some(last) = last {
                     self.settle(last);
                 }
@@ -4758,7 +4789,7 @@ impl Painter {
                 let fence = self.gpu.signal();
                 let renders = self.vello.as_ref().map_or(0, |vello| vello.renders);
                 let at = (ox, oy, px.to_bits());
-                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase, px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None, photos: None }, fence, at, renders, started, stats, rough: false, patch: Vec::new(), soft: Vec::new(), blurry: false, seq: self.seq, came: self.arrivals });
+                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase, px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None, photos: None }, fence, at, renders, started, stats, rough: false, patch: Vec::new(), soft: Vec::new(), blurry: Vec::new(), seq: self.seq, came: self.arrivals });
                 if let Some(last) = last {
                     self.settle(last);
                 }
@@ -4805,7 +4836,7 @@ impl Painter {
             }
             let (cx, cy) = (width / 2, height / 2);
             parts.sort_by_key(|&(x, y, w, h)| (x + w / 2 - cx).pow(2) + (y + h / 2 - cy).pow(2));
-            self.chunked = Some(Chunked { at, phase, tex, next: 0, parts, counts: Counts::default(), started: Instant::now(), seq: self.seq, edits: self.edits, blurry: false, soft: Vec::new(), again: 0, came: self.arrivals });
+            self.chunked = Some(Chunked { at, phase, tex, next: 0, parts, counts: Counts::default(), started: Instant::now(), seq: self.seq, edits: self.edits, blurry: Vec::new(), soft: Vec::new(), again: 0, came: self.arrivals });
         }
         let (x, y, w, h, first) = {
             let chunked = self.chunked.as_ref()?;
@@ -4883,6 +4914,8 @@ impl Painter {
         let chunked = self.chunked.as_mut()?;
         chunked.counts += counts;
         chunked.next += 1;
+        #[cfg(test)]
+        PARTS_DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         trace(|| format!("  chunked vello px={px:.3} part {} of {} at {x},{y} {w}x{h} {:.1}ms", chunked.next, chunked.parts.len(), started.elapsed().as_secs_f64() * 1000.0));
         if chunked.next == chunked.parts.len() {
             let mut chunked = self.chunked.take()?;
@@ -4916,7 +4949,7 @@ impl Painter {
             vello::took_whole(true);
             self.hand_whole(layer, fence, at, false, true, chunked.seq);
             if let Some(whole) = self.whole.as_mut() {
-                whole.patched = chunked.blurry;
+                whole.blurry = chunked.blurry;
                 whole.soft = soft;
             }
             self.drew = true;
@@ -6230,7 +6263,7 @@ impl Painter {
                     whole.patch = last.patch;
                     whole.soft = last.soft;
                     whole.came = last.came;
-                    whole.patched = last.blurry;
+                    whole.blurry = last.blurry;
                 }
                 // At rest alone, as it waits for the GPU
                 if !last.rough && self.moved.elapsed() >= PAN_STILL && self.since_edit() >= EDITING {
@@ -7132,11 +7165,12 @@ impl Painter {
                 whole.stale = false;
                 whole.patch.clear();
                 whole.soft.clear();
-                (whole.rough, whole.vello, whole.seq, whole.came, whole.patched) = (rough, vello, seq, self.arrivals, false);
+                (whole.rough, whole.vello, whole.seq, whole.came) = (rough, vello, seq, self.arrivals);
+                whole.blurry.clear();
                 old
             }
             None => {
-                self.whole = Some(Whole { layer, at, stale: false, patch: Vec::new(), soft: Vec::new(), fence, serial, rough, vello, seq, came: self.arrivals, patched: false });
+                self.whole = Some(Whole { layer, at, stale: false, patch: Vec::new(), soft: Vec::new(), fence, serial, rough, vello, seq, came: self.arrivals, blurry: Vec::new() });
                 None
             }
         };
@@ -7861,6 +7895,32 @@ impl Painter {
         self.patch_whole_rects(&rects, None, started)
     }
 
+    /// The whole view drawn again at rest where it's `blurry`, about as much
+    /// at once as a part of `Chunked` is. False where that's most of it, or
+    /// it can't, for all of it to be drawn again
+    fn sharpen_whole(&mut self) -> bool {
+        let started = Instant::now();
+        self.settle_shown();
+        let Some(whole) = self.whole.as_ref().filter(|whole| whole.vello && !whole.rough && whole.is_done()) else { return false };
+        let (width, height, px, phase) = (whole.layer.tex.width, whole.layer.tex.height, whole.layer.px, whole.layer.phase);
+        let corner = (whole.layer.x, whole.layer.y);
+        let Some(mut rects) = Self::patches(&whole.blurry, (corner.0, corner.1, phase, px), width, height) else { return false };
+        let mut room = 4 * TILE as i64 * TILE as i64;
+        let now = rects.iter().take_while(|rect| {
+            room -= rect.width() as i64 * rect.height() as i64;
+            room >= 0
+        });
+        let later = rects.split_off(now.count().max(1).min(rects.len()));
+        self.finest = true;
+        let drawn = rects.is_empty() || self.patch_whole_rects(&rects, None, started);
+        self.finest = false;
+        if let Some(whole) = self.whole.as_mut().filter(|_| drawn) {
+            // Else drawn again for good where it doesn't fit any finer
+            whole.blurry = later.iter().map(|rect| within_rect(rect, corner, phase, px)).collect();
+        }
+        drawn
+    }
+
     /// `rects` of the whole view drawn again by Vello, over a copy of it or
     /// in place. With `strata`, only the units from the first to the last,
     /// between what `Strata` kept under and over them where it has those
@@ -7902,7 +7962,7 @@ impl Painter {
                 surface.canvas().draw_image_rect(previous, Some((&part, skia_safe::canvas::SrcRectConstraint::Fast)), part, &copy);
             }
         }
-        let (mut waited, mut stats) = (Duration::ZERO, String::new());
+        let (mut waited, mut stats, mut coarser) = (Duration::ZERO, String::new(), false);
         for rect in rects {
             let reach = Rect::from_xywh((x + rect.left) as f32 / px, (y + rect.top) as f32 / px, rect.width() as f32 / px, rect.height() as f32 / px).with_outset((2.0 / px, 2.0 / px));
             if let Some((first, last, under, over, mid)) = strata {
@@ -7921,6 +7981,7 @@ impl Painter {
                 let Ok((out, _, made, _)) = rendered else {
                     break;
                 };
+                coarser |= self.coarse.1 != (0, 0);
                 // Into a copy, copied in before Vello's checked rather than
                 // after: Skia's queue waits for Vello's render anyway, so the
                 // GPU copies it as Vello's done, not once this thread's woken
@@ -7975,9 +8036,19 @@ impl Painter {
             whole.patch.clear();
             whole.soft.clear();
             whole.seq = seq;
-            // Drawn again whole at rest, as where parts meet each is drawn
-            // over the other, not as one
-            whole.patched = true;
+            // Drawn again at rest where it's drawn between layers, as those
+            // over the others aren't drawn as one with them, or where more
+            // was drawn at once than fits as fine
+            let view = skia_safe::IRect::from_wh(width, height);
+            whole.blurry.retain(|area| {
+                let shown = skia_safe::IRect::intersect(&reach_of(area, (x, y), phase, px), &view);
+                shown.is_some_and(|shown| !rects.iter().any(|rect| skia_safe::IRect::intersect(rect, &shown) == Some(shown)))
+            });
+            if strata.is_some() || coarser {
+                for rect in rects {
+                    soil(&mut whole.blurry, within_rect(rect, (x, y), phase, px), BLURRY);
+                }
+            }
             if !in_place {
                 replaced = Some(std::mem::replace(&mut whole.layer.tex, target));
             }
@@ -11264,14 +11335,15 @@ impl Painter {
             let at = Rect::from_xywh(layer.x as f32 / layer.px, layer.y as f32 / layer.px, layer.tex.width as f32 / layer.px, layer.tex.height as f32 / layer.px);
             reaches(&at, layer.px)
         };
+        let blur = |blurry: &mut Vec<Rect>, px: f32| areas.iter().filter(|(_, from)| drawn_otherwise(px, *from)).for_each(|(area, _)| soil(blurry, *area, BLURRY));
         if let Some(whole) = self.whole.as_mut().filter(|whole| over(&whole.layer)) {
-            whole.patched = true;
+            blur(&mut whole.blurry, whole.layer.px);
         }
         if let Some(unchecked) = self.unchecked.as_mut().filter(|unchecked| over(&unchecked.layer)) {
-            unchecked.blurry = true;
+            blur(&mut unchecked.blurry, unchecked.layer.px);
         }
-        if let Some(chunked) = &mut self.chunked {
-            chunked.blurry |= chunked.next > 0 && areas.iter().any(|(_, from)| drawn_otherwise(f32::from_bits(chunked.at.2), *from));
+        if let Some(chunked) = self.chunked.as_mut().filter(|chunked| chunked.next > 0) {
+            blur(&mut chunked.blurry, f32::from_bits(chunked.at.2));
         }
         // Photos that came show in the whole view at once, not at rest
         let photos: Vec<Rect> = areas.iter().filter(|(_, from)| *from == PHOTO_CAME).map(|(area, _)| *area).collect();

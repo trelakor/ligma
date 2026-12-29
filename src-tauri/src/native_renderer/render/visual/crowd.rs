@@ -154,7 +154,7 @@ fn copied(what: &str) {
 #[test]
 #[ignore = "only says how long things take"]
 fn busy() {
-    const KINDS: [&str; 6] = ["shadows", "interface", "frosted", "cut", "layouts", "photos"];
+    const KINDS: [&str; 6] = ["shadows", "interface", "clips", "text", "layouts", "photos"];
     const ACROSS: usize = 12;
     super::close();
     let _fetches = Set::to(&FETCHES, 8);
@@ -210,9 +210,17 @@ fn busy() {
     if std::env::var_os("LIGMA_NATIVE_PROFILE").is_some() {
         println!("{}", profile::report());
     }
-    // In and out over all of it, as fast as someone would
     stage.look(look);
     stage.rest(Till::Still);
+    // Photos that come one after another, as most of a file's do
+    let (was, parts) = (threads(), count(&super::super::PARTS_DRAWN));
+    for time in 0..TIMES {
+        stage.sharpen(look, &[[200.0 + time as f64 * 200.0, 500.0, 40.0, 40.0]]);
+        stage.rest(Till::Still);
+    }
+    let took = threads().iter().map(|(name, all)| each(all - was.get(name).copied().unwrap_or(0.0))).sum::<f64>();
+    println!("a photo come: {took:.1} ms of the processor each, {} parts of all of it drawn again", count(&super::super::PARTS_DRAWN) - parts);
+    // In and out over all of it, as fast as someone would
     PASSES.lock().unwrap().replace(Vec::new());
     let (began, was, mut steps) = (Instant::now(), threads(), 0);
     while began.elapsed() < Duration::from_secs(4) {
@@ -226,4 +234,35 @@ fn busy() {
     took.sort_by(|a, b| b.0.total_cmp(&a.0));
     println!("moving, of the processor, % of one: {}", took.iter().take(6).map(|(took, name)| format!("{name} {:.0}", took * 100.0 / all)).collect::<Vec<_>>().join(", "));
     told("moving", began, steps);
+}
+
+/// What a page takes to draw while its photos come one after another, as
+/// they do from Figma, and the view's still
+#[test]
+#[ignore = "only says how long things take"]
+fn coming() {
+    const PHOTOS: usize = 3000;
+    super::close();
+    let _fetches = Set::to(&FETCHES, 8);
+    // About 200 a second
+    let _pace = Set::to(&super::stage::PACE, 40);
+    let mut cards = Cards::new();
+    cards.whole = true;
+    cards.fixture = std::sync::Arc::new(cards.fixture.jpegs(300));
+    let size = (2648, 1395);
+    let across = (PHOTOS as f64 * size.0 as f64 / size.1 as f64).sqrt().ceil();
+    let each = cards.cards(PHOTOS, 0, GRAY, 0, across as usize);
+    cards.show(&each);
+    let look = Look::new(-10.3, -10.4, size.0 as f64 / (across * APART as f64 + 20.0), size);
+    super::BARE.store(true, Ordering::Relaxed);
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    PASSES.lock().unwrap().replace(Vec::new());
+    let count = |what: &std::sync::atomic::AtomicUsize| what.load(Ordering::Relaxed);
+    let (began, was, parts, drew) = (Instant::now(), threads(), count(&super::super::PARTS_DRAWN), count(&super::super::WORK[2]));
+    stage.tab("photos").send(&cards.page.whole(), |header| look.put(header));
+    stage.rest(Till::Still);
+    let took = |thread: &str| threads().get(thread).copied().unwrap_or(0.0) - was.get(thread).copied().unwrap_or(0.0);
+    let views = (count(&super::super::WORK[2]) - drew) as f64 / (size.0 * size.1) as f64;
+    println!("{PHOTOS} photos came in {:.1} s: {:.2} s of the processor to draw them, {views:.0} times the view drawn, {} parts of it at rest", began.elapsed().as_secs_f64(), took("native-render"), count(&super::super::PARTS_DRAWN) - parts);
+    told("coming", began, 1);
 }
