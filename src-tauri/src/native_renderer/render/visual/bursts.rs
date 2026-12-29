@@ -236,6 +236,105 @@ fn photos_pasted_and_swapped_while_panning() {
     }
 }
 
+/// Photos that come one after another, as a file opens and is zoomed into: one
+/// the window showed never goes again as others by it come, nor as something
+/// else is edited meanwhile, and each shows as it's drawn, not once all have
+#[test]
+fn photos_shown_stay_as_others_come() {
+    let test = "bursts::photos_shown_stay_as_others_come";
+    const COUNT: usize = 240;
+    super::close();
+    let mut cards = Cards::new();
+    let all = cards.group(COUNT, 0, GREEN, 0);
+    cards.show(&[all]);
+    let first = cards.page.whole();
+    let blue = cards.page.paint(cards.solid, BLUE);
+    let outline = cards.outlines[0];
+    let edited: Vec<u32> = cards.page.within(all).into_iter().filter(|id| cards.page.node(*id).op() == "FILL" && path_of(&cards.page.node(*id)) == outline).skip(45).take(1).collect();
+    let edit = cards.page.edit(&edited, |_, _, node| node.set_paint(blue));
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    let mut wrong = Vec::new();
+    let near = Look::new(20.3, 10.6, 1.0, (900, 520));
+    for (name, from, drawing, edits) in [
+        ("zoomed into", 0.5, 0, false),
+        ("zoomed into, drawn slowly", 0.5, 25, false),
+        ("zoomed out of, drawn slowly", 1.6, 25, false),
+        ("panned, drawn slowly", 1.0, 25, false),
+        ("edited, drawn slowly", 0.5, 25, true),
+    ] {
+        let slower = (Set::to(&PACE, 12), Set::to(&VELLO_PACE, drawing));
+        stage.forget();
+        stage.tab(name);
+        let act = |stage: &mut Stage| {
+            let before = if from == 1.0 { near.moved(37.0, 23.0) } else { near.zoomed(from) };
+            stage.send(&first, |header| before.put(header));
+            std::thread::sleep(Duration::from_millis(500));
+            if from == 1.0 {
+                (1..=37).for_each(|step| {
+                    stage.look(near.moved(37.0 - step as f64, 23.0 * (1.0 - step as f64 / 37.0)));
+                    std::thread::sleep(Duration::from_millis(5));
+                });
+            }
+            stage.look(near);
+            std::thread::sleep(Duration::from_millis(300));
+            if edits {
+                stage.send(&edit, |header| near.put(header));
+            }
+        };
+        let (mut frames, mut shown_with, mut had, mut back) = (0, HashSet::new(), HashSet::new(), Vec::new());
+        stage.watch(act, |shown| {
+            let Some((_, view, picture)) = shown else { return false };
+            frames += 1;
+            let scale = picture.width as f64 / view.w;
+            // Those all in the view, and whether its photo's there: none of
+            // the card's color where that is
+            let there: Vec<(usize, bool)> = (0..COUNT)
+                .filter_map(|index| {
+                    let (x, y) = ((index % ACROSS) as f64 * APART as f64, (index / ACROSS) as f64 * APART as f64);
+                    let at = |by: f64, down: f64| (((x + by - view.x) * scale), ((y + down - view.y) * scale));
+                    let inside = |(x, y): (f64, f64)| x >= 1.0 && y >= 1.0 && x < picture.width as f64 - 1.0 && y < picture.height as f64 - 1.0;
+                    let looked = [(14.0, 14.0), (20.0, 20.0), (26.0, 26.0), (14.0, 26.0), (26.0, 14.0)].map(|(by, down)| at(by, down));
+                    let seen = |(x, y): (f64, f64)| picture.at(x as u32, y as u32);
+                    // Nor where not all of the card's drawn yet
+                    let corners = [(4.0, 4.0), (36.0, 4.0), (4.0, 36.0), (36.0, 36.0)].map(|(by, down)| at(by, down));
+                    let drawn = corners.iter().all(|at| inside(*at) && [GREEN, BLUE].iter().any(|color| is(seen(*at), *color)));
+                    drawn.then(|| (index, !looked.iter().all(|at| is(seen(*at), GREEN))))
+                })
+                .collect();
+            let gone: Vec<usize> = there.iter().filter(|(index, photo)| !photo && had.contains(index)).map(|(index, _)| *index).collect();
+            there.iter().filter(|(_, photo)| *photo).for_each(|(index, _)| {
+                had.insert(*index);
+            });
+            shown_with.insert(there.iter().filter(|(_, photo)| *photo).count());
+            if !gone.is_empty() {
+                back.push(gone.len());
+                if back.len() == 1 {
+                    super::left(&format!("{test} {name}"), &[("shown", &picture)], &format!("photos {gone:?} went"));
+                }
+                // Told once for each time it goes
+                gone.iter().for_each(|index| {
+                    had.remove(index);
+                });
+            }
+            false
+        });
+        println!("{test} {name}: {frames} frames, with {} numbers of photos, up to {}, {} photos went again in {} of them", shown_with.len(), shown_with.iter().max().unwrap(), back.iter().sum::<usize>(), back.len());
+        if !back.is_empty() {
+            wrong.push(format!("{name}: {} photos shown went again, in {} frames", back.iter().sum::<usize>(), back.len()));
+        }
+        // A few come between two frames where drawing takes long
+        if shown_with.len() < 8 {
+            wrong.push(format!("{name}: they came all at once, as {shown_with:?}"));
+        }
+        let shown = stage.still();
+        drop(slower);
+        let page = if edits { cards.page.clone().whole() } else { first.clone() };
+        stage.tab(&format!("{name} opened")).send(&page, |header| near.put(header));
+        check(test, &shown.coarse(), "opened like that", &stage.still().coarse(), &SQUARES);
+    }
+    assert!(wrong.is_empty(), "{test}:\n{}", wrong.join("\n"));
+}
+
 /// How long the window stands still as that's done: timings, for `--quiet`
 #[test]
 #[ignore]

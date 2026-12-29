@@ -1322,6 +1322,8 @@ struct Unchecked {
     rough: bool,
     /// What changed since it was drawn, as for a whole view shown
     patch: Vec<Rect>,
+    /// And where photos came since, see `Whole::soft`
+    soft: Vec<Rect>,
     /// Images in it came sharper since
     blurry: bool,
     /// The frame it's drawn as of
@@ -1417,6 +1419,11 @@ struct Whole {
     /// it's out of date in, so what it shows is never taken as up to date
     /// where it isn't, nor left out of date where it's not drawn again
     patch: Vec<Rect>,
+    /// Where only photos it was drawn without came since, in units, to draw
+    /// again too, and shown as it is meanwhile: it's right but for those,
+    /// where what else there is may be without photos it has, which would go
+    /// and come back
+    soft: Vec<Rect>,
     /// The render queue's fence passes this once the GPU has drawn it
     fence: u64,
     /// Changes with what's drawn in it
@@ -1439,6 +1446,30 @@ impl Whole {
     fn covers(&self, at: (i32, i32, u32), width: i32, height: i32) -> bool {
         self.at == at && self.layer.covers(at, width, height)
     }
+
+    /// Nothing changed since it was drawn, but for photos that came
+    fn is_right(&self) -> bool {
+        !self.stale && self.patch.is_empty()
+    }
+
+    /// Nothing in it is to be drawn again
+    fn is_done(&self) -> bool {
+        self.is_right() && self.soft.is_empty()
+    }
+
+    /// All to draw again of it, in units
+    fn due(&self) -> Vec<Rect> {
+        self.patch.iter().chain(&self.soft).copied().collect()
+    }
+}
+
+/// Those of `areas` that show in a whole view, as one hidden for a change off
+/// it would show tiles meanwhile, a fraction of a pixel off
+fn within_whole<'a>(areas: &'a [Rect], layer: &Layer) -> impl Iterator<Item = Rect> + 'a {
+    // As far as what changed reaches (see `reach_of`)
+    let reach = DIRT_REACH as f32 / layer.px;
+    let at = Rect::from_xywh(layer.x as f32 / layer.px, layer.y as f32 / layer.px, layer.tex.width as f32 / layer.px, layer.tex.height as f32 / layer.px).with_outset((reach, reach));
+    areas.iter().filter(move |area| Rect::intersects2(&at, area)).copied()
 }
 
 /// How far past what changed drawing it again reaches, in pixels
@@ -3978,7 +4009,7 @@ impl Painter {
             self.changing.clear();
         }
         if !editing.is_zero() && settle.is_zero() && (behind || missing > 0 || self.whole.is_some()) {
-            let current = self.whole.as_ref().filter(|whole| whole.covers((ox, oy, pxb), width, height) && !whole.stale && !whole.rough).map(|whole| (whole.patch.is_empty(), whole.vello));
+            let current = self.whole.as_ref().filter(|whole| whole.covers((ox, oy, pxb), width, height) && !whole.stale && !whole.rough).map(|whole| (whole.is_done(), whole.vello));
             // One drawn at a time, what changes meanwhile drawn together
             // once the GPU's done
             if self.whole_busy() {
@@ -4008,7 +4039,7 @@ impl Painter {
             self.dirty = true;
             return Some(Duration::ZERO);
         }
-        let patched = self.whole.as_ref().is_some_and(|whole| !whole.patch.is_empty() && whole.at == (ox, oy, pxb) && !whole.stale);
+        let patched = self.whole.as_ref().is_some_and(|whole| !whole.stale && !whole.is_done() && whole.at == (ox, oy, pxb));
         // Vello draws all of it at once, which a dense view took the GPU a
         // second for, only once the view's been still a while, as a pan
         // that goes on would wait for it. Till then tiles draw what changed
@@ -4048,7 +4079,7 @@ impl Painter {
         // and drawing all of it can take the GPU hundreds of milliseconds
         let still = self.moved.elapsed() >= PHASE_STILL;
         let sharp = in_view.iter().all(|key| self.tiles.get(key).is_some_and(|tile| !tile.stale && tile.exact));
-        let whole_at = self.whole.as_ref().is_some_and(|whole| whole.covers((ox, oy, pxb), width, height) && whole.layer.phase == phase && !whole.stale && whole.patch.is_empty() && !whole.rough && whole.vello && !whole.patched);
+        let whole_at = self.whole.as_ref().is_some_and(|whole| whole.covers((ox, oy, pxb), width, height) && whole.layer.phase == phase && whole.is_done() && !whole.rough && whole.vello && !whole.patched);
         let unchecked_at = self.unchecked.as_ref().is_some_and(|unchecked| unchecked.at == (ox, oy, pxb) && unchecked.layer.covers(unchecked.at, width, height) && unchecked.layer.phase == phase);
         // Tiles land on whole pixels, so where Figma draws the view from a
         // fraction of one, it's drawn from there too once it's still
@@ -4097,7 +4128,7 @@ impl Painter {
                 (next, later) => next.or(later),
             };
         }
-        let whole_here = self.whole.as_ref().is_some_and(|whole| whole.covers((ox, oy, pxb), width, height) && !whole.stale && whole.patch.is_empty() && !whole.rough);
+        let whole_here = self.whole.as_ref().is_some_and(|whole| whole.covers((ox, oy, pxb), width, height) && whole.is_done() && !whole.rough);
         // While the zoom changes, tiles of it are of no use a moment later,
         // so the whole view is drawn instead, as Figma draws every frame
         if !settle.is_zero() {
@@ -4111,7 +4142,7 @@ impl Painter {
             let covered = self.whole.as_ref().is_some_and(|whole| {
                 let layer = &whole.layer;
                 let drawn = Rect::from_xywh(layer.x as f32 / half, layer.y as f32 / half, layer.tex.width as f32 / half, layer.tex.height as f32 / half);
-                layer.px == half && !whole.stale && whole.patch.is_empty() && drawn.left <= view_area.left && drawn.top <= view_area.top && drawn.right >= view_area.right && drawn.bottom >= view_area.bottom
+                layer.px == half && whole.is_done() && drawn.left <= view_area.left && drawn.top <= view_area.top && drawn.right >= view_area.right && drawn.bottom >= view_area.bottom
             });
             if !whole_here && !covered {
                 if self.whole_busy() {
@@ -4136,7 +4167,7 @@ impl Painter {
         let rough: Vec<TileKey> = in_view.iter().copied().filter(|key| self.tiles.get(key).is_some_and(|tile| !tile.stale && !tile.draft && !tile.exact)).collect();
         // A view Vello drew with units of other levels standing in, shown
         // till exact tiles cover it, is drawn again exactly first
-        let rough_whole = self.whole.as_ref().is_some_and(|whole| whole.rough && whole.at == (ox, oy, pxb) && !whole.stale && whole.patch.is_empty());
+        let rough_whole = self.whole.as_ref().is_some_and(|whole| whole.rough && whole.at == (ox, oy, pxb) && whole.is_done());
         if rough_whole && (missing > 0 || behind || !rough.is_empty()) && self.vello_ready() {
             if self.whole_busy() {
                 return Some(Duration::from_millis(1));
@@ -4378,7 +4409,7 @@ impl Painter {
             Ok((tex, counts, stats, rough)) => {
                 let fence = self.gpu.signal();
                 let renders = self.vello.as_ref().map_or(0, |vello| vello.renders);
-                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, at, renders, started, stats, rough, patch: Vec::new(), blurry: false, seq: self.seq });
+                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, at, renders, started, stats, rough, patch: Vec::new(), soft: Vec::new(), blurry: false, seq: self.seq });
                 if let Some(last) = last {
                     self.settle(last);
                 }
@@ -4410,7 +4441,7 @@ impl Painter {
                 let fence = self.gpu.signal();
                 let renders = self.vello.as_ref().map_or(0, |vello| vello.renders);
                 let at = (ox, oy, px.to_bits());
-                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase, px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, at, renders, started, stats, rough: false, patch: Vec::new(), blurry: false, seq: self.seq });
+                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase, px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, at, renders, started, stats, rough: false, patch: Vec::new(), soft: Vec::new(), blurry: false, seq: self.seq });
                 if let Some(last) = last {
                     self.settle(last);
                 }
@@ -5784,6 +5815,7 @@ impl Painter {
                 // object's moved, which would show it where it was
                 if let Some(whole) = self.whole.as_mut() {
                     whole.patch = last.patch;
+                    whole.soft = last.soft;
                     whole.patched = last.blurry;
                 }
                 // At rest alone, as it waits for the GPU
@@ -6655,7 +6687,7 @@ impl Painter {
                 let old = std::mem::replace(&mut whole.layer, layer);
                 // Kept as the last whole view, it's retired once that lets
                 // go of it, not now as well
-                let old = if !whole.stale && whole.patch.is_empty() {
+                let old = if whole.is_right() {
                     older = self.last_whole.replace(old);
                     None
                 } else {
@@ -6666,11 +6698,12 @@ impl Painter {
                 whole.at = at;
                 whole.stale = false;
                 whole.patch.clear();
+                whole.soft.clear();
                 (whole.rough, whole.vello, whole.seq, whole.patched) = (rough, vello, seq, false);
                 old
             }
             None => {
-                self.whole = Some(Whole { layer, at, stale: false, patch: Vec::new(), fence, serial, rough, vello, seq, patched: false });
+                self.whole = Some(Whole { layer, at, stale: false, patch: Vec::new(), soft: Vec::new(), fence, serial, rough, vello, seq, patched: false });
                 None
             }
         };
@@ -6694,7 +6727,7 @@ impl Painter {
         // makes no difference
         const BLOCK: usize = 16;
         const DIFFERENT: u32 = 24;
-        let Some(whole) = self.whole.as_ref().filter(|whole| !whole.stale && whole.patch.is_empty() && !whole.rough) else {
+        let Some(whole) = self.whole.as_ref().filter(|whole| whole.is_done() && !whole.rough) else {
             return;
         };
         let (tex, wx, wy, pxb) = (whole.layer.tex.clone(), whole.layer.x, whole.layer.y, whole.layer.px.to_bits());
@@ -6804,7 +6837,16 @@ impl Painter {
         let Some(whole) = self.whole.as_mut() else {
             return;
         };
-        let areas = std::mem::take(&mut whole.patch);
+        let areas = whole.due();
+        // With too many to draw apart, all of it's drawn again, over what
+        // there is of it where that's right
+        if areas.len() > PATCHES && whole.is_right() {
+            let (at, width, height) = (whole.at, whole.layer.tex.width, whole.layer.tex.height);
+            self.draw_whole(at.0, at.1, width, height, f32::from_bits(at.2), true);
+            return;
+        }
+        whole.patch.clear();
+        whole.soft.clear();
         let by_vello = whole.vello;
         trace(|| format!("  Skia drew over parts of the whole view, Vello's {by_vello}"));
         let (tex, x, y, px, phase) = (whole.layer.tex.clone(), whole.layer.x, whole.layer.y, whole.layer.px, whole.layer.phase);
@@ -7293,7 +7335,7 @@ impl Painter {
             self.strata = Some(Strata { at, size: (width, height), phase, layers, sharper: sharp, built: built_at, borders, members });
         }
         // Where they were and are
-        let mut areas = self.whole.as_ref().map_or_else(Vec::new, |whole| whole.patch.clone());
+        let mut areas = self.whole.as_ref().map_or_else(Vec::new, Whole::due);
         areas.extend(self.units[first..=last].iter().filter(|unit| shown(unit)).map(|unit| unit.bounds));
         let rects = Self::patch_rects(&areas, (ox, oy, phase, px), width, height);
         let to = over.map_or(self.units.len() - 1, |(from, _)| from - 1);
@@ -7374,12 +7416,12 @@ impl Painter {
     fn patch_whole_vello(&mut self) -> bool {
         let started = Instant::now();
         self.settle_shown();
-        let Some(whole) = self.whole.as_ref().filter(|whole| whole.vello && !whole.stale && !whole.rough && !whole.patch.is_empty()) else {
+        let Some(whole) = self.whole.as_ref().filter(|whole| whole.vello && !whole.stale && !whole.rough && !whole.is_done()) else {
             return false;
         };
         let (width, height, px) = (whole.layer.tex.width, whole.layer.tex.height, whole.layer.px);
         let at = (whole.layer.x, whole.layer.y, whole.layer.phase, px);
-        let Some(rects) = Self::patches(&whole.patch, at, width, height) else { return false };
+        let Some(rects) = Self::patches(&whole.due(), at, width, height) else { return false };
         // As in `fill_strata`
         vello::room_for_whole(px < coarse(self.zoom.0));
         self.patch_whole_rects(&rects, None, started)
@@ -7496,6 +7538,7 @@ impl Painter {
             whole.stale |= image.is_none();
             // Each area's reach is in `rects` (see `patch_rects`)
             whole.patch.clear();
+            whole.soft.clear();
             whole.seq = seq;
             // Drawn again whole at rest, as where parts meet each is drawn
             // over the other, not as one
@@ -7796,7 +7839,7 @@ impl Painter {
     fn whole_at(&self, view: &View) -> bool {
         let at = view_at(view, self.gpu.size);
         let (_, _, width, height) = view.drawn(self.gpu.size);
-        self.whole.as_ref().is_some_and(|whole| whole.covers(at, width, height) && !whole.stale && whole.patch.is_empty() && !whole.rough)
+        self.whole.as_ref().is_some_and(|whole| whole.covers(at, width, height) && whole.is_right() && !whole.rough)
     }
 
     /// What's drawn, with tiles being drawn again as they were if `stale`
@@ -7854,7 +7897,7 @@ impl Painter {
             layer
         });
         let whole = self.whole.as_ref().and_then(|whole| {
-            let mut layer = match !whole.stale && whole.patch.is_empty() {
+            let mut layer = match whole.is_right() {
                 true => whole.layer.clone(),
                 false => stale.then(|| Layer { kind: LayerKind::Stale, ..whole.layer.clone() })?,
             };
@@ -7929,7 +7972,7 @@ impl Painter {
             Some((_, transparent, dark)) => (transparent, dark),
             None => (false, false),
         };
-        let whole_at = self.whole.as_ref().filter(|whole| !whole.stale && whole.patch.is_empty()).map(|whole| whole.at);
+        let whole_at = self.whole.as_ref().filter(|whole| whole.is_right()).map(|whole| whole.at);
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         listed.hash(&mut hasher);
         self.whole.as_ref().map(|whole| whole.serial).hash(&mut hasher);
@@ -10556,7 +10599,7 @@ impl Painter {
         let photos: Vec<Rect> = areas.iter().filter(|(_, from)| *from == PHOTO_CAME).map(|(area, _)| *area).collect();
         if !photos.is_empty() {
             self.vello_cant.retain(|key, _| !photos.iter().any(|area| Rect::intersects2(&key.area(), area)));
-            self.soil_whole(&photos);
+            self.soften_whole(&photos);
         }
         self.dirty = true;
     }
@@ -10624,20 +10667,21 @@ impl Painter {
 
     /// Has the whole view's parts in `areas` drawn again, over what there is
     fn soil_whole(&mut self, areas: &[Rect]) {
-        // Only what changed where they show, as one hidden for a change
-        // off it would show tiles meanwhile, a fraction of a pixel off
-        let over = |layer: &Layer| {
-            // As far as what changed reaches (see `reach_of`)
-            let reach = DIRT_REACH as f32 / layer.px;
-            let at = Rect::from_xywh(layer.x as f32 / layer.px, layer.y as f32 / layer.px, layer.tex.width as f32 / layer.px, layer.tex.height as f32 / layer.px).with_outset((reach, reach));
-            areas.iter().filter(move |area| Rect::intersects2(&at, area)).copied()
-        };
         if let Some(whole) = &mut self.whole {
-            whole.patch.extend(over(&whole.layer));
+            whole.patch.extend(within_whole(areas, &whole.layer));
         }
         if let Some(unchecked) = &mut self.unchecked {
-            let inside: Vec<Rect> = over(&unchecked.layer).collect();
-            unchecked.patch.extend(inside);
+            unchecked.patch.extend(within_whole(areas, &unchecked.layer));
+        }
+    }
+
+    /// `soil_whole` where only photos came, see `Whole::soft`
+    fn soften_whole(&mut self, areas: &[Rect]) {
+        if let Some(whole) = &mut self.whole {
+            whole.soft.extend(within_whole(areas, &whole.layer));
+        }
+        if let Some(unchecked) = &mut self.unchecked {
+            unchecked.soft.extend(within_whole(areas, &unchecked.layer));
         }
     }
 
