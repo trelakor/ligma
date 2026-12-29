@@ -463,7 +463,7 @@ struct Pool {
     not_zeroed: bool,
     slabs: Vec<Option<Slab>>,
     /// The heap of each small image placed, by its resource's address
-    images: std::collections::HashMap<usize, usize>,
+    images: crate::native_renderer::fast::HashMap<usize, usize>,
 }
 
 struct Slab {
@@ -568,7 +568,7 @@ impl Pool {
 
 /// Dev tools: what's placed, by pool, heap and first slot
 #[allow(clippy::type_complexity)]
-static PLACED: std::sync::LazyLock<Mutex<std::collections::HashMap<(usize, usize, usize), (String, u64)>>> = std::sync::LazyLock::new(Default::default);
+static PLACED: std::sync::LazyLock<Mutex<crate::native_renderer::fast::HashMap<(usize, usize, usize), (String, u64)>>> = std::sync::LazyLock::new(Default::default);
 
 /// The pools of the allocators made, to trim
 static POOLS: Mutex<Vec<std::sync::Weak<Mutex<Pool>>>> = Mutex::new(Vec::new());
@@ -603,7 +603,7 @@ pub fn holds() -> (Vec<(u64, u64)>, Vec<(String, u64, usize)>) {
             ((slots as u64 * pool.kind.slot) >> 20, (used as u64 * pool.kind.slot) >> 20)
         })
         .collect();
-    let mut by: std::collections::HashMap<String, (u64, usize)> = std::collections::HashMap::new();
+    let mut by: crate::native_renderer::fast::HashMap<String, (u64, usize)> = crate::native_renderer::fast::HashMap::default();
     for (what, bytes) in PLACED.lock().unwrap().values() {
         let entry = by.entry(what.clone()).or_default();
         entry.0 += bytes;
@@ -658,7 +658,7 @@ pub fn trim() {
     if !super::gpu_census::on() {
         return;
     }
-    let mut by: std::collections::HashMap<String, (u64, usize)> = std::collections::HashMap::new();
+    let mut by: crate::native_renderer::fast::HashMap<String, (u64, usize)> = crate::native_renderer::fast::HashMap::default();
     for (what, bytes) in PLACED.lock().unwrap().values() {
         let entry = by.entry(what.clone()).or_default();
         entry.0 += bytes;
@@ -764,7 +764,7 @@ impl SmallImages {
     /// resources' addresses, to be moved to others. A heap's only freed once
     /// all in it is gone, so as those of thousands of images are let go of
     /// here and there, a few left in each held nearly all of them
-    pub fn gather(&self) -> std::collections::HashSet<usize> {
+    pub fn gather(&self) -> crate::native_renderer::fast::HashSet<usize> {
         let mut pool = self.pool.lock().unwrap();
         pool.slabs.iter_mut().flatten().for_each(|slab| slab.leaving = false);
         let (heaps, used) = pool.slabs.iter().flatten().fold((0, 0), |(heaps, used), slab| (heaps + 1, used + slab.in_use));
@@ -905,7 +905,7 @@ impl Drop for Made {
 
 /// Dev tools: resources made while tracing, by kind, with their count and
 /// the ns they took
-static KINDS: std::sync::Mutex<Option<std::collections::HashMap<String, (u64, u64)>>> = std::sync::Mutex::new(None);
+static KINDS: std::sync::Mutex<Option<crate::native_renderer::fast::HashMap<String, (u64, u64)>>> = std::sync::Mutex::new(None);
 
 struct Tally(D3D12_HEAP_TYPE, D3D12_RESOURCE_DESC, std::time::Instant);
 

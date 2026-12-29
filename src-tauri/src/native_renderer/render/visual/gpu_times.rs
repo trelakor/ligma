@@ -4,7 +4,8 @@
 //! `LIGMA_VISUAL_OWN` as in `speed::waits`: run it from the tests' exe with
 //! `--ignored --nocapture`
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use crate::native_renderer::fast::HashMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -97,7 +98,7 @@ unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *
     let real: Execute = std::mem::transmute(REAL.load(Ordering::SeqCst));
     let mut stamps = STAMPS.lock().unwrap();
     let queue = ID3D12CommandQueue::from_raw_borrowed(&this).unwrap();
-    let stamps = stamps.get_or_insert_with(HashMap::new);
+    let stamps = stamps.get_or_insert_with(HashMap::default);
     let Some(stamps) = stamps.entry(this as usize).or_insert_with(|| Stamps::new(queue)).as_mut().filter(|stamps| stamps.for_what.len() < stamps.most) else {
         return real(this, count, lists);
     };

@@ -57,6 +57,8 @@ mod emit;
 #[cfg(windows)]
 mod gpu_memory;
 #[cfg(windows)]
+mod fast;
+#[cfg(windows)]
 mod hud;
 #[cfg(windows)]
 mod gpu_census;
@@ -84,6 +86,8 @@ mod profile;
 mod rest;
 #[cfg(windows)]
 mod shader_cache;
+#[cfg(windows)]
+mod sheets;
 #[cfg(windows)]
 mod shrink;
 #[cfg(windows)]

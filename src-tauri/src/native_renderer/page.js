@@ -552,6 +552,37 @@
       return open.call(this, method, url, ...rest);
     };
   } catch {}
+  // Figma looks the addresses up a hundred at a time, one lookup after
+  // another, and only of images whose turn it is. Of thousands of small ones
+  // each waited a second for its address and a fraction of that for its
+  // bytes, so with many to come Ligma has theirs looked up ahead, a few
+  // lookups at once. By hash, those being looked up
+  const LOOKUP = 100;
+  const LOOKUPS = 4;
+  const lookingUp = new Map();
+  const toLookUp = [];
+  let lookups = 0;
+  const lookUp = () => {
+    const manager = window.__ligmaHook?.imageManager;
+    while (lookups < LOOKUPS && toLookUp.length) {
+      const some = toLookUp.splice(0, LOOKUP);
+      lookups++;
+      (async () => manager.resolveImageUrls(some.map(({ hash }) => hash), { retryCount: 1 }))()
+        .then((answer) => {
+          for (const url of Object.values(answer?.s3_urls ?? {})) if (typeof url === "string") seen(url);
+        })
+        // They're asked of Figma as they were without
+        .catch(() => {})
+        .finally(() => {
+          lookups--;
+          for (const { hash, done } of some) {
+            lookingUp.delete(hash);
+            done();
+          }
+          lookUp();
+        });
+    }
+  };
   const hex = (buffer) => Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, "0")).join("");
   // Of the memory shared with Ligma, how much each part of an image has, as
   // `SLOT_BYTES` in run.rs
@@ -718,6 +749,13 @@
   // How long an image is waited on from the cache before Figma's asked too
   const CACHE_FIRST_MS = 250;
   const DOWNLOAD_MS = 20000;
+  // How long its address being looked up ahead is waited on
+  const LOOKUP_MS = 5000;
+  // Of images waited on through the plugin API at once, as each holds up
+  // Figma's main thread
+  const FROM_FIGMA = 24;
+  let fromFigmaNow = 0;
+  const fromFigmaNext = [];
   // An image fill's original bytes, from whichever comes first, or PUSHED
   const imageBytes = async (figma, hash, key) => {
     // Figma downloads images a few at a time, those its render worker asks
@@ -742,7 +780,14 @@
       }
       const image = figma.getImageByHash(hash);
       if (!image) throw new Error("no image");
-      return image.getBytesAsync();
+      if (fromFigmaNow >= FROM_FIGMA) await new Promise((resolve) => fromFigmaNext.push(resolve));
+      else fromFigmaNow++;
+      try {
+        return await image.getBytesAsync();
+      } finally {
+        if (fromFigmaNext.length) fromFigmaNext.shift()();
+        else fromFigmaNow--;
+      }
     };
     // The cache first, a moment: reading through the plugin API holds up
     // Figma's main thread, and its frames, a few hundred ms an image
@@ -752,6 +797,7 @@
     // it, as a photo past 4096 pixels that Figma's made smaller, under a
     // hash of its own, came the 250 ms later. With an address it's on its
     // way, which asking Figma wouldn't hurry
+    if (lookingUp.has(hash)) await Promise.race([lookingUp.get(hash), new Promise((resolve) => setTimeout(resolve, LOOKUP_MS))]);
     const fresh = !imageUrls.has(hash) && window.__ligmaHook?.imported?.size > 0;
     const wait = imageUrls.has(hash) ? DOWNLOAD_MS : CACHE_FIRST_MS;
     const soon = fresh ? null : await Promise.race([cached.then((bytes) => ({ bytes }), () => null), new Promise((resolve) => setTimeout(resolve, wait, null))]);
@@ -825,6 +871,17 @@
         preview: pixelPreview(),
         ...display(),
       };
+    },
+
+    // Has the addresses of images `hashes`, which are asked for soon, looked
+    // up ahead
+    addresses(hashes) {
+      if (!window.__ligmaHook?.imageManager?.resolveImageUrls) return;
+      for (const hash of hashes) {
+        if (imageUrls.has(hash) || lookingUp.has(hash)) continue;
+        lookingUp.set(hash, new Promise((done) => toLookUp.push({ hash, done })));
+      }
+      lookUp();
     },
 
     // An image fill's original bytes, or an emoji's picture

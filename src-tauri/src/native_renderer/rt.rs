@@ -20,7 +20,7 @@
 //! defaults for those: paint and node opacity 1, blend mode NORMAL, paint
 //! transform identity, NaN floats for unset effect parameters
 
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::fmt::Write;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::{Arc, LazyLock};
@@ -630,7 +630,7 @@ impl Bind {
         if defs[root as usize].kind == DefKind::Enum {
             return Err("Resources is an enum".into());
         }
-        let mut b = Binder { defs, plans: Vec::new(), enums: Vec::new(), plan_ids: HashMap::new(), enum_ids: HashMap::new() };
+        let mut b = Binder { defs, plans: Vec::new(), enums: Vec::new(), plan_ids: HashMap::default(), enum_ids: HashMap::default() };
         let root = b.plan(root, Rec::Resources);
         Ok(Bind { plans: b.plans, enums: b.enums, root })
     }
@@ -1920,7 +1920,7 @@ mixed!(NodeExt {
 
 /// A map keyed by numbers: node ids, path hashes or tiles. They need no protection from
 /// crafted keys, and SipHash was a fifth of a large frame's decode time
-pub type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
+pub type IdMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<IdHasher>>;
 pub type IdSet<K> = std::collections::HashSet<K, BuildHasherDefault<IdHasher>>;
 
 #[derive(Clone, Copy, Default)]

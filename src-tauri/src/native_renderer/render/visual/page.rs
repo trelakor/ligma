@@ -3,7 +3,7 @@
 //! go of, paths sent before by their hash alone. For edits of pages far
 //! bigger than those recorded
 
-use std::collections::{HashMap, HashSet};
+use crate::native_renderer::fast::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::json;
@@ -157,7 +157,7 @@ impl Fields {
     }
 }
 
-fn record<'a>(fields: impl IntoIterator<Item = (&'a str, f32)>) -> Value {
+pub fn record<'a>(fields: impl IntoIterator<Item = (&'a str, f32)>) -> Value {
     Value::Record(fields.into_iter().map(|(name, value)| (name.into(), Value::Float(value))).collect())
 }
 
@@ -216,20 +216,20 @@ impl Page {
             header,
             paths: Vec::new(),
             first: Vec::new(),
-            had: HashMap::new(),
+            had: HashMap::default(),
             leaves: Vec::new(),
             paints: Vec::new(),
-            nodes: HashMap::new(),
-            parents: HashMap::new(),
-            pinned: HashSet::new(),
-            resident: HashSet::new(),
+            nodes: HashMap::default(),
+            parents: HashMap::default(),
+            pinned: HashSet::default(),
+            resident: HashSet::default(),
             parts: Vec::new(),
             last: 0,
-            now: HashMap::new(),
-            was: HashMap::new(),
+            now: HashMap::default(),
+            was: HashMap::default(),
         };
         let mut raw = Raw::new(schema, forest);
-        let mut hashes: HashMap<String, u32> = HashMap::new();
+        let mut hashes: HashMap<String, u32> = HashMap::default();
         let (all, one) = (page.def("Resources"), page.def("Resource"));
         let of = |def: &Def, name: &str| if let Some(Type::Def(def)) = def.field_named(name).map(|field| field.ty) { def } else { panic!("{name} is something else") };
         loop {
@@ -458,7 +458,7 @@ impl Page {
 
     /// Those `id` is of that `of` says are to come, each after those it's of
     fn after(&self, id: u32, of: &mut dyn FnMut(u32) -> bool) -> Vec<u32> {
-        let (mut out, mut seen, mut stack) = (Vec::new(), HashSet::new(), vec![(id, false)]);
+        let (mut out, mut seen, mut stack) = (Vec::new(), HashSet::default(), vec![(id, false)]);
         while let Some((id, ready)) = stack.pop() {
             if ready {
                 out.push(id);
@@ -480,9 +480,9 @@ impl Page {
         header["released"] = released.into();
         header["layers"] = layers.into_iter().map(|(root, x, y)| json!({ "root": root, "x": x, "y": y, "opacity": 1.0 })).collect();
         let (mut paths, mut paints): (Vec<u32>, Vec<u32>) = Default::default();
-        let mut at: HashMap<(bool, u32), u32> = HashMap::new();
+        let mut at: HashMap<(bool, u32), u32> = HashMap::default();
         let mut had = std::mem::take(&mut self.had);
-        let mut full = HashSet::new();
+        let mut full = HashSet::default();
         let nodes: Vec<Vec<u8>> = nodes
             .into_iter()
             .map(|id| {
@@ -616,7 +616,7 @@ impl Page {
             places.collect::<Vec<u32>>()
         });
         self.first.extend(self.first.len() as u32..self.paths.len() as u32);
-        let (mut now, mut new) = (HashMap::new(), Vec::new());
+        let (mut now, mut new) = (HashMap::default(), Vec::new());
         for id in was.after(was.root, &mut |_| true) {
             if self.nodes.get(&id) == was.nodes.get(&id) {
                 now.insert(id, id);
@@ -658,7 +658,7 @@ impl Page {
         if patterned {
             return None;
         }
-        let (mut now, mut had) = (HashMap::new(), HashMap::new());
+        let (mut now, mut had) = (HashMap::default(), HashMap::default());
         for (id, mut node) in nodes {
             node.refs().for_each(|of| *of = now[of]);
             node.uses(|paint, at| {
@@ -676,7 +676,7 @@ impl Page {
 
     fn edited(&mut self, ids: &[u32], layers: Vec<(u32, f32, f32)>, mut change: impl FnMut(&mut Page, u32, &mut Fields)) -> Vec<u8> {
         // With all they're in
-        let (mut way, mut stack) = (HashSet::new(), ids.to_vec());
+        let (mut way, mut stack) = (HashSet::default(), ids.to_vec());
         while let Some(id) = stack.pop() {
             if way.insert(id) {
                 stack.extend(self.parents.get(&id).into_iter().flatten());
@@ -690,7 +690,7 @@ impl Page {
             let there: HashSet<u32> = order.iter().copied().collect();
             order.extend(self.after(*part, &mut |id| way.contains(&id) && !there.contains(&id)));
         }
-        let (mut again, mut new, mut dropped) = (HashMap::new(), Vec::new(), Vec::new());
+        let (mut again, mut new, mut dropped) = (HashMap::default(), Vec::new(), Vec::new());
         for id in order {
             let mut node = self.value("node", &self.nodes[&id].clone());
             let before: Vec<u32> = node.refs().map(|id| *id).collect();
@@ -739,7 +739,7 @@ impl Page {
                 self.drop(id, &mut released);
             }
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         new.retain(|id| seen.insert(*id));
         self.resident.extend(&new);
         self.frame(1, new, released, layers)

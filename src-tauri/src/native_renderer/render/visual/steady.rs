@@ -270,7 +270,7 @@ fn beside(gaps: &[Timed], passes: &[Timed]) {
 
 /// What the slowest one in 20 of `passes` spent their time in, past what
 /// steps within took, and the longest of each
-fn slowest(began: Instant, passes: &[Timed]) {
+pub(super) fn slowest(began: Instant, passes: &[Timed]) {
     let mut took: Vec<Duration> = passes.iter().map(|pass| pass.took).collect();
     took.sort();
     let slow = took.get(took.len() * 19 / 20).copied().unwrap_or_default();
@@ -284,7 +284,7 @@ fn slowest(began: Instant, passes: &[Timed]) {
 
 /// What `passes` spent their time in, past what steps within took, and the
 /// longest of each
-fn spent(passes: &[Timed]) {
+pub(super) fn spent(passes: &[Timed]) {
     let ms = |took: Duration| took.as_secs_f64() * 1000.0;
     let mut steps: BTreeMap<&str, (Duration, usize, Duration)> = BTreeMap::new();
     for pass in passes {
@@ -657,7 +657,7 @@ fn images_are_copied_as_skia_does() {
             .collect();
         let info = skia_safe::ImageInfo::new((width, height), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
         let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), width as usize * 4).unwrap();
-        let mut img = Img { image: image.with_default_mipmaps().unwrap_or(image), original: (width as u32, height as u32), area: None, opaque: false, stale: false, uploaded: None, known: None };
+        let mut img = Img { image: image.with_default_mipmaps().unwrap_or(image), original: (width as u32, height as u32), area: None, opaque: false, stale: false, uploaded: None, known: None, cell: None };
         let image = img.image.clone();
         uploads.upload(&mut img);
         let ours = img.uploaded.take().expect("copied").wrap(&mut gpu.context).unwrap();
@@ -710,12 +710,12 @@ fn made_smaller_with_its_levels() {
         let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), width as usize * 4).unwrap();
         let image = super::super::upload(&mut gpu.context, image);
         let whole = levels(&mut gpu, &image);
-        let mut img = Img { image, original: (width as u32, height as u32), area: None, opaque: true, stale: false, uploaded: None, known: None };
+        let mut img = Img { image, original: (width as u32, height as u32), area: None, opaque: true, stale: false, uploaded: None, known: None, cell: None };
         for down in [1, 3] {
             // Drawn from meanwhile, which leaves it in another state
             let mut surface = gpu.surface(64, 64, 1).unwrap();
             surface.canvas().draw_image(&img.image, (0, 0), None);
-            img = super::super::halved(&mut gpu, &mut sheet, &img, if down == 1 { 1 } else { 2 }).unwrap();
+            img = super::super::halved(&mut gpu, &mut sheet, &img, if down == 1 { 1 } else { 2 }, false).unwrap();
             assert_eq!((img.image.width(), img.image.height()), ((width >> down).max(1), (height >> down).max(1)));
             assert!(levels(&mut gpu, &img.image) == whole[down..], "{width}x{height} made smaller {down} times hasn't its levels");
             kept.push(img.image.clone());
@@ -796,7 +796,7 @@ fn pngs_copied_by_rows() {
         }
         by_rows
     };
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::native_renderer::fast::HashSet::default();
     let mut count = [0; 2];
     for scene in std::fs::read_dir(super::data().join("scenes")).unwrap() {
         let path = scene.unwrap().path();
@@ -891,7 +891,7 @@ fn pixels_go_once_copied() {
     let held = std::sync::Arc::new(());
     let pixels = skia_safe::Data::new_with_owner(Pixels(vec![200; 640 * 480 * 4], held.clone()));
     let image = skia_safe::images::raster_from_data(&info, pixels, 640 * 4).unwrap();
-    let mut img = Img { image, original: (640, 480), area: None, opaque: false, stale: false, uploaded: None, known: None };
+    let mut img = Img { image, original: (640, 480), area: None, opaque: false, stale: false, uploaded: None, known: None, cell: None };
     uploads.upload(&mut img);
     assert_eq!(std::sync::Arc::strong_count(&held), 1, "the pixels are still held");
     assert_eq!((img.image.width(), img.image.height()), (640, 480));
@@ -919,7 +919,7 @@ fn small_images_share_memory() {
         }
         let pixels = count.to_le_bytes().repeat(64 * 64);
         let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), 64 * 4).unwrap();
-        let mut img = Img { image: image.with_default_mipmaps().unwrap_or(image), original: (64, 64), area: None, opaque: false, stale: false, uploaded: None, known: None };
+        let mut img = Img { image: image.with_default_mipmaps().unwrap_or(image), original: (64, 64), area: None, opaque: false, stale: false, uploaded: None, known: None, cell: None };
         uploads.upload(&mut img);
         kept.push(img.uploaded.take().expect("copied").wrap(&mut gpu.context).unwrap());
     }
@@ -946,7 +946,7 @@ fn images_share_a_buffer() {
     for (width, height) in [(64, 64), (2600, 1900), (300, 200), (1024, 1024), (8, 3000)] {
         let info = skia_safe::ImageInfo::new((width, height), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
         let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&vec![7; (width * height * 4) as usize]), width as usize * 4).unwrap();
-        let mut img = Img { image, original: (width as u32, height as u32), area: None, opaque: false, stale: false, uploaded: None, known: None };
+        let mut img = Img { image, original: (width as u32, height as u32), area: None, opaque: false, stale: false, uploaded: None, known: None, cell: None };
         uploads.upload(&mut img);
         assert!(img.uploaded.is_some(), "{width}x{height} wasn't copied");
     }
@@ -970,7 +970,7 @@ fn threads_share_what_copies() {
                 for () in wait {
                     let info = skia_safe::ImageInfo::new((300, 200), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
                     let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&[7; 300 * 200 * 4]), 300 * 4).unwrap();
-                    let mut img = Img { image, original: (300, 200), area: None, opaque: false, stale: false, uploaded: None, known: None };
+                    let mut img = Img { image, original: (300, 200), area: None, opaque: false, stale: false, uploaded: None, known: None, cell: None };
                     uploads.upload(&mut img);
                     done.send(img.uploaded.is_some()).unwrap();
                 }

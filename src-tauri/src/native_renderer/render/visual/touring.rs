@@ -5,7 +5,7 @@
 //! `LIGMA_NATIVE_CENSUS=1` for what it's for, in a window of 2560x1300 or
 //! `LIGMA_VISUAL_SIZE=3840x2160`
 
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -36,7 +36,7 @@ fn age(at: Instant) -> usize {
 }
 
 impl Painter {
-    pub(in crate::native_renderer::render) fn watch_ages(&self, shown: &std::collections::HashSet<String>) {
+    pub(in crate::native_renderer::render) fn watch_ages(&self, shown: &crate::native_renderer::fast::HashSet<String>) {
         let mut ages = AGES.lock().unwrap();
         let Some(ages) = ages.as_mut() else { return };
         ages.held = Default::default();
@@ -54,7 +54,7 @@ impl Painter {
             ages.held[0][age(*last)] += (tile.tex.width * tile.tex.height * 4) as usize;
         }
         ages.tiles.retain(|key, _| self.tiles.contains_key(key));
-        let mut once = std::collections::HashSet::new();
+        let mut once = crate::native_renderer::fast::HashSet::default();
         for (key, img) in &self.images {
             let last = ages.images.entry(key.clone()).or_insert_with(|| (Instant::now(), 0));
             if shown.contains(key) {
@@ -80,7 +80,7 @@ pub(super) fn both() -> [u64; 2] {
     use windows::core::Interface;
     use windows::Win32::Graphics::Dxgi::*;
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.unwrap();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::native_renderer::fast::HashSet::default();
     let mut out = [0; 2];
     for adapter in (0..).map_while(|at| unsafe { factory.EnumAdapters1(at) }.ok()) {
         let luid = unsafe { adapter.GetDesc1() }.unwrap().AdapterLuid;
@@ -240,7 +240,7 @@ fn touring() {
             let peak = peak.lock().unwrap();
             println!("touring: moving {mean:.0} MB on average, {:.0} at most, at {:.1} s:\n{}", moving.iter().map(|sample| mb(sample.used)).fold(0.0, f64::max), peak.1, peak.2);
             // Biggest by how much of it for how long
-            let mut sums: HashMap<&str, (f64, f64, f64)> = HashMap::new();
+            let mut sums: HashMap<&str, (f64, f64, f64)> = HashMap::default();
             for sample in &moving {
                 for (kind, (bytes, used)) in &sample.kinds {
                     let sum = sums.entry(kind).or_default();

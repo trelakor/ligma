@@ -129,7 +129,7 @@ pub(super) fn reordered<K: Copy + Eq + std::hash::Hash>(old: &[K], new: &[K]) ->
     }
     let end = old[start..].iter().rev().zip(new[start..].iter().rev()).take_while(|(a, b)| a == b).count();
     let (old, middle) = (&old[start..old.len() - end], &new[start..new.len() - end]);
-    let was: std::collections::HashMap<K, usize> = old.iter().enumerate().map(|(index, key)| (*key, index)).collect();
+    let was: crate::native_renderer::fast::HashMap<K, usize> = old.iter().enumerate().map(|(index, key)| (*key, index)).collect();
     // The longest run of them, not beside each other, in the order they were:
     // of each length, the one it ends earliest at, and the one before each
     let mut ends: Vec<(usize, usize)> = Vec::new();

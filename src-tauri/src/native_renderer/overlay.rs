@@ -19,7 +19,7 @@
 //! Each frame's commands are recorded into a picture once, as they come, and
 //! the present thread draws that picture over the scene
 
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -143,7 +143,7 @@ pub struct Decoder {
     /// The image being cropped
     cropped: Option<Cropped>,
     /// Commands and icons seen that aren't drawn yet, logged once each
-    skipped: std::collections::HashSet<String>,
+    skipped: crate::native_renderer::fast::HashSet<String>,
     /// Frames in a row whose commands couldn't be read through, and what was
     /// wrong with the last, so each thing wrong is logged once
     failures: u32,
@@ -183,8 +183,8 @@ impl Decoder {
             names,
             sections: None,
             strokes: Vec::new(),
-            grids: HashMap::new(),
-            images: HashMap::new(),
+            grids: HashMap::default(),
+            images: HashMap::default(),
             guides: Vec::new(),
             place: Place::default(),
             cropped: None,
@@ -1374,7 +1374,7 @@ pub fn add_font(family: &str, bytes: &[u8]) -> Result<(), String> {
     }
     let bytes = if bytes.starts_with(b"wOF2") { wuff::decompress_woff2(bytes).map_err(|error| format!("{error:?}"))? } else { bytes.to_vec() };
     let typeface = FontMgr::new().new_from_data(skia_safe::Data::new_copy(&bytes), None).ok_or("not a font")?;
-    FONTS.lock().unwrap().insert(family.to_string(), Faces { file, base: typeface, by_weight: HashMap::new() });
+    FONTS.lock().unwrap().insert(family.to_string(), Faces { file, base: typeface, by_weight: HashMap::default() });
     Ok(())
 }
 

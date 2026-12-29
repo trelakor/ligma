@@ -13,6 +13,7 @@ mod calls;
 mod checks;
 mod close;
 mod cpu;
+mod crowd;
 mod dragging;
 mod driver;
 mod fallback;
@@ -51,7 +52,8 @@ pub use cpu::{LAYERS_LISTED, MEMORY_LOOKED};
 pub use memory::{allocated, made};
 pub(super) use stage::Rest;
 
-use std::collections::{BTreeMap, HashMap};
+use crate::native_renderer::fast::HashMap;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -175,7 +177,7 @@ fn open_split<R>(name: &str, vello: bool, split: Option<u32>, test: impl FnOnce(
     let had = slot.take().filter(|had| had.name == name && had.vello == vello && had.split == split);
     let mut had = had.unwrap_or_else(|| {
         let fixture = Fixture::open(&data().join(format!("{name}.zip")));
-        Open { name: name.to_string(), vello, split, stage: Stage::open(&fixture, vello, split), fixture, tabs: 0, fresh: HashMap::new() }
+        Open { name: name.to_string(), vello, split, stage: Stage::open(&fixture, vello, split), fixture, tabs: 0, fresh: HashMap::default() }
     });
     let out = test(&mut had);
     let missing = std::mem::take(&mut *had.stage.images.missing.lock().unwrap());

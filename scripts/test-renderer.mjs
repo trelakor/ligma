@@ -21,6 +21,8 @@
 //                                             the GPU while busy scenes are drawn
 //   npm run test:renderer -- --steady photos  how even frames are as the view
 //                                             moves, as a file opens and after
+//   npm run test:renderer -- --crowd          how long thousands of small photos
+//                                             take to draw, and what memory
 //   npm run test:renderer -- --speed          how long the GPU takes over
 //                                             some, against the last time
 //   npm run test:renderer -- --jobs 5         at once, 3 to 6 by the processor
@@ -51,6 +53,7 @@ const checks = flag("--checks");
 const speed = flag("--speed");
 const waits = flag("--waits");
 const steady = flag("--steady");
+const crowd = flag("--crowd");
 const programs = flag("--programs");
 const build = !flag("--no-build");
 const onlyBuild = flag("--no-run");
@@ -163,8 +166,8 @@ if (programs) {
   process.exit((await run("packs", {})) ? 0 : 1);
 }
 
-if (waits || steady) {
-  const { status } = spawnSync(exe, [`${PREFIX}${waits ? "speed::waits" : "steady::steady"}`, "--exact", "--ignored", "--nocapture", "--test-threads=1"], { env: { ...env, LIGMA_VISUAL_SPEED: args.join(" ") }, stdio: "inherit" });
+if (waits || steady || crowd) {
+  const { status } = spawnSync(exe, [`${PREFIX}${waits ? "speed::waits" : steady ? "steady::steady" : "crowd::crowd"}`, "--exact", "--ignored", "--nocapture", "--test-threads=1"], { env: { ...env, LIGMA_VISUAL_SPEED: args.join(" ") }, stdio: "inherit" });
   process.exit(status ?? 1);
 }
 

@@ -38,7 +38,7 @@ mod encoding;
 mod estimate;
 mod glyph;
 mod glyph_cache;
-mod image_cache;
+pub mod image_cache;
 mod lately;
 mod mask;
 pub mod math;

@@ -377,7 +377,7 @@ fn held_by(from: Instant, to: Instant, passes: &[Timed], stamps: &[(Instant, Ins
 #[test]
 #[ignore = "only says how long things take"]
 fn zoomed() {
-    FETCHES.store(super::super::super::run::FETCHES, Ordering::Relaxed);
+    FETCHES.store(super::super::FETCHES_LEAST, Ordering::Relaxed);
     PACE.store(std::env::var("LIGMA_VISUAL_PACE").ok().and_then(|pace| pace.parse().ok()).unwrap_or(0), Ordering::Relaxed);
     let bodies = recorded();
     let first = header(&bodies[0].1);

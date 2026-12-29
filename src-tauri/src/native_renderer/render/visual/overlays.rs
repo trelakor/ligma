@@ -2,7 +2,7 @@
 //! as it sent it while each was brought up (scripts/feel/states.py), drawn on
 //! gray with no GPU
 
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::sync::OnceLock;
 
 use super::super::super::overlay::{self, Decoder};
@@ -18,7 +18,7 @@ fn drawn() -> &'static HashMap<String, Result<Picture, String>> {
         // Figma's own is Inter too, whose signs and narrow spaces its labels
         // have, which the site's goes without
         overlay::add_font("Inter", &std::fs::read(data().join("inter.ttf")).unwrap()).unwrap();
-        let mut states = HashMap::new();
+        let mut states = HashMap::default();
         for name in recorded("overlays") {
             states.extend(play(&Fixture::open(&data().join(format!("overlays/{name}.zip")))));
         }
@@ -31,7 +31,7 @@ fn play(fixture: &Fixture) -> HashMap<String, Result<Picture, String>> {
     let mut decoder = Decoder::new().expect("a schema with the overlay's commands");
     let mut read = 0;
     let mut last = None;
-    let mut states = HashMap::new();
+    let mut states = HashMap::default();
     for (name, upto) in steps {
         let mut wrong = Vec::new();
         for index in read..upto {

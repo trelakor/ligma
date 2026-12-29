@@ -509,7 +509,7 @@ fn pages() -> Pages {
 /// Who holds what isn't of a heap, by the places it's from, with what of it
 /// is for the GPU to read
 fn say_pages(when: &str, held: &Pages, known: &mut IdMap<usize, Vec<(String, String)>>) {
-    let mut by: std::collections::HashMap<String, (usize, usize)> = Default::default();
+    let mut by: crate::native_renderer::fast::HashMap<String, (usize, usize)> = Default::default();
     let mut all = [0; 2];
     for &(size, place, combined) in held {
         all[combined as usize] += size;
@@ -807,7 +807,7 @@ pub(super) fn kinds(recording: usize) -> String {
 /// what Windows holds for it out of sight, as for what's on the GPU
 pub(super) fn say_regions(when: &str) {
     use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, PAGE_GUARD, PAGE_WRITECOMBINE};
-    let mut heaps = std::collections::HashSet::new();
+    let mut heaps = crate::native_renderer::fast::HashSet::default();
     let mut all = [std::ptr::null_mut(); 256];
     let count = unsafe { GetProcessHeaps(256, all.as_mut_ptr()) } as usize;
     let info_of = |at: usize| {
@@ -1007,7 +1007,7 @@ fn holes() -> [Vec<(usize, i64, i64)>; 2] {
 /// The places `held` are from, by the steps of ours that led there, or by
 /// what else asked for it
 fn who(held: &[(usize, i64, i64)], known: &mut IdMap<usize, Vec<(String, String)>>) -> Vec<(i64, i64, String)> {
-    let mut by: std::collections::HashMap<String, (i64, i64)> = Default::default();
+    let mut by: crate::native_renderer::fast::HashMap<String, (i64, i64)> = Default::default();
     for &(place, bytes, count) in held.iter().filter(|(_, bytes, _)| *bytes != 0) {
         let mut ours = Vec::new();
         let mut first = String::new();
@@ -1049,7 +1049,7 @@ fn say_gone(began: Instant) {
     const HELD: Duration = Duration::from_secs(3);
     let gone = super::super::super::gpu_census::GONE.lock().unwrap().take().unwrap_or_default();
     let by = |some: &[(Instant, u64, String, (u64, u32))]| {
-        let mut by: std::collections::HashMap<&str, (u64, usize, u64)> = Default::default();
+        let mut by: crate::native_renderer::fast::HashMap<&str, (u64, usize, u64)> = Default::default();
         for (_, bytes, what, _) in some {
             let sum = by.entry(what).or_default();
             *sum = (sum.0 + bytes, sum.1 + 1, sum.2.max(*bytes));
@@ -1094,7 +1094,7 @@ fn heap() {
     let at = |index: usize| parts[index].parse::<f64>().unwrap();
     let look = Look::new(at(1), at(2), at(3), (1920, 1080));
     let counting = std::env::var_os("LIGMA_VISUAL_WHO").is_some();
-    FETCHES.store(super::super::super::run::FETCHES, Ordering::Relaxed);
+    FETCHES.store(super::super::FETCHES_LEAST, Ordering::Relaxed);
     PACE.store(std::env::var("LIGMA_VISUAL_PACE").ok().and_then(|pace| pace.parse().ok()).unwrap_or(0), Ordering::Relaxed);
     let asleep = std::env::var("LIGMA_VISUAL_ASLEEP").ok().and_then(|seconds| seconds.parse().ok()).unwrap_or(6);
     let mut seen = Vec::new();
@@ -1643,7 +1643,7 @@ fn starting() {
     uploads.start(&gpu.device);
     let info = skia_safe::ImageInfo::new((256, 256), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
     let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&vec![9; 256 * 1024]), 1024).unwrap();
-    let mut img = super::super::Img { image, original: (256, 256), area: None, opaque: false, stale: false, uploaded: None, known: None };
+    let mut img = super::super::Img { image, original: (256, 256), area: None, opaque: false, stale: false, uploaded: None, known: None, cell: None };
     uploads.upload(&mut img);
     std::thread::sleep(Duration::from_millis(300));
     say_regions("copying images");

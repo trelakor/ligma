@@ -4,7 +4,7 @@
 //! system. On a thread of its own, so it goes on while the render thread's
 //! held up, which is when it's wanted most
 
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
@@ -337,7 +337,7 @@ struct Monitor {
 
 impl Monitor {
     fn new() -> Self {
-        Monitor { pdh: Pdh::new(), buffer: Vec::new(), system: None, processes: HashMap::new(), threads: HashMap::new(), at: Instant::now(), power: power() }
+        Monitor { pdh: Pdh::new(), buffer: Vec::new(), system: None, processes: HashMap::default(), threads: HashMap::default(), at: Instant::now(), power: power() }
     }
 
     fn tick(&mut self) {
@@ -366,7 +366,7 @@ impl Monitor {
         ours.extend(pages(&all));
         let gpu = self.pdh.as_ref().map(Pdh::sample).unwrap_or_default();
         let mut rows: Vec<Row> = Vec::new();
-        let mut seen = HashMap::new();
+        let mut seen = HashMap::default();
         for process in all.iter().filter(|process| ours.contains(&process.pid)) {
             let pid = process.pid;
             let was = self.processes.remove(&pid);
@@ -419,7 +419,7 @@ impl Monitor {
         // Ligma's busiest threads, those of a name together, as encoding
         // and fetching run on several
         let mut named: Vec<(String, f64, u32, usize)> = Vec::new();
-        let mut seen = HashMap::new();
+        let mut seen = HashMap::default();
         if let Some(process) = all.iter().find(|process| process.pid == me) {
             for &(tid, cpu, switches) in &process.threads {
                 let (name, was) = match self.threads.remove(&tid) {

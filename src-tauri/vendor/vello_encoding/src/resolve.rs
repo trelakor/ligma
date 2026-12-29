@@ -184,7 +184,18 @@ impl Resolver {
 
     /// Ligma: the image atlas back to its first size, its images gone
     pub fn trim(&mut self) {
-        self.image_cache = ImageCache::new();
+        self.image_cache.trim();
+    }
+
+    /// Ligma: the image of blob `id` isn't what it was, so it's copied into
+    /// the atlas again
+    pub fn forget_image(&mut self, id: u64) {
+        self.image_cache.forget(id);
+    }
+
+    /// Ligma: nor is any image in it
+    pub fn forget_images(&mut self) {
+        self.image_cache.clear();
     }
 
     /// Resolves late bound resources and packs an encoding. Returns the packed

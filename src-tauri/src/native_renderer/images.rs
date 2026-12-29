@@ -2,7 +2,7 @@
 //! counted as they come and go: that's looked at each pass, and a big file
 //! has thousands
 
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::ops::Deref;
 
 use super::draw::{Img, EFFECT};
@@ -142,7 +142,7 @@ mod tests {
         let img = |side: i32| {
             let info = skia_safe::ImageInfo::new((side, side), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
             let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&vec![0; (side * side * 4) as usize]), side as usize * 4).unwrap();
-            Img { image, original: (side as u32, side as u32), area: None, opaque: false, stale: false, uploaded: None, known: None }
+            Img { image, original: (side as u32, side as u32), area: None, opaque: false, stale: false, uploaded: None, known: None, cell: None }
         };
         let kinds: Vec<Img> = (1..6).map(|k| img(k * 16)).collect();
         let mut images = Images::default();
@@ -158,7 +158,7 @@ mod tests {
                 11..15 => images.change(&key, |img| *img = kind),
                 _ => images.retain(|other, _| *other < key),
             }
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = crate::native_renderer::fast::HashSet::default();
             let all: usize = images.iter().filter(|(key, img)| !key.starts_with(EFFECT) || seen.insert(img.id())).map(|(_, img)| img.bytes()).sum();
             assert_eq!(images.bytes(), all);
         }

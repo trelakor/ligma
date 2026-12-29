@@ -2,7 +2,7 @@
 //! draws something over itself, as sections' titles, or that are recorded
 //! with another shader than it runs, have no picture of its
 
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 
 use super::picture::Picture;
 use super::{data, no_further, open, open_split, Look, Open};

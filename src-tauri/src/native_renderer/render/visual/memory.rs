@@ -2,7 +2,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -1828,7 +1828,7 @@ fn images_coming(each: impl FnOnce(&mut super::Stage, Look, Vec<(Instant, f32)>)
         let drawn = || {
             let levels = LEVELS_DRAWN.lock().unwrap();
             let levels = levels.as_ref().unwrap();
-            (levels.len(), levels.iter().map(|(_, px)| px.to_bits()).filter(|px| f32::from_bits(*px) < look.scale as f32).collect::<std::collections::HashSet<_>>().len())
+            (levels.len(), levels.iter().map(|(_, px)| px.to_bits()).filter(|px| f32::from_bits(*px) < look.scale as f32).collect::<crate::native_renderer::fast::HashSet<_>>().len())
         };
         // After another file, all of whose levels are drawn
         open.start(look).still();
@@ -2642,13 +2642,13 @@ fn halved_share_memory() {
     let info = skia_safe::ImageInfo::new((256, 256), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
     let pixels: Vec<u8> = (0..256 * 256u32).flat_map(|at| [(at % 256) as u8, (at / 256) as u8, 128, 255]).collect();
     let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), 256 * 4).unwrap();
-    let big = super::super::super::draw::Img { image: super::super::upload(&mut gpu.context, image), original: (256, 256), area: None, opaque: false, stale: false, uploaded: None, known: None };
+    let big = super::super::super::draw::Img { image: super::super::upload(&mut gpu.context, image), original: (256, 256), area: None, opaque: false, stale: false, uploaded: None, known: None, cell: None };
     let (mut kept, mut before) = (Vec::new(), 0);
     // The first few have what's made once made
     for pass in 0..41 {
         let mut sheet = None;
         for _ in 0..10 {
-            kept.push(super::super::halved(&mut gpu, &mut sheet, &big, 3).unwrap().image);
+            kept.push(super::super::halved(&mut gpu, &mut sheet, &big, 3, false).unwrap().image);
         }
         drop(sheet);
         let _ = gpu.context.flush_submit_and_sync_cpu();
@@ -2853,7 +2853,7 @@ fn paths_held_once() {
         let fixture = Fixture::open(&data().join(format!("scenes/{name}.zip")));
         let [most_held, most] = [most_held, most].map(|most| (fixture.frames[0].len() as f64 * most) as isize);
         let frame = Frame::parse(fixture.frames[0].clone()).unwrap();
-        let (images, paths) = (HashMap::new(), Paths::default());
+        let (images, paths) = (HashMap::default(), Paths::default());
         let before = HEAP.get();
         let mut tree = Tree::new(Schema::current());
         tree.apply(&frame).unwrap();

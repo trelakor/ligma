@@ -10,7 +10,7 @@
 //! `Drawer` draws a node and what's under it
 
 use std::sync::{Mutex, RwLock};
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -635,7 +635,7 @@ pub struct TreeUnit {
 /// see `Made`, with what it's made of them so far
 struct Regrouping<'a> {
     last: &'a IdMap<u64, usize>,
-    broken: std::collections::HashSet<usize>,
+    broken: crate::native_renderer::fast::HashSet<usize>,
     made: Made,
     subtrees: IdMap<u64, Subtree>,
     /// How many nodes so far were hot or given an owner, and the keys
@@ -1091,7 +1091,7 @@ pub struct Tree {
     /// Since then, the keys the parts of those whose nodes frames let go
     /// of would have as units, taken before the nodes went: a unit with
     /// one of them draws what was drawn there before
-    resplit: Mutex<std::collections::HashSet<u64>>,
+    resplit: Mutex<crate::native_renderer::fast::HashSet<u64>>,
 }
 
 /// How many ids at the end of them nodes made here take in turn, which
@@ -1127,7 +1127,7 @@ impl Tree {
             patterns: Mutex::default(),
             rings: Mutex::default(),
             octaves: Vec::new(),
-            seeded: HashMap::new(),
+            seeded: HashMap::default(),
             hot: IdMap::default(),
             hot_places: Mutex::default(),
             last_units: Mutex::default(),
@@ -1528,7 +1528,7 @@ impl Tree {
         let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
         let mut points = 0;
         let mut stack = vec![id];
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = crate::native_renderer::fast::HashSet::default();
         while let Some(id) = stack.pop() {
             if !seen.insert(id) {
                 continue;
@@ -1812,7 +1812,7 @@ impl Tree {
     }
 
     /// The keys of all images its nodes draw
-    pub fn images(&self) -> std::collections::HashSet<String> {
+    pub fn images(&self) -> crate::native_renderer::fast::HashSet<String> {
         let geometries = self.forest.nodes.values().flat_map(|node| node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries));
         geometries.flat_map(|geometry| &geometry.paints).filter_map(|paint| image_key(paint)).collect()
     }
@@ -4097,7 +4097,11 @@ impl<'a> Drawer<'a> {
         // least, and one asked for within 5% before isn't asked for again
         let fitted = self.fitted.filter(|_| self.lens.is_none());
         let asks = if fitted.is_some() { EFFECT_TEXELS / 1.25 * 1.06 } else { 1.42 };
-        let Some(mut img) = self.images.get(&key) else {
+        // One in a sheet comes in a texture of its own, as if it's yet to
+        let Some(mut img) = self.images.get(&key).filter(|img| img.cell.is_none() || {
+            super::sheets::wants_alone(&key);
+            false
+        }) else {
             let asks = (image_width(paint, w, h) * node_scale * self.px * asks) as f64;
             match self.missing_images.iter_mut().find(|(missing, _)| *missing == key) {
                 Some((_, wide)) => *wide = wide.max(asks),
@@ -5253,7 +5257,7 @@ mod tests {
             with(&|node| node.ext = Some(Box::new(NodeExt { spatial_transform: vec![1.0; 12], ..NodeExt::default() }))),
         ]);
         assert_eq!(WRITTEN.get(), 0, "bytes written out as text");
-        let all: std::collections::HashSet<_> = hashes.iter().map(|(all, _)| all).collect();
+        let all: crate::native_renderer::fast::HashSet<_> = hashes.iter().map(|(all, _)| all).collect();
         assert_eq!(all.len(), hashes.len(), "some hash the same");
     }
 

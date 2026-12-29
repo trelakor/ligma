@@ -1,6 +1,6 @@
 //! That what D3D12 finds wrong fails tests, with `--checks`
 
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -118,7 +118,7 @@ fn both_ways(tree: &Tree, paint: &rt::Paint, scale: f32) -> [Picture; 2] {
 
 /// 360 pixels each way of what `draw` does, at `scale` pixels a unit
 fn drawn(tree: &Tree, scale: f32, draw: impl FnOnce(&mut Drawer)) -> Picture {
-    let (images, kit) = (HashMap::new(), Kit::new());
+    let (images, kit) = (HashMap::default(), Kit::new());
     let mut surface = skia_safe::surfaces::raster_n32_premul((360, 360)).unwrap();
     let canvas = surface.canvas();
     canvas.scale((scale, scale));
@@ -240,9 +240,9 @@ fn images_let_go_of_under_way() {
     let smaller = |gpu: &mut Gpu, side: i32| {
         let info = skia_safe::ImageInfo::new((side * 4, side * 4), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
         let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&vec![255; (side * side * 64) as usize]), side as usize * 16).unwrap();
-        let big = Img { image: super::super::upload(&mut gpu.context, image), original: (side as u32 * 4, side as u32 * 4), area: None, opaque: false, stale: false, uploaded: None, known: None };
+        let big = Img { image: super::super::upload(&mut gpu.context, image), original: (side as u32 * 4, side as u32 * 4), area: None, opaque: false, stale: false, uploaded: None, known: None, cell: None };
         let mut sheet = None;
-        let small = super::super::halved(gpu, &mut sheet, &big, 2).unwrap();
+        let small = super::super::halved(gpu, &mut sheet, &big, 2, false).unwrap();
         // Held for being made till the GPU has, which isn't what's checked
         let _ = gpu.context.flush_submit_and_sync_cpu();
         gpu.smaller.tidy(u64::MAX);
@@ -257,9 +257,9 @@ fn images_let_go_of_under_way() {
         let mut scene = vello::Scene::new();
         let mut pictures = Vec::new();
         for (key, img) in &images {
-            let picture = vello.picture(key, img, 0).expect("a picture");
+            let picture = vello.picture(&key.as_str().into(), img, 0).expect("a picture");
             scene.draw_image(&vello::peniko::ImageBrush::new(picture), vello::kurbo::Affine::IDENTITY);
-            pictures.push((key.clone(), 0));
+            pictures.push((key.as_str().into(), 0));
         }
         if had {
             vello.render(&gpu.device, &gpu.queue, &scene, 256, 256, 0, &pictures, &Plan::new(), Kept::NOT).unwrap();
@@ -333,7 +333,7 @@ fn vello_let_go_of_under_way() {
         let mut vello = vello_of(&mut gpu);
         let info = skia_safe::ImageInfo::new((64, 64), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
         let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&[255; 64 * 64 * 4]), 64 * 4).unwrap();
-        let img = Img { image: super::super::upload(&mut gpu.context, image), original: (64, 64), area: None, opaque: false, stale: false, uploaded: None, known: None };
+        let img = Img { image: super::super::upload(&mut gpu.context, image), original: (64, 64), area: None, opaque: false, stale: false, uploaded: None, known: None, cell: None };
         let _ = gpu.context.flush_submit_and_sync_cpu();
         let mut scene = vello::Scene::new();
         if lost {
@@ -341,7 +341,7 @@ fn vello_let_go_of_under_way() {
             vello.render(&gpu.device, &gpu.queue, &scene, 256, 256, 0, &[], &Plan::new(), Kept::NOT).unwrap();
             let _ = gpu.context.flush_submit_and_sync_cpu();
         }
-        scene.draw_image(&vello::peniko::ImageBrush::new(vello.picture("one", &img, 0).unwrap()), vello::kurbo::Affine::IDENTITY);
+        scene.draw_image(&vello::peniko::ImageBrush::new(vello.picture(&"one".into(), &img, 0).unwrap()), vello::kurbo::Affine::IDENTITY);
         let behind = Behind::hold(&gpu);
         if lost {
             vello.lose();

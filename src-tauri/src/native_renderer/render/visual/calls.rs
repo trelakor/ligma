@@ -4,7 +4,8 @@
 //! as in `speed::waits`, or the public scene in `LIGMA_VISUAL_SPEED`, run with
 //! `calls::calls --exact --ignored --nocapture`
 
-use std::collections::{BTreeMap, HashMap};
+use crate::native_renderer::fast::HashMap;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -307,7 +308,7 @@ impl Calls {
         for ((thread, name), made) in &self.found.calls {
             threads.entry(thread).or_default().push((name, *made));
         }
-        let mut names = HashMap::new();
+        let mut names = HashMap::default();
         for (thread, mut calls) in threads {
             let all: Duration = calls.iter().map(|(_, made)| made.took).sum();
             println!("  {thread}: {:.3} ms a frame in them", all.as_secs_f64() * 1000.0 / frames);

@@ -3,7 +3,7 @@
 //! pages of a file switched between before they've loaded
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use crate::native_renderer::fast::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use super::super::super::rt::Value;
 use super::super::{SLICE_IN_TEST, VELLO_PACE};
 use super::editing::{boxed, path_of, set_geometry};
 use super::memory::gpu_used;
-use super::page::{Fields, Page};
+use super::page::{record, Fields, Page};
 use super::shuffled::Random;
 use super::stage::{Fixture, Look, Stage, DECODED, DRAWN_FROM, PACE};
 use super::{check, data, fail, Allow, Set};
@@ -40,9 +40,11 @@ pub(super) struct Cards {
     /// A node with a photo in it, and a paint of one color
     layer: u32,
     pub solid: u32,
-    photos: Vec<u32>,
+    pub photos: Vec<u32>,
     /// A path of the card's outline, and of the photo's within it
     pub outlines: [u32; 2],
+    /// Whether photos are as big as where they're shown, not cropped by it
+    pub whole: bool,
 }
 
 impl Cards {
@@ -61,7 +63,7 @@ impl Cards {
             })
         });
         let solid = *page.solid().iter().min().expect("a color");
-        Cards { fixture, hashes, page, layer, solid, photos, outlines }
+        Cards { fixture, hashes, page, layer, solid, photos, outlines, whole: false }
     }
 
     fn fill(&mut self, outline: usize, paint: u32, at: f32) -> u32 {
@@ -69,6 +71,9 @@ impl Cards {
         set_geometry(&mut node, "pathIndex", Value::Uint(self.outlines[outline]));
         set_geometry(&mut node, "paintIndices", Value::Array(vec![Value::Uint(paint)]));
         node.put((at, at));
+        if self.whole {
+            node.set("paintSize", record([("x", CARD - at * 2.0), ("y", CARD - at * 2.0)]));
+        }
         self.page.put(node)
     }
 
@@ -81,19 +86,24 @@ impl Cards {
     /// `count` cards in a group, the first in row `row`, with photos numbered
     /// from `number`
     pub(super) fn group(&mut self, count: usize, row: usize, color: [f32; 3], number: usize) -> u32 {
+        let cards = self.cards(count, row, color, number, ACROSS).into_iter().map(Value::Uint).collect();
+        self.page.add("GROUP", vec![("childIndices", Value::Array(cards))])
+    }
+
+    /// As many cards on their own, so many `across`
+    pub(super) fn cards(&mut self, count: usize, row: usize, color: [f32; 3], number: usize, across: usize) -> Vec<u32> {
         let paint = self.page.paint(self.solid, color);
-        let cards: Vec<Value> = (0..count)
+        (0..count)
             .map(|index| {
                 let photo = self.photo(number + index);
                 let fills = [self.fill(0, paint, 0.0), self.fill(1, photo, 8.0)];
                 let within = self.page.add("GROUP", vec![("childIndices", Value::Array(fills.map(Value::Uint).into()))]);
-                let (x, y) = ((index % ACROSS) as f32 * APART, (row + index / ACROSS) as f32 * APART);
+                let (x, y) = ((index % across) as f32 * APART, (row + index / across) as f32 * APART);
                 let mut at = Fields::default();
                 at.put((x, y));
-                Value::Uint(self.page.add("STATIC_TRANSFORM_BINDING", vec![("childIndex", Value::Uint(within)), ("transform", at.get("transform").unwrap().clone())]))
+                self.page.add("STATIC_TRANSFORM_BINDING", vec![("childIndex", Value::Uint(within)), ("transform", at.get("transform").unwrap().clone())])
             })
-            .collect();
-        self.page.add("GROUP", vec![("childIndices", Value::Array(cards))])
+            .collect()
     }
 
     /// The page with these groups on it
@@ -213,7 +223,7 @@ fn photos_pasted_and_swapped_while_panning() {
             late += usize::from(seq >= paste && green + blue == 0 || seq >= swap && blue == 0);
             false
         });
-        let mut whole: HashMap<u64, Vec<(u64, usize)>> = HashMap::new();
+        let mut whole: HashMap<u64, Vec<(u64, usize)>> = HashMap::default();
         WHOLE_BY.lock().unwrap().take().unwrap_or_default().into_iter().for_each(|(seq, by, tiles)| whole.entry(seq).or_default().push((by, tiles)));
         let of = |(seq, at): &(u64, usize)| whole.get(seq).and_then(|by| by.get(*at)).copied();
         // Whatever photos come meanwhile, which the others waited for
@@ -290,7 +300,7 @@ fn photos_shown_stay_as_others_come() {
                 stage.send(&edit, |header| near.put(header));
             }
         };
-        let (mut frames, mut shown_with, mut had, mut back, mut last) = (0, HashSet::new(), HashSet::new(), Vec::new(), None);
+        let (mut frames, mut shown_with, mut had, mut back, mut last) = (0, HashSet::default(), HashSet::default(), Vec::new(), None);
         stage.watch(act, |shown| {
             let Some((seq, view, picture)) = shown else { return false };
             frames += 1;

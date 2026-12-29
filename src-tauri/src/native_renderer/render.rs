@@ -15,7 +15,7 @@
 //! and new ones are drawn, much as Figma does. Changes and images that come
 //! in redraw only the tiles they touch
 
-use std::collections::HashMap;
+use crate::native_renderer::fast::{HashMap, Name};
 use std::hash::{Hash, Hasher};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -272,9 +272,11 @@ pub struct Request {
 /// to ask waits till it is, as another tab's may not have it
 #[derive(Default)]
 pub struct Requests {
-    queue: std::sync::Mutex<Vec<Request>>,
+    queue: std::sync::Mutex<Queue>,
     /// Image fills being fetched
-    fetching: std::sync::Mutex<std::collections::HashSet<String>>,
+    fetching: std::sync::Mutex<crate::native_renderer::fast::HashSet<String>>,
+    /// About how many bytes one downloaded has, by the last few
+    bytes: std::sync::atomic::AtomicUsize,
     /// Those fetched that the render thread's yet to take in, each one's
     /// size, and what it's as big as
     came: std::sync::Mutex<HashMap<String, ((u32, u32), u32)>>,
@@ -291,6 +293,37 @@ pub struct Requests {
     /// What copies what's had to the GPU
     pub uploads: Arc<super::uploads::Uploads>,
 }
+
+/// What's waiting in `Requests`, which can be tens of thousands
+#[derive(Default)]
+struct Queue {
+    waiting: Vec<Request>,
+    /// Their keys
+    keys: crate::native_renderer::fast::HashSet<String>,
+    /// Of those, the ones whose addresses are looked up already, see `Requests::ahead`
+    looked_up: crate::native_renderer::fast::HashSet<String>,
+}
+
+impl std::ops::Deref for Queue {
+    type Target = Vec<Request>;
+
+    fn deref(&self) -> &Vec<Request> {
+        &self.waiting
+    }
+}
+
+/// Images read from the page at once, at least and at most. Each waits 0.2 s
+/// for the first of it to come, so with 12 half the time went by with nothing
+/// coming, and with thousands of small ones that's nearly all the time they
+/// take, so as many are as come to about `FETCHING_BYTES`
+pub const FETCHES_LEAST: usize = 24;
+pub const FETCHES_MOST: usize = 96;
+const FETCHING_BYTES: usize = 24 << 20;
+
+/// With this many waiting, their addresses are looked up ahead, and as many
+/// at a time
+const MANY_WAITING: usize = 32;
+const LOOKED_UP: usize = 400;
 
 /// None more are fetched till it's dropped, see `Requests::hold`
 pub struct Hold(Arc<Requests>);
@@ -315,7 +348,7 @@ impl Requests {
     pub fn hold(self: &Arc<Self>, frame: &Frame) -> Option<Hold> {
         let queue = self.queue.lock().unwrap();
         // Each image waited for is drawn by a node at least
-        let left = frame.header.mode == 0 || frame.header.released.len() >= PAGE_LEFT.max(queue.len() / 2);
+        let left = frame.header.mode == 0 || frame.header.released.len() >= PAGE_LEFT.max(queue.waiting.len() / 2);
         left.then(|| {
             self.holds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Hold(self.clone())
@@ -330,14 +363,17 @@ impl Requests {
         if self.came.lock().unwrap().get(&request.key).is_some_and(|&(original, fits)| super::run::fitted(original, request.width) == fits) {
             return;
         }
-        match queue.iter_mut().find(|queued| queued.key == request.key) {
-            Some(queued) => {
+        if queue.keys.contains(&request.key) {
+            let queued = queue.waiting.iter_mut().find(|queued| queued.key == request.key);
+            if let Some(queued) = queued {
                 queued.width = request.width;
                 if rank(request.at, view) < rank(queued.at, view) {
                     queued.at = request.at;
                 }
             }
-            None => queue.push(request),
+        } else {
+            queue.keys.insert(request.key.clone());
+            queue.waiting.push(request);
         }
         self.added.notify_one();
     }
@@ -349,11 +385,12 @@ impl Requests {
     /// The page there is to ask is `tab`'s from now on
     pub fn ask_of(&self, tab: Option<&str>) {
         // Locked so it's not missed between a look and a wait for it
-        let _queue = self.queue.lock().unwrap();
+        let mut queue = self.queue.lock().unwrap();
         let tab = tab.unwrap_or_default();
         let mut here = self.here.lock().unwrap();
         if here.as_deref() != Some(tab) {
             *here = Some(tab.into());
+            queue.looked_up.clear();
             self.added.notify_all();
         }
     }
@@ -376,44 +413,107 @@ impl Requests {
     pub fn take(&self, timeout: Duration) -> Option<Request> {
         let view = *self.view.lock().unwrap();
         let mut queue = self.queue.lock().unwrap();
-        let free = |queue: &Vec<Request>| {
-            if self.holds.load(std::sync::atomic::Ordering::Relaxed) > 0 {
-                return Vec::new();
-            }
-            let fetching = self.fetching.lock().unwrap();
-            (0..queue.len()).filter(|&i| !fetching.contains(&queue[i].key) && self.is_here(queue[i].tab.as_deref())).collect::<Vec<usize>>()
-        };
-        if free(&queue).is_empty() && !self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
-            queue = self.added.wait_timeout(queue, timeout).unwrap().0;
-        }
         // In steps of a tenth of the view, so of those about as near, the
         // widest
         let key = |request: &Request| ((rank(request.at, view) * 10.0).floor() as i64, std::cmp::Reverse(request.width.max(0.0) as i64));
-        let first = free(&queue).into_iter().min_by_key(|&i| (key(&queue[i]), i))?;
-        let request = queue.remove(first);
+        let first = |queue: &Queue| {
+            if self.holds.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                return None;
+            }
+            let fetching = self.fetching.lock().unwrap();
+            if fetching.len() >= self.at_once() {
+                return None;
+            }
+            let mut first = None;
+            for (i, request) in queue.waiting.iter().enumerate() {
+                let key = key(request);
+                // Looked up only where it'd be the first, as it's few of
+                // thousands that are
+                if first.is_none_or(|(before, _)| key < before) && !fetching.contains(&request.key) && self.is_here(request.tab.as_deref()) {
+                    first = Some((key, i));
+                }
+            }
+            first.map(|(_, i)| i)
+        };
+        let mut found = first(&queue);
+        if found.is_none() && !self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            queue = self.added.wait_timeout(queue, timeout).unwrap().0;
+            found = first(&queue);
+        }
+        let request = queue.waiting.remove(found?);
+        queue.keys.remove(&request.key);
+        queue.looked_up.remove(&request.key);
         self.fetching.lock().unwrap().insert(request.key.clone());
+        // One's told of each that's added, and more than one may be free to
+        // take what's left
+        if !queue.waiting.is_empty() {
+            self.added.notify_one();
+        }
         Some(request)
+    }
+
+    /// How many are fetched at once
+    fn at_once(&self) -> usize {
+        match self.bytes.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => FETCHES_LEAST,
+            bytes => (FETCHING_BYTES / bytes).clamp(FETCHES_LEAST, FETCHES_MOST),
+        }
+    }
+
+    /// One's been downloaded, of `bytes`
+    pub fn downloaded(&self, bytes: usize) {
+        let before = self.bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let now = if before == 0 { bytes } else { (before * 7 + bytes) / 8 };
+        self.bytes.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// With many waiting, those fetched next whose addresses aren't looked up
+    /// yet, once few that are are left
+    pub fn ahead(&self) -> Vec<String> {
+        let view = *self.view.lock().unwrap();
+        let mut queue = self.queue.lock().unwrap();
+        let Queue { waiting, looked_up, .. } = &mut *queue;
+        if waiting.len() < MANY_WAITING || looked_up.len() > LOOKED_UP / 2 {
+            return Vec::new();
+        }
+        let mut next: Vec<(f32, &str)> = waiting
+            .iter()
+            .filter(|request| !looked_up.contains(&request.key) && self.is_here(request.tab.as_deref()))
+            .map(|request| (rank(request.at, view), request.key.as_str()))
+            .collect();
+        if next.len() > LOOKED_UP {
+            next.select_nth_unstable_by(LOOKED_UP, |a, b| a.0.total_cmp(&b.0));
+            next.truncate(LOOKED_UP);
+        }
+        let next: Vec<String> = next.into_iter().map(|(_, key)| key.to_string()).collect();
+        looked_up.extend(next.iter().cloned());
+        next
     }
 
     /// Has those of `keys` none's begun to fetch not fetched, and says which
     /// they were
-    fn forget_only(&self, keys: &std::collections::HashSet<String>) -> Vec<String> {
+    fn forget_only(&self, keys: &crate::native_renderer::fast::HashSet<String>) -> Vec<String> {
         let mut queue = self.queue.lock().unwrap();
-        queue.extract_if(.., |request| keys.contains(&request.key)).map(|request| request.key).collect()
+        let gone: Vec<String> = queue.waiting.extract_if(.., |request| keys.contains(&request.key)).map(|request| request.key).collect();
+        for key in &gone {
+            queue.keys.remove(key);
+            queue.looked_up.remove(key);
+        }
+        gone
     }
 
     /// Has those none's begun to fetch not fetched, and says which they were
     /// and which are being fetched
     fn forget(&self) -> Vec<String> {
         let queued = std::mem::take(&mut *self.queue.lock().unwrap());
-        queued.into_iter().map(|request| request.key).chain(self.fetching.lock().unwrap().iter().cloned()).collect()
+        queued.waiting.into_iter().map(|request| request.key).chain(self.fetching.lock().unwrap().iter().cloned()).collect()
     }
 
     /// How far from the middle of the view each waiting is, see `rank`
     #[cfg(test)]
     fn ranks(&self) -> Vec<f32> {
         let view = *self.view.lock().unwrap();
-        self.queue.lock().unwrap().iter().map(|request| rank(request.at, view)).collect()
+        self.queue.lock().unwrap().waiting.iter().map(|request| rank(request.at, view)).collect()
     }
 
     /// Image fill `key` has been fetched for `width`, `original` its size
@@ -424,10 +524,16 @@ impl Requests {
         self.fetching.lock().unwrap().remove(key);
         if let Some(original) = original {
             let fits = super::run::fitted(original, width);
-            queue.retain(|queued| queued.key != key || super::run::fitted(original, queued.width) != fits);
+            if queue.keys.contains(key) {
+                queue.waiting.retain(|queued| queued.key != key || super::run::fitted(original, queued.width) != fits);
+                if !queue.waiting.iter().any(|queued| queued.key == key) {
+                    queue.keys.remove(key);
+                    queue.looked_up.remove(key);
+                }
+            }
             self.came.lock().unwrap().insert(key.to_string(), (original, fits));
         }
-        self.added.notify_all();
+        self.added.notify_one();
     }
 
     /// The render thread's taken image fill `key` in as it came, so asked
@@ -462,11 +568,64 @@ fn sizing() -> bool {
     *ON.get_or_init(|| std::env::var_os("LIGMA_NATIVE_VELLO_SIZES").is_some())
 }
 
+/// What there is by image, mostly of one or two, which are found quicker by
+/// going over them than by their hash
+struct Few<'a, T> {
+    all: Vec<(&'a Name, T)>,
+    /// Where they are, once there are more than `FEW`
+    by_name: HashMap<&'a str, usize>,
+}
+
+const FEW: usize = 8;
+
+impl<T> Default for Few<'_, T> {
+    fn default() -> Self {
+        Few { all: Vec::new(), by_name: HashMap::default() }
+    }
+}
+
+impl<'a, T> Few<'a, T> {
+    fn clear(&mut self) {
+        self.all.clear();
+        if !self.by_name.is_empty() {
+            self.by_name.clear();
+        }
+    }
+
+    fn at(&self, key: &Name) -> Option<usize> {
+        if self.all.len() > FEW {
+            return self.by_name.get(&**key).copied();
+        }
+        self.all.iter().position(|(name, _)| Arc::ptr_eq(name, key) || name == &key)
+    }
+
+    fn get(&self, key: &Name) -> Option<&T> {
+        self.at(key).map(|at| &self.all[at].1)
+    }
+
+    fn get_mut(&mut self, key: &Name) -> Option<&mut T> {
+        self.at(key).map(|at| &mut self.all[at].1)
+    }
+
+    /// One it doesn't have
+    fn push(&mut self, key: &'a Name, value: T) {
+        self.all.push((key, value));
+        if self.all.len() > FEW {
+            let from = self.by_name.len();
+            self.by_name.extend(self.all.iter().enumerate().skip(from).map(|(at, (name, _))| (&***name, at)));
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &(&'a Name, T)> {
+        self.all.iter()
+    }
+}
+
 /// What `of` has for `key`, or what's `new` where it has none, copying the
 /// key only then
-fn noted<'a, T>(of: &'a mut HashMap<String, T>, key: &str, new: impl FnOnce() -> T) -> &'a mut T {
+fn noted<'a, K: for<'b> From<&'b str> + std::hash::Hash + Eq + std::borrow::Borrow<str>, T>(of: &'a mut HashMap<K, T>, key: &str, new: impl FnOnce() -> T) -> &'a mut T {
     if !of.contains_key(key) {
-        of.insert(key.to_string(), new());
+        of.insert(key.into(), new());
     }
     of.get_mut(key).unwrap()
 }
@@ -916,10 +1075,10 @@ const BATCH_CELLS: usize = (2 * BATCH_WIDE - 1) * (2 * BATCH_TALL - 1);
 /// Blocks of tiles drawn at once, the most first. No more than four, as what's
 /// under glass and blurs is held as big as the block
 const BATCHES: [(i32, i32); 5] = [(4, 1), (2, 2), (3, 1), (2, 1), (1, 2)];
-/// Pixels of images Vello's atlas has room for at its smallest
-const BATCH_IMAGES: u64 = 700_000;
+/// Pixels of images Vello's atlas holds without taking much of the GPU's memory
+const BATCH_IMAGES: u64 = 3 << 20;
 /// Units the tiles Vello draws at once draw at most, past the first's
-const BATCH_UNITS: usize = 400;
+const BATCH_UNITS: usize = 1000;
 /// Tiles kept drawn by Vello, 1 MB each, past those the view needs
 const VELLO_TILES: usize = 64;
 /// Of those, left for tiles the view's just moved off, which levels to zoom to
@@ -1064,8 +1223,8 @@ fn usable(encoded: &Encoded, stamp: u64, own: bool, images: &HashMap<String, Img
     encoded.stamp == stamp
         && match &*encoded.made {
             Ok(fragment) =>
-                fragment.pictures.iter().all(|(key, _, id)| images.get(key).is_some_and(|img| img.id() as u64 == *id))
-                && fragment.asked.missing.iter().all(|(key, _)| images.get(key).is_none_or(|img| img.stale))
+                fragment.pictures.iter().all(|(key, _, id)| images.get(&**key).is_some_and(|img| img.id() as u64 == *id))
+                && fragment.asked.missing.iter().all(|(key, _)| images.get(&**key).is_none_or(|img| img.stale))
                 && fragment.there(tree),
             Err(_) => own,
         }
@@ -1694,8 +1853,20 @@ static UPLOADED_HERE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// it records wrongly (see `draw::sampled`). Not yet submitted, it's drawn
 /// smaller: small ones on `sheet`, made once for all of a pass, and copied off
 /// it: textures that can be drawn on would each take 64 KiB at least, spread
-/// among those drawn on for a moment, whose heaps then stay
-fn halved(gpu: &mut Gpu, sheet: &mut Option<Surface>, img: &Img, halvings: u32) -> Option<Img> {
+/// among those drawn on for a moment, whose heaps then stay. One `alone`, for
+/// Skia to draw, isn't put among others, see `sheets`
+fn halved(gpu: &mut Gpu, sheet: &mut Option<Surface>, img: &Img, halvings: u32, alone: bool) -> Option<Img> {
+    // In a sheet, as those that come as small are
+    let size = ((img.image.width() as u32 >> halvings).max(1), (img.image.height() as u32 >> halvings).max(1));
+    if img.cell.is_some() || !alone && super::sheets::wants(size) && img.image.has_mipmaps() {
+        if let Some(cell) = gpu.to_cell(img, halvings) {
+            let image = super::uploads::without_pixels((size.0 as i32, size.1 as i32).into())?;
+            return Some(Img { image, cell: Some(cell), uploaded: None, known: None, ..img.clone() });
+        }
+        if img.cell.is_some() {
+            return None;
+        }
+    }
     let mut paint = Paint::default();
     paint.set_blend_mode(skia_safe::BlendMode::Src);
     let image = if img.image.has_mipmaps() {
@@ -1711,7 +1882,7 @@ fn halved(gpu: &mut Gpu, sheet: &mut Option<Surface>, img: &Img, halvings: u32) 
         }
         image
     };
-    Some(Img { image, original: img.original, area: img.area, opaque: img.opaque, stale: img.stale, uploaded: None, known: None })
+    Some(Img { image, original: img.original, area: img.area, opaque: img.opaque, stale: img.stale, uploaded: None, known: None, cell: None })
 }
 
 /// How wide and high what `halved` draws small images on is, bigger than
@@ -1885,9 +2056,9 @@ const UNSEEN_FOR: Duration = Duration::from_secs(5);
 const UNSEEN_LOOK: Duration = Duration::from_secs(1);
 /// About how big those out of view are kept, for that copy to be a fair one
 const UNSEEN_KEPT: f64 = 200.0;
-/// Bytes small images take from which they're kept smaller, see
-/// `run::IMAGE_FLOOR_OF_MANY`, and the longest side of those made so
-const MANY_SMALL: usize = 128 << 20;
+/// About the bytes all small images take, past which they're kept smaller,
+/// see `run::floor_of`, and the longest side of those that count as small
+const MANY_SMALL: usize = 32 << 20;
 const SMALL_SIDE: i32 = 128;
 #[cfg(test)]
 static MANY_SMALL_IN_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MANY_SMALL);
@@ -2203,7 +2374,7 @@ struct DrawnTile {
     draft: bool,
     photos: bool,
     soft: Vec<Rect>,
-    lacks: std::collections::HashSet<String>,
+    lacks: crate::native_renderer::fast::HashSet<String>,
     lacked: bool,
     resized: Vec<Rect>,
     coarse: Coarse,
@@ -2256,7 +2427,7 @@ struct Tile {
     /// Where images in it came sharper, in units. All of it if none's noted
     soft: Vec<Rect>,
     /// Photos it was drawn without, or with smaller than it needs
-    lacks: std::collections::HashSet<String>,
+    lacks: crate::native_renderer::fast::HashSet<String>,
     /// One of those came since
     lacked: bool,
     /// Where images in it were swapped for other sizes, in units, drawn from
@@ -2554,6 +2725,30 @@ impl Gpu {
         copied.map_err(|error| log::warn!("native renderer: an image couldn't be made smaller: {error}")).ok()?.wrap(&mut self.context)
     }
 
+    /// `img` from level `down` on, in a sheet
+    fn to_cell(&mut self, img: &Img, down: u32) -> Option<Arc<super::sheets::Cell>> {
+        use super::uploads::Source;
+        // As in `level`
+        let _ = self.context.flush_and_submit();
+        let done = unsafe { self.fence.GetCompletedValue() };
+        let from = img.cell.as_ref().map_or(Source::Alone(&img.image), |cell| Source::Cell(cell));
+        let copied = self.smaller.to_cell(&self.queue, from, down, (self.signalled + 1, done))?;
+        self.signal();
+        copied.map_err(|error| log::warn!("native renderer: an image couldn't be put in a sheet: {error}")).ok()
+    }
+
+    /// `img`, which is in a sheet, in a texture of its own, for Skia to draw
+    fn alone(&mut self, img: &Img) -> Option<Img> {
+        let cell = img.cell.as_ref()?;
+        let _ = self.context.flush_and_submit();
+        let done = unsafe { self.fence.GetCompletedValue() };
+        let info = skia_safe::ImageInfo::new((cell.size.0 as i32, cell.size.1 as i32), ColorType::RGBA8888, AlphaType::Premul, None);
+        let copied = self.smaller.alone(&self.queue, cell, &info, (self.signalled + 1, done));
+        self.signal();
+        let image = copied.map_err(|error| log::warn!("native renderer: an image couldn't be taken out of a sheet: {error}")).ok()?.wrap(&mut self.context)?;
+        Some(Img { image, cell: None, uploaded: None, known: None, ..img.clone() })
+    }
+
     /// Each of `images` in a texture of its own again, with all its levels
     fn again(&mut self, images: &[&Image]) -> Option<Vec<Option<Image>>> {
         // As in `level`
@@ -2609,10 +2804,10 @@ pub struct Painter {
     /// Widths images were asked for at
     asked: HashMap<String, f64>,
     /// When each image was last needed near the view
-    wanted: HashMap<String, Instant>,
+    wanted: HashMap<Name, Instant>,
     /// The most each image was needed at near the view lately, and when,
     /// which it's kept at least as big as for `NEEDED_FOR`
-    needed: HashMap<String, (f64, Instant)>,
+    needed: HashMap<Name, (f64, Instant)>,
     /// When each image last came bigger than it was kept, which isn't made
     /// smaller again for `NEEDED_FOR`, or what asks for it and what makes
     /// it smaller could take turns
@@ -2769,7 +2964,7 @@ pub struct Painter {
     vello_again: Option<Instant>,
     /// Images units drew with when Vello last drew them, and where, and at
     /// what pixels a unit, by unit, as pictures keep them
-    vello_uses: IdMap<usize, (f32, Vec<(String, f64, Rect)>)>,
+    vello_uses: IdMap<usize, (f32, Vec<(Name, f64, Rect)>)>,
     /// How wide Vello showed each image it drew since images were last
     /// fitted, the widest
     vello_shown: HashMap<String, f32>,
@@ -3031,14 +3226,14 @@ pub struct Painter {
     effects_came: bool,
     /// Images made smaller than what's asked for them again takes, not had
     /// at that since
-    lessened: std::collections::HashSet<String>,
+    lessened: crate::native_renderer::fast::HashSet<String>,
     /// Images kept bigger than anything in the view takes, since when, and
     /// when that was last looked at, see `lessen_unseen`
     left_behind: (HashMap<String, Instant>, Instant),
     /// How long looking took
     left_behind_took: Duration,
     /// Those made smaller for that, not for want of room
-    unseen_gone: std::collections::HashSet<String>,
+    unseen_gone: crate::native_renderer::fast::HashSet<String>,
     /// Bytes of images had again after being let go since the view rested
     images_back: usize,
     /// Bytes of images as they were last fitted to it
@@ -3051,22 +3246,25 @@ pub struct Painter {
     halve_later: Vec<Smaller>,
     /// Images yet to look at for those to move out of heaps to be emptied,
     /// by where their resources are, see `gather`
-    gathering: (Vec<String>, std::collections::HashSet<usize>),
+    gathering: (Vec<String>, crate::native_renderer::fast::HashSet<usize>),
     /// When that was last looked into, and what the heaps held after
-    gathered: (Instant, (usize, usize)),
+    gathered: (Instant, [(usize, usize); 2]),
     /// When they were found
     smaller_found: Instant,
     /// Images drawn with since then, while there are any left
-    drawn_since: std::collections::HashSet<String>,
+    drawn_since: crate::native_renderer::fast::HashSet<String>,
     /// What the view needs of what custom effects drew, made smaller after
     /// those if it's past the budget still
     effects_after: Option<HashMap<String, f64>>,
     /// What's near the view, and how much of small copies of the rest is kept
     /// once those are made
-    small_after: Option<(HashMap<String, f64>, usize)>,
+    small_after: Option<(HashMap<Name, f64>, usize)>,
+    /// Images Skia's drawn since the file was opened, which it can't from a
+    /// sheet
+    alone: super::sheets::Alone,
     /// What custom effects drew that's had again for what's drawn next, as
     /// what's drawn now was before it was let go of
-    for_next: std::collections::HashSet<String>,
+    for_next: crate::native_renderer::fast::HashSet<String>,
     /// Where units were drawn without images or effects not here yet, or
     /// with them at another size, by image: drawn again once they come,
     /// though the pictures that drew them may have gone by then
@@ -3137,7 +3335,7 @@ const DREW_WHOLE: (f32, f32) = (f32::INFINITY, 0.0);
 /// Lets go of what `map` has of the units `gone`, each looked for where
 /// they're few, as going through it all for one took longer than the rest of
 /// an edit to it
-fn let_go<V, S: std::hash::BuildHasher>(map: &mut HashMap<usize, V, S>, gone: &IdSet<usize>) {
+fn let_go<V, S: std::hash::BuildHasher>(map: &mut std::collections::HashMap<usize, V, S>, gone: &IdSet<usize>) {
     let few = gone.len() * 4 < map.len();
     #[cfg(test)]
     WORK[6].fetch_add(if few { gone.len() } else { map.len() }, std::sync::atomic::Ordering::Relaxed);
@@ -3155,7 +3353,7 @@ impl Painter {
         let opened = gpu.vello.take();
         let vello_starting = (std::env::var_os("LIGMA_NATIVE_VELLO").as_deref() != Some(std::ffi::OsStr::new("0"))).then(|| super::vello::start(&gpu.device, gpu.adapters.vello.clone(), opened));
         requests.uploads.start(&gpu.device);
-        super::run::MANY_IMAGES.store(false, std::sync::atomic::Ordering::Relaxed);
+        super::run::IMAGE_FLOOR_NOW.store(super::run::floor_of(0, 0), std::sync::atomic::Ordering::Relaxed);
         kept.lock().unwrap().uploads = requests.uploads.clone();
         Self {
             vello: None,
@@ -3209,9 +3407,9 @@ impl Painter {
             vello_starting,
             vello_again: None,
             vello_uses: Default::default(),
-            vello_shown: HashMap::new(),
-            vello_shown_before: HashMap::new(),
-            vello_in_view: HashMap::new(),
+            vello_shown: HashMap::default(),
+            vello_shown_before: HashMap::default(),
+            vello_in_view: HashMap::default(),
             unfinished: false,
             all_drawn: Instant::now(),
             fragments: Default::default(),
@@ -3220,8 +3418,8 @@ impl Painter {
             kit: Kit::new(),
             tree: None,
             octaves: Vec::new(),
-            seeded: HashMap::new(),
-            seeds_asked: HashMap::new(),
+            seeded: HashMap::default(),
+            seeds_asked: HashMap::default(),
             phase: (0.0, 0.0),
             units: Vec::new(),
             runs: Default::default(),
@@ -3230,13 +3428,13 @@ impl Painter {
             pictures: Default::default(),
             unrecorded: Default::default(),
             images: Images::default(),
-            asked: HashMap::new(),
-            wanted: HashMap::new(),
-            needed: HashMap::new(),
-            grown: HashMap::new(),
-            shrunk: HashMap::new(),
-            floors: HashMap::new(),
-            failed: HashMap::new(),
+            asked: HashMap::default(),
+            wanted: HashMap::default(),
+            needed: HashMap::default(),
+            grown: HashMap::default(),
+            shrunk: HashMap::default(),
+            floors: HashMap::default(),
+            failed: HashMap::default(),
             tiles: Default::default(),
             mismatched: Default::default(),
             scratch: Vec::new(),
@@ -3346,8 +3544,8 @@ impl Painter {
             holds: Vec::new(),
             effects,
             effects_waiting: Vec::new(),
-            effects_running: HashMap::new(),
-            effects_again: HashMap::new(),
+            effects_running: HashMap::default(),
+            effects_again: HashMap::default(),
             inputs: Arc::default(),
             inputs_took: Duration::ZERO,
             effects_later: Vec::new(),
@@ -3357,13 +3555,13 @@ impl Painter {
             effects_since: Instant::now(),
             effects_slow: None,
             held: Default::default(),
-            effect_nodes: HashMap::new(),
-            effect_last: HashMap::new(),
-            effect_at: HashMap::new(),
-            effect_images: HashMap::new(),
+            effect_nodes: HashMap::default(),
+            effect_last: HashMap::default(),
+            effect_at: HashMap::default(),
+            effect_images: HashMap::default(),
             effects_came: false,
             lessened: Default::default(),
-            left_behind: (HashMap::new(), Instant::now()),
+            left_behind: (HashMap::default(), Instant::now()),
             left_behind_took: Duration::ZERO,
             unseen_gone: Default::default(),
             images_back: 0,
@@ -3371,14 +3569,15 @@ impl Painter {
             kept_for_levels: false,
             halve_later: Vec::new(),
             gathering: Default::default(),
-            gathered: (Instant::now(), (0, 0)),
+            gathered: (Instant::now(), Default::default()),
             smaller_found: Instant::now(),
             drawn_since: Default::default(),
             effects_after: None,
             small_after: None,
+            alone: Default::default(),
             for_next: Default::default(),
-            waiting_areas: HashMap::new(),
-            image_units: HashMap::new(),
+            waiting_areas: HashMap::default(),
+            image_units: HashMap::default(),
             sharper_from: Default::default(),
             versions: Default::default(),
             sharpened: Default::default(),
@@ -3451,6 +3650,7 @@ impl Painter {
             self.gpu.context.purge_unlocked_resource_bytes(unused - UNUSED_MOST, true);
         }
         super::committed::tidy();
+        self.gpu.smaller.tidy_sheets();
     }
 
     pub fn run(mut self, messages: Receiver<Msg>) {
@@ -3502,6 +3702,7 @@ impl Painter {
             // nothing else first
             let goes_on = std::mem::take(&mut self.cut);
             self.pass_began = Instant::now();
+            self.take_out_alone();
             let mut took_in = false;
             if !goes_on && self.later_due() {
                 took_in = true;
@@ -3892,7 +4093,7 @@ impl Painter {
             };
             sizes[size].0 += 1;
             sizes[size].1 += bytes;
-            let needed = self.needed.get(key).map_or(0.0, |(width, _)| *width);
+            let needed = self.needed.get(key.as_str()).map_or(0.0, |(width, _)| *width);
             let asked = self.asked.get(key).copied().unwrap_or(0.0);
             let vello = self.vello_in_view.get(key).map_or(0.0, |(width, _)| *width as f64);
             biggest.push((bytes, format!("{}x{} of {}x{} {} needed={needed:.0} asked={asked:.0} vello={vello:.0}", img.image.width(), img.image.height(), img.original.0, img.original.1, key.get(..12).unwrap_or(key))));
@@ -4374,7 +4575,7 @@ impl Painter {
             // And the levels between, so zooming out shows them less blurred
             order.extend(pyramid.iter().copied().filter(|key| !self.tiles.contains_key(key)).map(|key| (key, false)));
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = crate::native_renderer::fast::HashSet::default();
         order.retain(|item| seen.insert(*item));
         if let Some(&(key, exact)) = order.first() {
             // Not before what's sent is drawn, which a pan begun meanwhile
@@ -4582,10 +4783,24 @@ impl Painter {
         let at = (ox, oy, px.to_bits());
         if self.chunked.is_none() {
             let tex = self.tex(width, height)?;
+            // As many tiles' worth at once as `batch` would draw, as each
+            // render takes a while however little it draws
             let mut parts = Vec::new();
-            for y in (0..height).step_by(TILE as usize) {
-                for x in (0..width).step_by(TILE as usize) {
-                    parts.push((x, y, TILE.min(width - x), TILE.min(height - y)));
+            let few = |(x, y, w, h): (i32, i32, i32, i32)| {
+                let area = Rect::from_xywh((ox + x) as f32 / px, (oy + y) as f32 / px, w as f32 / px, h as f32 / px);
+                self.units_over(area).filter(|(_, unit)| unit.bounds.width().max(unit.bounds.height()) * px >= 0.5).take(BATCH_UNITS + 1).count() <= BATCH_UNITS
+            };
+            for y in (0..height).step_by(2 * TILE as usize) {
+                for x in (0..width).step_by(2 * TILE as usize) {
+                    let block = (x, y, (2 * TILE).min(width - x), (2 * TILE).min(height - y));
+                    match few(block) {
+                        true => parts.push(block),
+                        false => {
+                            for y in (y..y + block.3).step_by(TILE as usize) {
+                                parts.extend((x..x + block.2).step_by(TILE as usize).map(|x| (x, y, TILE.min(width - x), TILE.min(height - y))));
+                            }
+                        }
+                    }
                 }
             }
             let (cx, cy) = (width / 2, height / 2);
@@ -5502,7 +5717,7 @@ impl Painter {
 
     /// The photos the last view drawn lacked that tile `key` shows, and
     /// those it still lacks where that was drawn over what it `had`
-    fn lacks_in(&self, key: &TileKey, had: bool) -> std::collections::HashSet<String> {
+    fn lacks_in(&self, key: &TileKey, had: bool) -> crate::native_renderer::fast::HashSet<String> {
         let area = key.area();
         let mut lacks = if had { self.tiles.get(key).map(|tile| tile.lacks.clone()).unwrap_or_default() } else { Default::default() };
         lacks.extend(self.lacking.iter().filter(|(_, at)| Rect::intersects2(at, &area)).map(|(image, _)| image.clone()));
@@ -5804,6 +6019,15 @@ impl Painter {
         }
         for (cell, wanted) in wanted.iter_mut().enumerate() {
             *wanted &= held[cell] <= BATCH_UNITS;
+        }
+        // Nor where even two of them are, but for what's over both, which
+        // counts once: what's most of each is seldom that
+        let pairs = |across: bool| (-1..=0).any(|by| {
+            let at = |step: i32| if across { cell(by + step, 0) } else { cell(0, by + step) };
+            wanted[at(0)] && wanted[at(1)] && held[at(0)].max(held[at(1)]) + held[at(0)].min(held[at(1)]) / 2 <= BATCH_UNITS
+        });
+        if !pairs(true) && !pairs(false) {
+            return vec![first];
         }
         // The images each tile draws, with the room what it shows of each
         // takes and the room all of it would, where units drew them last. For
@@ -6181,8 +6405,8 @@ impl Painter {
         let (mut put_took, mut append_took) = (Duration::ZERO, Duration::ZERO);
         let mut fragments = std::mem::take(&mut self.fragments);
         // Image fills' textures the view draws, by key
-        let mut pictures: Vec<(String, u32)> = Vec::new();
-        let mut widths: Vec<(String, f32)> = Vec::new();
+        let mut pictures: Vec<(Name, u32)> = Vec::new();
+        let mut widths: Vec<(Name, f32)> = Vec::new();
         let (mut reused, mut made_count) = (0, 0);
         let (mut encoding, mut rough) = (Duration::ZERO, false);
         let mut under_area = 0;
@@ -6548,7 +6772,7 @@ impl Painter {
         let seen = self.view.as_ref().map(|view| Rect::from_xywh(view.x as f32, view.y as f32, view.w as f32, view.h as f32)).filter(|_| near_zoom);
         let now = Instant::now();
         for (key, width) in widths {
-            let widest = self.vello_shown.entry(key).or_insert(0.0);
+            let widest = noted(&mut self.vello_shown, &key, || 0.0);
             *widest = widest.max(width);
         }
         lap(&mut steps);
@@ -6572,109 +6796,127 @@ impl Painter {
         let asked_span = super::span::span("units asked");
         self.lacking.clear();
         // One yet to come is asked for once, as wide as any of them needs it
-        let mut widest: HashMap<&str, f64> = HashMap::new();
+        let mut widest: HashMap<&str, f64> = HashMap::default();
         for (key, width) in asked.iter().flat_map(|(_, _, kept, drawn)| kept.as_deref().into_iter().chain([drawn])).flat_map(|asked| &asked.missing) {
-            let wide = widest.entry(key.as_str()).or_default();
+            let wide = widest.entry(key).or_default();
             *wide = wide.max(*width);
         }
+        let centre = seen.map(|seen| (seen.center_x(), seen.center_y()));
+        // Zooming, those drawn sharper only in tiles around the view
+        // are asked for once they're in it: zooming in, they leave it,
+        // and zoomed out they show smaller, and were had at full size
+        // for nothing, hundreds of MB over many images
+        let zooming = !SETTLE.saturating_sub(self.zoom.1.elapsed()).is_zero();
+        let in_view = self.view.as_ref().map(|view| Rect::from_xywh(view.x as f32, view.y as f32, view.w as f32, view.h as f32));
+        let smaller_left = self.smaller_left();
+        // As wide as at the view's zoom, as tiles a level up draw it
+        // twice as wide
+        let to_view = self.zoom.0 as f64 / px.max(1e-6) as f64;
+        // What the zoom nearest the view's drew it with is what it
+        // needs: tiles far out leave things out, and would have what's
+        // in view let go and had again over and over
+        let zoom = self.zoom.0;
+        let off = |at: f32| (at.max(1e-6) / zoom.max(1e-6)).log2().abs();
+        // Where each image's drawn in a unit, each place apart, as an
+        // image used across a frame would span it, and as wide as it needs
+        // each. Used again for the next unit, as far out there are hundreds
+        // of an image or two each to a tile
+        let mut placed: Few<(Rect, Vec<Rect>)> = Few::default();
+        let mut uses: Few<f64> = Few::default();
         for (unit, bounds, kept, drawn) in &asked {
             let (unit, bounds) = (*unit, *bounds);
-            // As it was encoded, then what's drawn in it for the view. Their
-            // names are copied only where they're noted for the first time,
-            // as thousands were for each of a zoom's batches of tiles
+            // As it was encoded, then what's drawn in it for the view
             let parts = || kept.as_deref().into_iter().chain([drawn]);
             let missing = || parts().flat_map(|asked| &asked.missing);
             let sharper = || parts().flat_map(|asked| &asked.sharper);
             let used = || parts().flat_map(|asked| &asked.used);
             let images = || missing().chain(sharper());
-            fn name(of: &(String, f64)) -> &str {
+            fn name(of: &(Name, f64)) -> &Name {
                 &of.0
             }
-            // Where each image's drawn in the unit, each place apart, as an
-            // image used across a frame would span it: the whole unit for
-            // those drawn without a place, as effects
-            let mut placed: HashMap<&str, Vec<Rect>> = HashMap::new();
+            placed.clear();
             for (key, at) in parts().flat_map(|asked| &asked.places) {
-                let all = placed.entry(key.as_str()).or_default();
-                if !all.contains(at) {
-                    all.push(*at);
+                match placed.get_mut(key) {
+                    None => placed.push(key, (*at, Vec::new())),
+                    Some((first, more)) if first != at && !more.contains(at) => more.push(*at),
+                    Some(_) => {}
                 }
             }
-            let centre = seen.map(|seen| (seen.center_x(), seen.center_y()));
-            let nearest = |key: &str| {
-                let all = placed.get(key).map_or(&[][..], |all| &all[..]);
+            // The whole unit for those drawn without a place, as effects
+            let nearest = |key: &Name| {
+                let Some((first, more)) = placed.get(key) else { return bounds };
                 let off = |at: &Rect| centre.map_or(0.0, |(x, y)| (at.center_x() - x).hypot(at.center_y() - y));
-                all.iter().copied().min_by(|a, b| off(a).total_cmp(&off(b))).unwrap_or(bounds)
+                more.iter().fold(*first, |best, at| if off(at) < off(&best) { *at } else { best })
             };
-            // Zooming, those drawn sharper only in tiles around the view
-            // are asked for once they're in it: zooming in, they leave it,
-            // and zoomed out they show smaller, and were had at full size
-            // for nothing, hundreds of MB over many images
-            let zooming = !SETTLE.saturating_sub(self.zoom.1.elapsed()).is_zero();
-            let in_view = self.view.as_ref().map(|view| Rect::from_xywh(view.x as f32, view.y as f32, view.w as f32, view.h as f32));
             let missing_count = missing().count();
             for (index, image) in images().enumerate() {
                 let at = nearest(&image.0);
                 if zooming && index >= missing_count && in_view.is_some_and(|view| !Rect::intersects2(&at, &view)) {
                     continue;
                 }
-                match widest.get(name(image)).filter(|wide| **wide > image.1) {
+                match widest.get(&*image.0).filter(|wide| **wide > image.1) {
                     Some(&wide) => self.ask(&[(image.0.clone(), wide)], Some(at)),
                     None => self.ask(std::slice::from_ref(image), Some(at)),
                 }
             }
             for key in images().map(name) {
                 if !key.starts_with(EFFECT) {
-                    let at = placed.get(key).map_or(vec![bounds], Vec::clone);
-                    self.lacking.extend(at.into_iter().map(|at| (key.to_string(), at)));
+                    match placed.get(key) {
+                        None => self.lacking.push((key.to_string(), bounds)),
+                        Some((first, more)) => self.lacking.extend([first].into_iter().chain(more).map(|at| (key.to_string(), *at))),
+                    }
                 }
             }
-            self.wait_for(missing().map(name), bounds);
-            self.drew_with(used().map(name), unit, DREW_WHOLE);
-            self.drew_with(sharper().map(name).chain(parts().flat_map(|asked| &asked.finer).map(String::as_str)), unit, (px, px));
-            self.drew_with(missing().map(name), unit, ANY_ZOOM);
-            let mut widest: HashMap<&str, f64> = HashMap::new();
+            if missing_count > 0 {
+                self.wait_for(missing().map(|image| &*image.0), bounds);
+            }
+            self.drew_with(used().map(|image| &*image.0), unit, DREW_WHOLE);
+            self.drew_with(sharper().map(name).chain(parts().flat_map(|asked| &asked.finer)).map(|key| &**key), unit, (px, px));
+            self.drew_with(missing().map(|image| &*image.0), unit, ANY_ZOOM);
+            uses.clear();
             for (key, width) in used().chain(images()) {
-                let entry = widest.entry(key).or_insert(0.0);
-                *entry = entry.max(*width);
+                match uses.get_mut(key) {
+                    Some(widest) => *widest = widest.max(*width),
+                    None => uses.push(key, width.max(0.0)),
+                }
             }
             // What's not in the part drawn asks for less than all of it does
             if let Some((_, had)) = self.vello_uses.get(&unit).filter(|(was, _)| patched && *was == px) {
                 for (key, width, _) in had {
-                    widest.entry(key.as_str()).and_modify(|widest| *widest = widest.max(*width));
+                    if let Some(widest) = uses.get_mut(key) {
+                        *widest = widest.max(*width);
+                    }
                 }
             }
-            let whole = [bounds];
-            let uses: Vec<(&str, f64, Rect)> = widest.into_iter().flat_map(|(key, width)| placed.get(key).map_or(&whole[..], |all| all).iter().map(move |at| (key, width, *at))).collect();
+            let places = |key: &Name| {
+                let (first, more) = placed.get(key).map_or((&bounds, &[][..]), |(first, more)| (first, &more[..]));
+                [first].into_iter().chain(more).copied()
+            };
             // Figma sends a node again as another while a file loads, and
             // till the new one's drawn nothing alive uses what the old drew
             // with, a stand-in for its custom effects among them
-            // As wide as at the view's zoom, as tiles a level up draw it
-            // twice as wide
-            let to_view = self.zoom.0 as f64 / px.max(1e-6) as f64;
-            for (key, width, at) in &uses {
-                if self.smaller_left() && !self.drawn_since.contains(*key) {
+            for (key, width) in uses.iter() {
+                if smaller_left && !self.drawn_since.contains(&***key) {
                     self.drawn_since.insert(key.to_string());
                 }
-                if seen.is_some_and(|seen| Rect::intersects2(at, &seen)) {
-                    let width = &(width * to_view);
+                if seen.is_some_and(|seen| places(key).any(|at| Rect::intersects2(&at, &seen))) {
+                    let width = width * to_view;
                     // The widest over the last `IN_VIEW`, from when that was
                     // drawn: kept from when it was last drawn at any width,
                     // it never lessened while in view, so far out after
                     // zooming in images were all kept as big as close up
                     let (widest, when) = noted(&mut self.vello_in_view, key, || (0.0, now));
-                    if *width as f32 >= *widest || when.elapsed() >= IN_VIEW {
-                        *widest = *width as f32;
+                    if width as f32 >= *widest || when.elapsed() >= IN_VIEW {
+                        *widest = width as f32;
                         *when = now;
                     }
                 }
             }
-            // What the zoom nearest the view's drew it with is what it
-            // needs: tiles far out leave things out, and would have what's
-            // in view let go and had again over and over
-            let off = |at: f32| (at.max(1e-6) / self.zoom.0.max(1e-6)).log2().abs();
-            if self.vello_uses.get(&unit).is_none_or(|(was, _)| off(px) <= off(*was) + 0.01) {
-                self.vello_uses.insert(unit, (px, uses.iter().map(|(key, width, at)| (key.to_string(), *width, *at)).collect()));
+            let (was, noted) = self.vello_uses.entry(unit).or_insert_with(|| (px, Vec::new()));
+            if off(px) <= off(*was) + 0.01 {
+                *was = px;
+                noted.clear();
+                noted.extend(uses.iter().flat_map(|(key, width)| places(key).map(move |at| ((*key).clone(), *width, at))));
             }
         }
         drop(asked_span);
@@ -7320,7 +7562,7 @@ impl Painter {
         let (mut unders, mut keys) = (IdMap::default(), [0; 3]);
         let Some(tree) = self.tree.as_ref() else { return (unders, keys) };
         let shown = || self.units.iter().enumerate().filter(|(_, unit)| shown(unit)).map(|(index, unit)| (index, &unit.place));
-        let mut borders: HashMap<u64, Vec<(usize, super::tree::Border)>> = HashMap::new();
+        let mut borders: HashMap<u64, Vec<(usize, super::tree::Border)>> = HashMap::default();
         for (index, place) in shown() {
             if let Some(border) = tree.border(&self.images, place, px) {
                 borders.entry(border.of).or_default().push((index, border));
@@ -7329,7 +7571,7 @@ impl Painter {
         if borders.is_empty() {
             return (unders, keys);
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = crate::native_renderer::fast::HashSet::default();
         // Cut in a layer, what blends would with nothing
         for (index, place) in shown().filter(|(index, _)| !self.units[*index].blends) {
             let within = picture(index);
@@ -7974,6 +8216,7 @@ impl Painter {
         self.forget_images(&keys);
         self.images.clear();
         self.asked.clear();
+        self.alone.clear();
         self.needed.clear();
         self.grown.clear();
         self.shrunk.clear();
@@ -8490,15 +8733,15 @@ impl Painter {
                 // As wide as this zoom shows them, which may not be the one
                 // they were last drawn at
                 let zoom = self.zoom.0;
-                let effects: Vec<(String, f64)> = self
+                let effects: Vec<(Name, f64)> = self
                     .vello_uses
                     .values()
                     .flat_map(|(px, uses)| uses.iter().map(move |(key, width, _)| (key.clone(), width * (zoom / px.max(1e-6)) as f64)))
                     .filter(|(key, _)| key.starts_with(EFFECT))
                     .collect();
                 for (key, width) in effects {
-                    self.kept.lock().unwrap().outdate(|kept| kept != key);
-                    self.asked.remove(&key);
+                    self.kept.lock().unwrap().outdate(|kept| kept != &*key);
+                    self.asked.remove(&*key);
                     self.ask(&[(key, width)], None);
                 }
             }
@@ -8567,6 +8810,16 @@ impl Painter {
         self.dirty = true;
     }
 
+    /// Gives those images in sheets that Skia was to draw textures of their
+    /// own, and has what was drawn without them drawn again
+    fn take_out_alone(&mut self) {
+        for key in super::sheets::take_alone() {
+            self.alone.insert(key.clone());
+            let Some(img) = self.images.get(&key).filter(|img| img.cell.is_some()).cloned() else { continue };
+            self.take_image(key, img, true);
+        }
+    }
+
     /// Image `key` came: what waited for it is drawn again
     fn image_came(&mut self, key: String, img: Img) {
         self.take_image(key, img, true);
@@ -8576,6 +8829,15 @@ impl Painter {
     /// came from the CPU
     fn take_image(&mut self, key: String, img: Img, upload: bool) {
         let _span = super::span::span("image came");
+        // One Skia's drawn before, or effects are to run on, isn't in a sheet
+        let mut img = img;
+        if img.cell.is_some() && (self.alone.contains(&key) || self.effects_waiting.iter().any(|(.., on)| on.contains(&key))) {
+            let Some(alone) = self.gpu.alone(&img) else {
+                self.handle(Msg::Failed(key));
+                return;
+            };
+            img = alone;
+        }
         // The last tab was closed as it came, so nothing would draw it
         if self.tab.is_none() && self.parked.is_empty() && !self.closed.is_empty() {
             self.asked.remove(&key);
@@ -8628,7 +8890,7 @@ impl Painter {
         // Asked for twice, by pictures wanting it at sizes that came
         // to the same: what's drawn with it is right as it is
         let same = self.images.get(&key).is_some_and(|kept| {
-            !kept.stale && kept.area == img.area && (kept.image.width(), kept.image.height()) == (img.image.width(), img.image.height())
+            !kept.stale && kept.area == img.area && (kept.cell.is_none() || img.cell.is_some()) && (kept.image.width(), kept.image.height()) == (img.image.width(), img.image.height())
         });
         if same && !key.starts_with(EFFECT) {
             self.wake_effects(&key);
@@ -8637,7 +8899,7 @@ impl Painter {
         let mut img = img;
         let uploaded = img.uploaded.take().filter(|_| upload);
         // As one others have already is
-        let copied = uploaded.is_some() || img.image.is_texture_backed();
+        let copied = uploaded.is_some() || img.cell.is_some() || img.image.is_texture_backed();
         if let Some(uploaded) = uploaded {
             let _span = super::span::span("upload image");
             // Its pixels are nowhere else by now, so where Skia can't draw
@@ -8903,7 +9165,7 @@ impl Painter {
     }
 
     /// The effects that wait to run, for images or for others to run first
-    fn yet_to_run(&self) -> std::collections::HashSet<&str> {
+    fn yet_to_run(&self) -> crate::native_renderer::fast::HashSet<&str> {
         self.effects_waiting.iter().map(|(waiting, ..)| waiting.as_str()).chain(self.effects_later.iter().map(|(later, _)| later.as_str())).collect()
     }
 
@@ -8911,7 +9173,7 @@ impl Painter {
     /// have. Were one's to go as the others it waits on come, it'd never run,
     /// and as it waits for its turn, they'd be fetched, decoded and copied to
     /// the GPU all over again
-    fn yet_to_run_on(&self) -> std::collections::HashSet<String> {
+    fn yet_to_run_on(&self) -> crate::native_renderer::fast::HashSet<String> {
         let yet_to_run = self.yet_to_run();
         let had = yet_to_run.into_iter().filter_map(|effect| self.effect_images.get(effect)).flat_map(|on| on.images.iter().map(|(key, _)| key));
         self.effects_waiting.iter().flat_map(|(.., on)| on).chain(had).cloned().collect()
@@ -9258,7 +9520,7 @@ impl Painter {
                     let_go(&mut self.sharpened, &gone);
                     let_go(&mut self.vello_uses, &gone);
                 }
-                let mut unused = std::collections::HashSet::new();
+                let mut unused = crate::native_renderer::fast::HashSet::default();
                 self.image_units.retain(|key, units| {
                     // What a unit was split into isn't drawn again, so it
                     // waits on what that asked for
@@ -9321,7 +9583,7 @@ impl Painter {
     /// Has images only units gone drew, `keys`, not fetched where that's yet
     /// to begin, as those of a page left are had before the next one's
     /// otherwise. They're asked for again once drawn
-    fn forget_unused(&mut self, mut keys: std::collections::HashSet<String>) {
+    fn forget_unused(&mut self, mut keys: crate::native_renderer::fast::HashSet<String>) {
         if keys.is_empty() {
             return;
         }
@@ -9502,7 +9764,7 @@ impl Painter {
     /// were drawn, and had the next drawn again, for good in a file of photos
     /// past the budget. By what's left to do, not for how long, as drawing
     /// and images can each take any time. Returns whether there are any such
-    fn levels_draw(&self, need: &mut HashMap<String, (f64, bool)>) -> bool {
+    fn levels_draw(&self, need: &mut HashMap<Name, (f64, bool)>) -> bool {
         let furthest = self.tiles.keys().map(TileKey::px).fold(f32::INFINITY, f32::min);
         if furthest.is_infinite() {
             return false;
@@ -9520,7 +9782,7 @@ impl Painter {
             let px = areas.iter().filter(|(area, _)| Rect::intersects2(&at, area)).map(|(_, px)| *px).reduce(f32::max);
             unfinished |= px.is_some();
             let width = width * (px.unwrap_or(furthest) / drawn_px.max(1e-6)).min(1.0) as f64;
-            match need.get_mut(key) {
+            match need.get_mut(&**key) {
                 Some(entry) => *entry = (entry.0.max(width), entry.1 || px.is_some()),
                 None => _ = need.insert(key.clone(), (width, px.is_some())),
             }
@@ -9626,13 +9888,13 @@ impl Painter {
             .collect();
         // What pictures of this zoom draw them at, those of the zooms either
         // side kept for a while would keep them twice as big
-        let mut need: HashMap<String, f64> = HashMap::new();
-        let mut in_view: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut need: HashMap<Name, f64> = HashMap::with_capacity_and_hasher(self.images.len(), Default::default());
+        let mut in_view: crate::native_renderer::fast::HashSet<Name> = crate::native_renderer::fast::HashSet::default();
         // Of those, what tiles of this zoom draw, and the most coarse tiles
         // draw the others at, with whether levels are yet to be drawn with them
-        let mut fine_use: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut coarse_need: HashMap<String, (f64, bool)> = HashMap::new();
-        let mut at_this_zoom: std::collections::HashSet<usize> = Default::default();
+        let mut fine_use: crate::native_renderer::fast::HashSet<Name> = crate::native_renderer::fast::HashSet::default();
+        let mut coarse_need: HashMap<Name, (f64, bool)> = HashMap::default();
+        let mut at_this_zoom: crate::native_renderer::fast::HashSet<usize> = Default::default();
         for (&(slot, level, _), recorded) in &self.pictures {
             let Some(&(shown, close)) = near_units.get(&slot) else {
                 continue;
@@ -9642,19 +9904,19 @@ impl Painter {
                 at_this_zoom.insert(slot);
             }
             for (key, width) in &recorded.uses {
-                let entry = need.entry(key.clone()).or_insert(0.0);
+                let entry = noted(&mut need, key, || 0.0);
                 if this_zoom {
                     *entry = entry.max(*width);
                 }
                 if shown {
-                    in_view.insert(key.clone());
+                    in_view.insert(key.as_str().into());
                 }
                 // Those of this zoom further out are recorded again, at
                 // what's had then, if the view comes back
                 if close && (this_zoom || is_draft(level)) {
-                    fine_use.insert(key.clone());
+                    fine_use.insert(key.as_str().into());
                 } else if !this_zoom && !is_draft(level) {
-                    let entry = &mut coarse_need.entry(key.clone()).or_default().0;
+                    let entry = &mut noted(&mut coarse_need, key, Default::default).0;
                     *entry = entry.max(*width);
                 }
             }
@@ -9667,13 +9929,13 @@ impl Painter {
         for (unit, drawn_px, uses) in other_zooms.chain(self.unrecorded.iter().map(|(&unit, (drawn_px, uses))| (unit, *drawn_px, uses))) {
             let (shown, close) = near_units[&unit];
             for (key, width) in uses {
-                let entry = need.entry(key.clone()).or_insert(0.0);
+                let entry = noted(&mut need, key, || 0.0);
                 *entry = entry.max(width * (px / drawn_px.max(1e-6)) as f64);
                 if shown {
-                    in_view.insert(key.clone());
+                    in_view.insert(key.as_str().into());
                 }
                 if close {
-                    fine_use.insert(key.clone());
+                    fine_use.insert(key.as_str().into());
                 }
             }
         }
@@ -9713,9 +9975,9 @@ impl Painter {
         self.vello_in_view.retain(|_, (_, at)| budget > 0 && at.elapsed() < IN_VIEW);
         let seen_at: HashMap<String, Instant> = self.vello_in_view.iter().map(|(key, (_, at))| (key.clone(), *at)).collect();
         for (key, (width, _)) in &self.vello_in_view {
-            let entry = need.entry(key.clone()).or_insert(0.0);
+            let entry = noted(&mut need, key, || 0.0);
             *entry = entry.max(*width as f64);
-            in_view.insert(key.clone());
+            in_view.insert(key.as_str().into());
         }
         let mut total = self.images.bytes();
         // Past the budget not once they've run, as they take them at their
@@ -9727,35 +9989,35 @@ impl Painter {
         let mut waited = yet_to_run_on.clone();
         // And what those that have ran on, with how wide the view shows it,
         // as it is or through them, which ran at a pixel a unit
-        let mut ran_on: HashMap<String, f64> = HashMap::new();
+        let mut ran_on: HashMap<String, f64> = HashMap::default();
         for (effect, on) in &self.effect_images {
             if !ran(effect, on) {
                 waited.extend(on.images.iter().map(|(key, _)| key.clone()));
                 continue;
             }
-            let through = if need_now.contains_key(effect) { px as f64 } else { 0.0 };
+            let through = if need_now.contains_key(effect.as_str()) { px as f64 } else { 0.0 };
             for (key, width) in &on.images {
-                let shown = ran_on.entry(key.clone()).or_insert_with(|| need_now.get(key).copied().unwrap_or(0.0));
+                let shown = ran_on.entry(key.clone()).or_insert_with(|| need_now.get(key.as_str()).copied().unwrap_or(0.0));
                 *shown = shown.max(width * through);
             }
         }
         for (effect, on) in &self.effect_images {
-            if !need.contains_key(effect) || total > budget && ran(effect, on) {
+            if !need.contains_key(effect.as_str()) || total > budget && ran(effect, on) {
                 continue;
             }
-            let (shown, close) = (in_view.contains(effect), fine_use.contains(effect));
+            let (shown, close) = (in_view.contains(effect.as_str()), fine_use.contains(effect.as_str()));
             for (key, width) in &on.images {
-                let entry = need.entry(key.clone()).or_insert(0.0);
+                let entry = noted(&mut need, key, || 0.0);
                 *entry = entry.max(*width);
-                if need_now.contains_key(effect) {
-                    let entry = need_now.entry(key.clone()).or_insert(0.0);
+                if need_now.contains_key(effect.as_str()) {
+                    let entry = noted(&mut need_now, key, || 0.0);
                     *entry = entry.max(*width);
                 }
                 if shown {
-                    in_view.insert(key.clone());
+                    in_view.insert(key.as_str().into());
                 }
                 if close {
-                    fine_use.insert(key.clone());
+                    fine_use.insert(key.as_str().into());
                 }
             }
         }
@@ -9769,7 +10031,7 @@ impl Painter {
             .failed
             .iter()
             .filter(|(key, (at, wait))| at.elapsed() >= *wait && !self.asked.contains_key(key.as_str()))
-            .filter_map(|(key, _)| need.get(key).filter(|width| **width > 0.0).map(|width| (key.clone(), *width)))
+            .filter_map(|(key, _)| need.get(key.as_str()).filter(|width| **width > 0.0).map(|width| (key.clone(), *width)))
             .collect();
         for (key, width) in retry {
             self.asked.insert(key.clone(), width);
@@ -9789,26 +10051,27 @@ impl Painter {
         self.shrunk.retain(|_, at| at.elapsed() < NEEDED_FOR);
         let zoom = self.zoom.0.to_bits();
         self.floors.retain(|_, at| *at == zoom);
-        let needed: HashMap<String, f64> = self.needed.iter().map(|(key, (width, _))| (key.clone(), *width)).collect();
-        let needed = |key: &str| needed.get(key).copied().unwrap_or(0.0);
+        let lately = std::mem::take(&mut self.needed);
+        let mut no_longer: Vec<String> = Vec::new();
+        let needed = |key: &str| lately.get(key).map_or(0.0, |(width, _)| *width);
         trace(|| format!("images {} MB, {} near the view, {} in it{}", total >> 20, need.len(), in_view.len(), if soon { ", soon" } else { "" }));
         // Let go of, once the rest is found
-        let mut going: std::collections::HashSet<String> = Default::default();
+        let mut going: crate::native_renderer::fast::HashSet<String> = Default::default();
         if total > budget {
             // Those not in view, needed longest ago (or never) first, and of
             // those the biggest
-            let can_go = |key: &String, img: &Img| !yet_to_run_on.contains(key) && !in_view.contains(key.as_str()) && !coarse_need.get(key).is_some_and(|(_, unfinished)| *unfinished) && !((soon || budget == 0 || key.starts_with(EFFECT)) && need.contains_key(key.as_str())) && (budget == 0 || needed(key) == 0.0) && img.image.width().max(img.image.height()) > PLACEHOLDER;
+            let can_go = |key: &String, img: &Img| !yet_to_run_on.contains(key) && !in_view.contains(key.as_str()) && !coarse_need.get(key.as_str()).is_some_and(|(_, unfinished)| *unfinished) && !((soon || budget == 0 || key.starts_with(EFFECT)) && need.contains_key(key.as_str())) && (budget == 0 || needed(key) == 0.0) && img.image.width().max(img.image.height()) > PLACEHOLDER;
             // What custom effects drew is kept under more than one key: a
             // texture kept under keys still in use stays as it is, and one
             // let go is let go under each, or making it smaller under one
             // would save nothing
             let (free, kept): (Vec<_>, Vec<_>) = self.images.iter().partition(|(key, img)| can_go(key, img));
-            let in_use: std::collections::HashSet<u32> = kept.into_iter().map(|(_, img)| img.id()).collect();
-            let mut seen = std::collections::HashSet::new();
+            let in_use: crate::native_renderer::fast::HashSet<u32> = kept.into_iter().map(|(_, img)| img.id()).collect();
+            let mut seen = crate::native_renderer::fast::HashSet::default();
             let mut aside: Vec<(Option<Instant>, usize, &String)> = free
                 .into_iter()
                 .filter(|(_, img)| !in_use.contains(&img.id()) && seen.insert(img.id()))
-                .map(|(key, img)| (self.wanted.get(key).copied(), img.bytes(), key))
+                .map(|(key, img)| (self.wanted.get(key.as_str()).copied(), img.bytes(), key))
                 .collect();
             aside.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
             // Where that's not enough, they're made as small as the view
@@ -9852,10 +10115,10 @@ impl Painter {
         let zooming = !SETTLE.saturating_sub(self.zoom.1.elapsed()).is_zero();
         let most = budget.max(seen_most());
         if zooming && budget > 0 && total > most {
-            let near = |key: &String| need_now.contains_key(key) || waited.contains(key) || seen_at.get(key).is_some_and(|at| at.elapsed() < JUST_SEEN);
+            let near = |key: &String| need_now.contains_key(key.as_str()) || waited.contains(key) || seen_at.get(key).is_some_and(|at| at.elapsed() < JUST_SEEN);
             // What custom effects drew only with all it's kept under, as below
-            let in_use: std::collections::HashSet<u32> = self.images.iter().filter(|(key, _)| key.starts_with(EFFECT) && near(key)).map(|(_, img)| img.id()).collect();
-            let mut once = std::collections::HashSet::new();
+            let in_use: crate::native_renderer::fast::HashSet<u32> = self.images.iter().filter(|(key, _)| key.starts_with(EFFECT) && near(key)).map(|(_, img)| img.id()).collect();
+            let mut once = crate::native_renderer::fast::HashSet::default();
             let mut aside: Vec<(Option<Instant>, usize, &String)> = self
                 .images
                 .iter()
@@ -9869,7 +10132,7 @@ impl Painter {
                     break;
                 }
                 total = total.saturating_sub(self.shrinks_by(key));
-                self.needed.remove(key);
+                no_longer.push(key.clone());
                 going.insert(key.clone());
             }
         }
@@ -9879,7 +10142,7 @@ impl Painter {
         // big, so they look the same. While the view moves only past the
         // budget, as those made smaller zooming out are had again zooming
         // back in
-        let mut shown = if budget > 0 { std::mem::take(&mut self.vello_shown) } else { HashMap::new() };
+        let mut shown = if budget > 0 { std::mem::take(&mut self.vello_shown) } else { HashMap::default() };
         if budget > 0 && total <= budget && self.drawn.elapsed() <= IDLE {
             self.vello_shown_before = std::mem::take(&mut shown);
         } else {
@@ -9897,7 +10160,7 @@ impl Painter {
             // drawn since may be only coarse tiles around it, which show it
             // small, while it's in view bigger, and it'd be had again and
             // again at each size
-            let asked = (width as f64 * super::vello::ASKED).max(need.get(&key).copied().unwrap_or(0.0)).max(needed(&key));
+            let asked = (width as f64 * super::vello::ASKED).max(need.get(key.as_str()).copied().unwrap_or(0.0)).max(needed(&key));
             let kept = img.image.width().max(img.image.height()) as f64;
             let fits = fitted(img.original, asked) as f64;
             if kept > fits * 2.0 && self.asked.get(&key) != Some(&asked) && !self.floors.contains_key(&key) {
@@ -9989,15 +10252,19 @@ impl Painter {
                 }
             }
             trace(|| format!("images past the budget: {} made as small as the view needs now", now.len()));
-            let keys: std::collections::HashSet<&String> = now.iter().map(|(key, _)| *key).collect();
+            let keys: crate::native_renderer::fast::HashSet<&String> = now.iter().map(|(key, _)| *key).collect();
             halve.retain(|(key, _, forced)| *forced || !keys.contains(key));
             halve.extend(now.into_iter().map(|(key, width)| (key.clone(), width, true)));
+        }
+        self.needed = lately;
+        for key in no_longer {
+            self.needed.remove(key.as_str());
         }
         let widths = halve.into_iter().map(|(key, width, forced)| (key, Some(width), forced));
         let smaller = going.into_iter().map(|key| (key, None, true)).chain(widths).map(|(key, width, forced)| Smaller { asked: self.asked.get(&key).copied(), shown: self.vello_in_view.get(&key).map(|(width, _)| *width), key, width, forced }).collect();
         if later {
             // What custom effects drew is left out above, and comes after
-            self.effects_after = (budget > 0 && !zooming && self.images.bytes() > budget).then(|| need_now.iter().filter(|(key, _)| key.starts_with(EFFECT)).map(|(key, width)| (key.clone(), *width)).collect::<HashMap<_, _>>()).filter(|needed| !needed.is_empty());
+            self.effects_after = (budget > 0 && !zooming && self.images.bytes() > budget).then(|| need_now.iter().filter(|(key, _)| key.starts_with(EFFECT)).map(|(key, width)| (key.to_string(), *width)).collect::<HashMap<_, _>>()).filter(|needed| !needed.is_empty());
             self.halve_later = smaller;
             self.smaller_found = Instant::now();
             self.drawn_since.clear();
@@ -10012,8 +10279,8 @@ impl Painter {
             // way already, which tiles that show them small wait for
             let back: Vec<(String, f64)> = need_now
                 .iter()
-                .filter(|(key, &width)| key.starts_with(EFFECT) && in_view_now.contains(key.as_str()) && self.is_lessened(key, width) && self.asked.get(key.as_str()).is_none_or(|asked| width > asked * 1.05) && self.kept.lock().unwrap().has(key))
-                .map(|(key, &width)| (key.clone(), width))
+                .filter(|(key, &width)| key.starts_with(EFFECT) && in_view_now.contains(*key) && self.is_lessened(key, width) && self.asked.get(&***key).is_none_or(|asked| width > asked * 1.05) && self.kept.lock().unwrap().has(key))
+                .map(|(key, &width)| (key.to_string(), width))
                 .collect();
             self.make_smaller_at_rest(need_now);
             self.ask(&back, None);
@@ -10038,13 +10305,15 @@ impl Painter {
         let Some(view) = self.view.as_ref().filter(|_| self.zoom.0 > 0.0) else { return };
         // Not back till all are gone: those kept smaller would then all be
         // taken for ones still to come
-        let many = &super::run::MANY_IMAGES;
+        let small = self.images.iter().filter(|(key, img)| !key.starts_with(EFFECT) && img.image.width().max(img.image.height()) <= SMALL_SIDE && !super::run::always_whole(img.original)).count();
+        let floor = super::run::floor_of(small, many_small());
+        let now_at = &super::run::IMAGE_FLOOR_NOW;
         if self.images.is_empty() {
-            many.store(false, std::sync::atomic::Ordering::Relaxed);
-        } else if self.gpu.smaller.small().held().1 * super::committed::SMALL_SLOT > many_small() && !many.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            trace(|| format!("{} images, kept smaller from now on", self.images.len()));
+            now_at.store(floor, std::sync::atomic::Ordering::Relaxed);
+        } else if now_at.fetch_min(floor, std::sync::atomic::Ordering::Relaxed) > floor {
+            trace(|| format!("{small} small images of {}, kept {floor} pixels big from now on", self.images.len()));
         }
-        let many = many.load(std::sync::atomic::Ordering::Relaxed);
+        let many = now_at.load(std::sync::atomic::Ordering::Relaxed) < super::run::floor_of(0, 0);
         let is_big = |img: &Img| {
             let side = img.image.width().max(img.image.height());
             side > PLACEHOLDER || many && side <= SMALL_SIDE
@@ -10062,7 +10331,7 @@ impl Painter {
         let seen = Rect::from_xywh(view.x as f32, view.y as f32, view.w as f32, view.h as f32);
         for (drawn_px, uses) in self.vello_uses.values() {
             for (key, width, at) in uses {
-                if let Some(widest) = big.get_mut(key.as_str()).filter(|_| Rect::intersects2(at, &seen)) {
+                if let Some(widest) = big.get_mut(&**key).filter(|_| Rect::intersects2(at, &seen)) {
                     // Tiles are drawn a level up
                     *widest = widest.max(width * (level_up(px) / drawn_px.max(1e-6)) as f64);
                 }
@@ -10074,9 +10343,9 @@ impl Painter {
         let furthest = self.tiles.keys().map(TileKey::px).reduce(f32::min).unwrap_or(0.0);
         let levels = self.between.iter().filter(|_| self.moved.elapsed() >= PAN_STILL);
         let levels: Vec<(Rect, f32, bool)> = levels.chain(self.tiles.keys().filter(|key| key.px() == furthest)).map(|key| (key.area(), key.px(), self.is_begun(key))).collect();
-        let mut coarse: HashMap<&str, (f64, bool)> = HashMap::new();
+        let mut coarse: HashMap<&str, (f64, bool)> = HashMap::default();
         for (drawn_px, uses) in self.vello_uses.values() {
-            for (key, width, at) in uses.iter().filter(|(key, ..)| big.get(key.as_str()) == Some(&0.0)) {
+            for (key, width, at) in uses.iter().filter(|(key, ..)| big.get(&**key) == Some(&0.0)) {
                 let (wide, unfinished) = coarse.entry(key).or_default();
                 let mut finest = furthest;
                 for (_, level, begun) in levels.iter().filter(|(area, ..)| Rect::intersects2(at, area)) {
@@ -10087,7 +10356,7 @@ impl Painter {
             }
         }
         let mut since = std::mem::take(&mut self.left_behind.0);
-        let mut kept_since = HashMap::new();
+        let mut kept_since = HashMap::default();
         let mut smaller = Vec::new();
         for (key, width) in big {
             let img = &self.images[key];
@@ -10135,9 +10404,9 @@ impl Painter {
     }
 
     /// Lets go of small copies of images not in `need`, past `most` bytes
-    fn drop_small(&mut self, need: HashMap<String, f64>, most: usize) {
+    fn drop_small(&mut self, need: HashMap<Name, f64>, most: usize) {
         let images = &self.images;
-        self.wanted.retain(|key, _| images.contains_key(key));
+        self.wanted.retain(|key, _| images.contains_key(&**key));
         // Small copies of images far off are let go past their own budget,
         // those needed longest ago first, and of those the biggest. The
         // biggest first, panning back and forth over a file of many images
@@ -10151,7 +10420,7 @@ impl Painter {
             .images
             .iter()
             .filter(|(key, img)| !key.starts_with(EFFECT) && !need.contains_key(key.as_str()) && img.image.width().max(img.image.height()) <= PLACEHOLDER)
-            .map(|(key, img)| (self.wanted.get(key).copied(), key.clone(), img.bytes()))
+            .map(|(key, img)| (self.wanted.get(key.as_str()).copied(), key.clone(), img.bytes()))
             .collect();
         let mut kept: usize = small.iter().map(|(.., bytes)| bytes).sum();
         if kept > most && !self.unfinished && !coming() {
@@ -10177,7 +10446,7 @@ impl Painter {
     /// were before edits, one for each step of a slider, past `most` bytes,
     /// the oldest first. Those also kept for a node that's here, or that
     /// something near the view draws, stay
-    fn drop_stand_ins(&mut self, need: &HashMap<String, f64>, most: usize) {
+    fn drop_stand_ins(&mut self, need: &HashMap<Name, f64>, most: usize) {
         let live = |key: &str| {
             need.contains_key(key) || tree_effect_of(key).is_some_and(|(id, content, _)| self.tree.as_ref().is_some_and(|tree| tree.node(id).is_some() && tree.content(id) == content))
         };
@@ -10282,7 +10551,7 @@ impl Painter {
         let Some(image) = drawn_smaller(&mut self.gpu, sheet, &img.image, (sw, sh), sampling, &paint) else {
             return total - bytes;
         };
-        let small = Img { image, original: img.original, area: img.area, opaque: img.opaque, stale: img.stale, uploaded: None, known: None };
+        let small = Img { image, original: img.original, area: img.area, opaque: img.opaque, stale: img.stale, uploaded: None, known: None, cell: None };
         let total = total - bytes + small.bytes();
         self.images.insert(key.to_string(), small);
         self.lessened.insert(key.to_string());
@@ -10312,7 +10581,7 @@ impl Painter {
         if !later.is_empty() || self.effects_after.is_some() {
             self.make_smaller(later, MAKE_SMALLER_A_PASS);
         } else if let Some((mut need, most)) = self.small_after.take() {
-            need.extend(self.drawn_since.drain().map(|key| (key, 0.0)));
+            need.extend(self.drawn_since.drain().map(|key| (key.into(), 0.0)));
             self.drop_small(need, most);
         }
         self.fitted_to = self.fitted_to.min(self.images.bytes());
@@ -10325,7 +10594,7 @@ impl Painter {
         if GATHERS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             return false;
         }
-        !self.gathering.0.is_empty() || self.gathered.0.elapsed() > GATHER_AGAIN && self.gpu.smaller.small().held() != self.gathered.1
+        !self.gathering.0.is_empty() || self.gathered.0.elapsed() > GATHER_AGAIN && self.gpu.smaller.held() != self.gathered.1
     }
 
     /// Moves a millisecond's worth of the small images left here and there in
@@ -10336,21 +10605,37 @@ impl Painter {
         let _purpose = super::gpu_census::purpose("image");
         let started = Instant::now();
         if self.gathering.0.is_empty() {
-            let from = self.gpu.smaller.small().gather();
+            let from = self.gpu.smaller.gather();
             if from.is_empty() {
-                self.gathered = (started, self.gpu.smaller.small().held());
+                self.gathered = (started, self.gpu.smaller.held());
                 return;
             }
-            trace(|| format!("{} small images to move together, of {} heaps", from.len(), self.gpu.smaller.small().held().0));
+            trace(|| format!("small images to move together out of {} textures, of {:?} heaps and sheets with them", from.len(), self.gpu.smaller.held()));
             self.gathering = (self.images.keys().filter(|key| !key.starts_with(EFFECT)).cloned().collect(), from);
         }
+        let moved = |vello: &mut Option<super::vello::Vello>, images: &Images, key: &str| {
+            #[cfg(test)]
+            GATHERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let (Some(vello), Some(img)) = (vello.as_mut(), images.get(key)) {
+                vello.moved(key, img);
+            }
+        };
         // Skia's pictures would hold on to where they were
-        let used: std::collections::HashSet<&String> = self.pictures.values().flat_map(|recorded| recorded.uses.iter().map(|(key, _)| key)).collect();
+        let used: crate::native_renderer::fast::HashSet<&String> = self.pictures.values().flat_map(|recorded| recorded.uses.iter().map(|(key, _)| key)).collect();
         while !self.gathering.0.is_empty() && started.elapsed() < GATHER_A_PASS {
             let mut moving: Vec<(String, Image)> = Vec::new();
             while moving.len() < GATHERED_AT_ONCE && started.elapsed() < GATHER_A_PASS {
                 let Some(key) = self.gathering.0.pop() else { break };
-                let Some(img) = self.images.get(&key).filter(|_| !used.contains(&key)) else { continue };
+                let Some(img) = self.images.get(&key).filter(|img| img.cell.is_some() || !used.contains(&key)) else { continue };
+                if let Some(cell) = &img.cell {
+                    if self.gathering.1.contains(&(cell.texture.as_raw() as usize)) {
+                        if let Some(cell) = self.gpu.to_cell(img, 0) {
+                            self.images.change(&key, |img| img.cell = Some(cell));
+                            moved(&mut self.vello, &self.images, &key);
+                        }
+                    }
+                    continue;
+                }
                 let at = gpu::images::get_backend_texture_from_image(&img.image, false).and_then(|(backend, _)| backend.d3d_texture_resource_info()).map(|info| info.resource.as_raw() as usize);
                 if at.is_some_and(|at| self.gathering.1.contains(&at)) {
                     moving.push((key, img.image.clone()));
@@ -10359,18 +10644,14 @@ impl Painter {
             if moving.is_empty() {
                 continue;
             }
-            let Some(moved) = self.gpu.again(&moving.iter().map(|(_, image)| image).collect::<Vec<_>>()) else {
+            let Some(again) = self.gpu.again(&moving.iter().map(|(_, image)| image).collect::<Vec<_>>()) else {
                 self.gathering = Default::default();
                 break;
             };
-            for ((key, _), image) in moving.iter().zip(moved) {
+            for ((key, _), image) in moving.iter().zip(again) {
                 let Some(image) = image else { continue };
                 self.images.moved(key, image);
-                #[cfg(test)]
-                GATHERED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if let (Some(vello), Some(img)) = (self.vello.as_mut(), self.images.get(key)) {
-                    vello.moved(key, img);
-                }
+                moved(&mut self.vello, &self.images, key);
                 if let Some(tree) = &self.tree {
                     tree.forget_patterns(Some(key));
                 }
@@ -10378,7 +10659,10 @@ impl Painter {
         }
         if self.gathering.0.is_empty() {
             self.gathering.1 = Default::default();
-            self.gathered = (Instant::now(), self.gpu.smaller.small().held());
+            if let Some(vello) = self.vello.as_mut() {
+                vello.drop_sheets();
+            }
+            self.gathered = (Instant::now(), self.gpu.smaller.held());
         }
     }
 
@@ -10434,7 +10718,7 @@ impl Painter {
                 recorded += 1;
                 continue;
             };
-            if asked == Some(width) || self.floors.contains_key(&key) || (!forced && self.grown.get(&key).is_some_and(|at| at.elapsed() < NEEDED_FOR)) {
+            if self.floors.contains_key(&key) || (!forced && self.grown.get(&key).is_some_and(|at| at.elapsed() < NEEDED_FOR)) {
                 continue;
             }
             let Some(img) = self.images.get(&key) else { continue };
@@ -10444,12 +10728,18 @@ impl Painter {
             // One nothing shows isn't had again to be a little smaller yet,
             // as what stands in for it, which isn't one of its levels
             let level = halvings > 0 && (width == 0.0 || kept >> halvings == fits);
+            // On its way as big already. One that's here to be made smaller is
+            // all the same, as it was asked for before so many had each kept
+            // smaller, see `floor_of`, and stayed twice as big for good
+            if asked == Some(width) && !level {
+                continue;
+            }
             self.asked.insert(key.clone(), width);
             if kept == fits || width == 0.0 && !level {
                 continue;
             }
             self.shrunk.insert(key.clone(), Instant::now());
-            match level.then(|| halved(&mut self.gpu, &mut sheet, img, halvings)).flatten() {
+            match level.then(|| halved(&mut self.gpu, &mut sheet, img, halvings, self.alone.contains(&key))).flatten() {
                 Some(small) => {
                     from.push(img.image.clone());
                     (made, recorded) = (made + 1, recorded + 1);
@@ -10486,7 +10776,7 @@ impl Painter {
         let _purpose = super::gpu_census::purpose("image");
         let above = (level_up(self.zoom.0) / self.zoom.0.max(1e-6)) as f64;
         // By texture, as each is kept under up to three keys
-        let mut shared: HashMap<u32, (f64, Vec<String>)> = HashMap::new();
+        let mut shared: HashMap<u32, (f64, Vec<String>)> = HashMap::default();
         for (key, img) in self.images.iter().filter(|(key, _)| key.starts_with(EFFECT)) {
             let (width, keys) = shared.entry(img.id()).or_default();
             *width = width.max(needed.get(key).copied().unwrap_or(0.0) * above);
@@ -10508,7 +10798,7 @@ impl Painter {
             if halvings == 0 {
                 continue;
             }
-            let Some(small) = halved(&mut self.gpu, &mut sheet, img, halvings) else { continue };
+            let Some(small) = halved(&mut self.gpu, &mut sheet, img, halvings, true) else { continue };
             from.push(img.image.clone());
             for key in keys {
                 self.images.change(&key, |img| img.image = small.image.clone());
@@ -10533,7 +10823,7 @@ impl Painter {
     /// again as it moves on. Each is a mipmap level of what's kept, and what's
     /// drawn with them stays as it is, as drawn again it could ask for them
     /// bigger, over and over
-    fn make_smaller_at_rest(&mut self, needed: HashMap<String, f64>) {
+    fn make_smaller_at_rest(&mut self, needed: HashMap<Name, f64>) {
         let _purpose = super::gpu_census::purpose("image");
         // Kept till the GPU has read them, as in `make_smaller`
         let mut from: Vec<Image> = Vec::new();
@@ -10542,15 +10832,15 @@ impl Painter {
         let was = self.images.bytes();
         let above = (level_up(self.zoom.0) / self.zoom.0.max(1e-6)) as f64;
         // What custom effects drew is kept under more than one key
-        let mut shared: HashMap<u32, Vec<String>> = HashMap::new();
+        let mut shared: HashMap<u32, Vec<String>> = HashMap::default();
         for (key, img) in self.images.iter().filter(|(key, _)| key.starts_with(EFFECT)) {
             shared.entry(img.id()).or_default().push(key.clone());
         }
         for (key, &width) in &needed {
-            let Some(img) = self.images.get(key).filter(|img| width > 0.0 && !img.stale) else { continue };
+            let Some(img) = self.images.get(&**key).filter(|img| width > 0.0 && !img.stale) else { continue };
             let others = shared.get(&img.id()).map_or(&[][..], Vec::as_slice);
             // The one that needs it the biggest makes it smaller for all
-            if others.iter().any(|other| needed.get(other).is_some_and(|&wider| wider > width || wider == width && other > key)) {
+            if others.iter().any(|other| needed.get(other.as_str()).is_some_and(|&wider| wider > width || wider == width && other.as_str() > &**key)) {
                 continue;
             }
             let kept = img.image.width().max(img.image.height()) as u32;
@@ -10563,10 +10853,11 @@ impl Painter {
             if kept >> halvings > fits(width) && (kept >> halvings) as f64 > 4.0 / super::vello::ASKED * width {
                 halvings += 1;
             }
-            let Some(small) = halved(&mut self.gpu, &mut sheet, img, halvings) else { continue };
+            let Some(small) = halved(&mut self.gpu, &mut sheet, img, halvings, self.alone.contains(&**key)) else { continue };
             from.push(img.image.clone());
-            for key in if others.is_empty() { std::slice::from_ref(key) } else { others } {
-                self.images.change(key, |img| img.image = small.image.clone());
+            let alone = [key.to_string()];
+            for key in if others.is_empty() { &alone[..] } else { others } {
+                self.images.change(key, |img| (img.image, img.cell) = (small.image.clone(), small.cell.clone()));
                 self.asked.remove(key);
                 self.lessened.insert(key.clone());
                 resized.push(key.clone());
@@ -10597,7 +10888,7 @@ impl Painter {
     /// for as long as any was open
     fn forget_images_closed(&mut self) {
         let trees = self.parked.iter().map(|parked| &parked.tree).chain(&self.tree);
-        let mut drawn: std::collections::HashSet<String> = trees.flat_map(Tree::images).collect();
+        let mut drawn: crate::native_renderer::fast::HashSet<String> = trees.flat_map(Tree::images).collect();
         drawn.extend(self.effect_images.values().flat_map(|on| on.images.iter().map(|(key, _)| key.clone())));
         let gone = |key: &String| !key.starts_with(EFFECT) && !drawn.contains(key);
         let images: Vec<String> = self.images.keys().filter(|key| gone(key)).cloned().collect();
@@ -11462,7 +11753,7 @@ impl Painter {
     /// drawn otherwise from zoom `from` to `to`, see `image_units`
     fn drew_with<'a>(&mut self, keys: impl IntoIterator<Item = &'a str>, unit: usize, (from, to): (f32, f32)) {
         for key in keys {
-            let span = noted(&mut self.image_units, key, HashMap::new).entry(unit).or_insert(DREW_WHOLE);
+            let span = noted(&mut self.image_units, key, HashMap::default).entry(unit).or_insert(DREW_WHOLE);
             *span = (span.0.min(from), span.1.max(to));
         }
     }
@@ -11828,19 +12119,20 @@ impl Painter {
         self.raster_bytes = 0;
     }
 
-    fn ask(&mut self, images: &[(String, f64)], at: Option<Rect>) {
+    fn ask<K: AsRef<str>>(&mut self, images: &[(K, f64)], at: Option<Rect>) {
         for (key, width) in images {
+            let key = key.as_ref();
             self.for_next.remove(key);
             if self.failed.get(key).is_some_and(|(at, wait)| at.elapsed() < *wait) {
                 continue;
             }
             let asked = self.asked.get(key).copied().unwrap_or(0.0);
             if *width > asked * 1.05 {
-                self.asked.insert(key.clone(), *width);
+                self.asked.insert(key.to_string(), *width);
                 // Kept in halvings, what's here may be as big as that takes
                 let fill = !key.starts_with(EFFECT);
                 let fits = |img: &Img| !img.stale && img.image.width().max(img.image.height()) as u32 == super::run::fitted(img.original, *width);
-                let awaited = || self.lessened.contains(key) || self.effects_waiting.iter().any(|(.., on)| on.contains(key));
+                let awaited = || self.lessened.contains(key) || self.effects_waiting.iter().any(|(.., on)| on.iter().any(|on| on == key));
                 if fill && asked > 0.0 && self.images.get(key).is_some_and(fits) && !awaited() {
                     continue;
                 }
@@ -11976,7 +12268,7 @@ impl Painter {
                     drawer.draw(child);
                     (drawer.missing_images, drawer.sharper_images, drawer.used_images, drawer.bigger_images)
                 };
-                let mut fitted = Fitted::new();
+                let mut fitted = Fitted::default();
                 let (mut missing, mut sharp, mut used, bigger) = input(&fitted);
                 // Drawn again with those bigger than it takes, as something
                 // close up had them, made as small as they'd have come for it
@@ -11985,7 +12277,7 @@ impl Painter {
                     for (image, fits) in bigger {
                         let Some(img) = self.images.get(&image) else { continue };
                         let halvings = (img.image.width().max(img.image.height()) as u32 / fits.max(1)).ilog2();
-                        if let Some(small) = halved(&mut self.gpu, &mut sheet, img, halvings) {
+                        if let Some(small) = halved(&mut self.gpu, &mut sheet, img, halvings, true) {
                             fitted.insert((image, fits), small);
                         }
                     }
@@ -12595,7 +12887,7 @@ impl Painter {
             levels.push(picture_level(whole.layer.px));
         }
         // Thumbs stay as they are only while the pictures they're of do
-        let thumbed: std::collections::HashSet<(usize, i32)> = self.thumbs.iter().map(|(&(slot, _), thumb)| (slot, thumb.picture_level)).collect();
+        let thumbed: crate::native_renderer::fast::HashSet<(usize, i32)> = self.thumbs.iter().map(|(&(slot, _), thumb)| (slot, thumb.picture_level)).collect();
         let exact: Vec<i32> = self.tiles.keys().map(|key| exact_level(key.px())).collect();
         self.pictures.retain(|&(slot, level, aa), _| {
             if aa && thumbed.contains(&(slot, level)) {
@@ -12803,7 +13095,7 @@ impl Painter {
         let size = self.gpu.size;
         let (pieces, _) = cover(&snapshot.layers, snapshot.content, view, size);
         let mut images: Vec<Option<Image>> = vec![None; snapshot.layers.len()];
-        let mut wrapped: HashMap<*const Tex, Image> = HashMap::new();
+        let mut wrapped: HashMap<*const Tex, Image> = HashMap::default();
         for piece in &pieces {
             let tex = &snapshot.layers[piece.layer].tex;
             // Once each, though layers with nothing in them share one, as

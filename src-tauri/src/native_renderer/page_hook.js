@@ -2873,7 +2873,8 @@ onmessage = async (event) => {
         // thousand in view keeps its loading screen up for minutes, waiting
         // on a round trip each. Its image host takes many more at once
         match: ["this.MAX_REQUESTS=3,this.SINATRA_BATCH_SIZE="],
-        source: (source) => source.replace("this.MAX_REQUESTS=3,this.SINATRA_BATCH_SIZE=", "this.MAX_REQUESTS=12,this.SINATRA_BATCH_SIZE="),
+        // What asks for their addresses is kept for page.js to
+        source: (source) => source.replace("this.MAX_REQUESTS=3,this.SINATRA_BATCH_SIZE=", "(window.__ligmaHook&&(window.__ligmaHook.imageManager=this)),this.MAX_REQUESTS=12,this.SINATRA_BATCH_SIZE="),
       },
       {
         // Figma's decoder draws an image it decodes larger than it'll draw

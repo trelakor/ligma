@@ -5,7 +5,8 @@
 //! only those edits, and `LIGMA_VISUAL_OWN` as in `speed::waits`, of a
 //! recording of your own
 
-use std::collections::{BTreeMap, HashMap};
+use crate::native_renderer::fast::HashMap;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -265,9 +266,9 @@ pub fn edits(scene: &Scene, only: &str, steps: usize) -> Vec<(Page, Edit)> {
         });
     }
     // All those a component's copies have of one of its shapes, all over
-    let mut by_paint: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut by_paint: HashMap<u32, Vec<u32>> = HashMap::default();
     let solid = scene.page.solid();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::native_renderer::fast::HashSet::default();
     for &frame in &siblings {
         for id in scene.page.within(frame) {
             let node = scene.page.node(id);
@@ -362,7 +363,7 @@ const APPLY: [&str; 16] =
 
 /// Tiles of a view that differ
 fn differ(a: &Picture, b: &Picture) -> usize {
-    let mut tiles = std::collections::HashSet::new();
+    let mut tiles = crate::native_renderer::fast::HashSet::default();
     for (index, (a, b)) in a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4)).enumerate() {
         if a != b {
             tiles.insert((index as u32 % SIZE.0 / 512, index as u32 / SIZE.0 / 512));
@@ -427,7 +428,7 @@ fn played(what: &str, stage: &mut Stage, frames: &[Vec<u8>], every: Duration, lo
         while on.next_if(|(_, shown)| shown < seq).is_some() {}
         late.extend(on.peek().map(|(on, ..)| ms(on.saturating_duration_since(*at))));
     }
-    let seen: std::collections::HashSet<u64> = shown.iter().map(|(_, seq)| *seq).filter(|seq| *seq >= sent[0].0).collect();
+    let seen: crate::native_renderer::fast::HashSet<u64> = shown.iter().map(|(_, seq)| *seq).filter(|seq| *seq >= sent[0].0).collect();
     let mut steps: BTreeMap<&str, f64> = BTreeMap::new();
     let mut applied = Vec::new();
     for pass in &passes {

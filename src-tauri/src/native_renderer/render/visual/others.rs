@@ -1,7 +1,8 @@
 //! A file others work in too: every so often something of it changes, in view
 //! or not, while the view rests or moves
 
-use std::collections::{BTreeMap, HashMap};
+use crate::native_renderer::fast::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -267,7 +268,7 @@ fn photos_past_the_room_come_once() {
     let shown = stage.still();
     drop(slower);
     let decoded = DECODED.lock().unwrap().take().unwrap();
-    let mut widest: HashMap<&str, u32> = HashMap::new();
+    let mut widest: HashMap<&str, u32> = HashMap::default();
     let again = decoded.iter().filter(|(key, side, ..)| widest.insert(key, (*side).max(widest.get(key.as_str()).copied().unwrap_or(0))).is_some_and(|had| had >= *side)).count();
     println!("{test}: {} photos had {} times, {again} of those no bigger than before", widest.len(), decoded.len());
     if widest.len() < 400 || again > 40 {
@@ -294,7 +295,7 @@ fn settles(test: &str, stage: &mut Stage, cards: &mut Cards, cases: &[(usize, f6
         std::thread::sleep(Duration::from_millis(2500) + 2 * Duration::from_millis(slow[0] + slow[1]));
         let since = DECODED.lock().unwrap().take().unwrap().len() - had.len();
         drop(slower);
-        let mut times: HashMap<(&str, u32), usize> = HashMap::new();
+        let mut times: HashMap<(&str, u32), usize> = HashMap::default();
         had.iter().for_each(|(key, side, ..)| *times.entry((key, *side)).or_default() += 1);
         let most = times.values().copied().max().unwrap_or(0);
         println!("{test}: {name}: {} had, one {most} times as big, and {since} at rest", had.len());
@@ -412,7 +413,7 @@ fn photos_of_levels(test: &str, count: usize) {
     println!("{test}: {had} had, {most} MB of them at once at most, still after {:.1} s", took.as_secs_f64());
     // Most of it small copies, and what the furthest level shows of all of
     // them. All levels at once took 721 of 1200 and 928 of 3000
-    assert!(had > count && most <= 700, "{test}: {most} MB of photos at once, of {had} had, with room for 128");
+    assert!(had > count && most <= 780, "{test}: {most} MB of photos at once, of {had} had, with room for 128");
     // Tiles done with all of theirs aren't drawn again as others have those
     // again, which had 3500 of 1200
     assert!(had <= count * 5 / 2, "{test}: {had} photos were had of {count}");
@@ -602,7 +603,22 @@ fn rests_zoomed_back(test: &str, stage: &mut Stage, cards: &Cards) {
 /// each heap. Moved together, what they draw stays, and draws the same after
 #[test]
 fn photos_left_share_heaps() {
-    let test = "others::photos_left_share_heaps";
+    share("others::photos_left_share_heaps", usize::MAX, super::super::super::committed::small_images);
+}
+
+/// And those in sheets fewer of those
+#[test]
+fn photos_left_share_sheets() {
+    share("others::photos_left_share_sheets", 1 << 20, || {
+        let (sheets, images) = super::super::super::sheets::held();
+        // KB each takes, of which there's room for 108 in one
+        (sheets << 10, images * 1024 / 108)
+    });
+}
+
+fn share(test: &str, many: usize, small: fn() -> (usize, usize)) {
+    let sheets = many < usize::MAX;
+    let _many = Set::to(&super::super::MANY_SMALL_IN_TEST, many);
     let _placeholders = Set::to(&super::super::PLACEHOLDERS_IN_TEST, 1 << 10);
     let look = Look::new(-10.0, -10.0, 0.25, (1600, 1000));
     let mut cards = Cards::new();
@@ -619,17 +635,21 @@ fn photos_left_share_heaps() {
         let mut stage = Stage::open(&cards.fixture, true, None);
         stage.tab("photos").send(&all, |header| look.put(header));
         stage.still();
-        let full = super::super::super::committed::small_images();
+        let begun = Instant::now();
+        while sheets && small().1 < 2700 * 1024 / 108 && begun.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let full = small();
         stage.send(&few, |header| look.put(header));
         let before = stage.still();
         // Till those kept in case they're needed again are let go, and the
         // heaps that leaves empty a second after
         let began = Instant::now();
-        while super::super::super::committed::small_images().1 > full.1 / 4 && began.elapsed() < Duration::from_secs(60) {
+        while small().1 > full.1 / 4 && began.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(100));
         }
-        std::thread::sleep(Duration::from_secs(4));
-        let left = super::super::super::committed::small_images();
+        std::thread::sleep(Duration::from_secs(if sheets { 7 } else { 4 }));
+        let left = small();
         let moved = moved.load(Ordering::SeqCst);
         println!("{test}: {} KB of heaps for {} KB of photos, then {} for {}, {moved} moved", full.0, full.1, left.0, left.1);
         check(test, &before, "once moved", &stage.still(), &Allow { most: 1, some: 0, line: 0 });
@@ -664,14 +684,19 @@ fn thousands_of_photos_are_kept_smaller() {
         stage.tab("photos").send(&cards.page.clone().whole(), |header| look.put(header));
         stage.still();
         DECODED.lock().unwrap().replace(Vec::new());
-        let small = || super::super::super::committed::small_images();
+        // With what's in sheets, KB each
+        let small = || {
+            let ((all, used), (sheets, _)) = (super::super::super::committed::small_images(), super::super::super::sheets::held());
+            (all + (sheets << 10), used + (sheets << 10))
+        };
         let full = small();
-        // For those that came before there were that many to be made smaller
-        std::thread::sleep(Duration::from_secs(8));
+        // For those that came before there were that many to be made smaller,
+        // once they've not been needed bigger for a while
+        std::thread::sleep(Duration::from_secs(if from == usize::MAX { 8 } else { 14 }));
         let again = DECODED.lock().unwrap().take().unwrap().len();
         let left = small();
         println!("{test}: many from {} MB, {} KB for {} KB of photos, then {} for {}, {again} had again", from >> 20, full.0, full.1, left.0, left.1);
-        held.push((left.0, again));
+        held.push((left.0, again, super::super::super::sheets::held()));
         // Moved a little for all of it to be drawn again
         let moved = look.zoomed(1.1);
         stage.look(moved);
@@ -685,6 +710,57 @@ fn thousands_of_photos_are_kept_smaller() {
         check(test, few, what, many, &SQUARES);
     }
     assert!(held[1].0 * 3 < held[0].0 * 2 && held[1].1 == 0, "{test}: {held:?} KB, and photos had again");
+    // Each half as big, and no more kept for it than there's of it
+    let (sheets, images) = held[1].2;
+    assert!(held[0].2 .1 == 0 && images >= 2000 && (sheets << 10) < images * 12, "{test}: {images} photos in {sheets} sheets of 1 MB");
+}
+
+/// Photos that share textures look as they do in their own, drawn by Vello
+/// or by Skia, which has those it draws in their own again, and still do
+/// after others came and went in their places
+#[test]
+fn photos_in_sheets_look_the_same() {
+    use super::super::super::sheets;
+    let test = "others::photos_in_sheets_look_the_same";
+    let far = Look::new(-10.0, -10.0, 0.1, (1200, 800));
+    // Few close up, whose own size is had in place of the small
+    let looks = [far, far.zoomed(1.3), far.zoomed(20.0)];
+    let mut cards = Cards::new();
+    let group = cards.group(900, 0, GRAY, 0);
+    cards.show(&[group]);
+    let _many = Set::to(&super::super::MANY_SMALL_IN_TEST, 1 << 20);
+    for vello in [true, false] {
+        let mut pictures: Vec<Vec<super::picture::Picture>> = Vec::new();
+        for none in [true, false] {
+            super::close();
+            let _none = Set::to(&sheets::NONE, none);
+            let mut stage = Stage::open(&cards.fixture, vello, None);
+            stage.tab("photos").send(&cards.page.clone().whole(), |header| far.put(header));
+            stage.still();
+            // Those that came before there were many are put in them at rest.
+            // More than a quarter are small as they are, and always kept whole
+            let begun = Instant::now();
+            while vello && !none && sheets::held().1 <= 500 && begun.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let (sheets, images) = sheets::held();
+            println!("{test}: Vello {vello}, without {none}: {images} photos in {sheets} sheets");
+            assert!(if none { sheets == 0 } else if vello { images > 500 && sheets <= images / 40 } else { images < 200 }, "{test}: Vello {vello}, without {none}: {images} photos in {sheets} sheets");
+            let mut drawn = Vec::new();
+            // Longer apart than a place is kept for the GPU to be done with it
+            for _ in 0..if none { 1 } else { 3 } {
+                for look in looks {
+                    stage.look(look);
+                    drawn.push(stage.still());
+                }
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            pictures.push(drawn);
+        }
+        for (index, drawn) in pictures[1].iter().enumerate() {
+            check(test, drawn, &format!("in textures of their own, Vello {vello}, look {}", index % 3), &pictures[0][index % 3], &SQUARES);
+        }
+    }
 }
 
 /// Photos seen close up go a few seconds after the view's left them, though

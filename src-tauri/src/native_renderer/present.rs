@@ -922,7 +922,7 @@ static PUT_TOGETHER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 /// `snapshot` where it has them, as they were if nothing's changed since,
 /// otherwise all of them. And whether `snapshot` has each
 fn as_of(before: &Snapshot, snapshot: &Snapshot) -> Vec<(Layer, bool)> {
-    let now: std::collections::HashMap<(usize, i32, i32, u32), &Layer> = snapshot.layers.iter().map(|layer| (key_of(layer), layer)).collect();
+    let now: crate::native_renderer::fast::HashMap<(usize, i32, i32, u32), &Layer> = snapshot.layers.iter().map(|layer| (key_of(layer), layer)).collect();
     before
         .layers
         .iter()
@@ -974,7 +974,7 @@ fn extended(before: &Arc<Snapshot>, latest: &Arc<Snapshot>, view: &View, size: (
     if hole.is_none() || before.tab != latest.tab {
         return (before.clone(), pieces, hole, undrawn);
     }
-    let has: std::collections::HashSet<_> = before.layers.iter().map(key_of).collect();
+    let has: crate::native_renderer::fast::HashSet<_> = before.layers.iter().map(key_of).collect();
     let mut layers = before.layers.to_vec();
     layers.extend(latest.layers.iter().filter(|layer| !has.contains(&key_of(layer))).map(|layer| Layer { edits: Some(latest.edits), ..layer.clone() }));
     let (pieces, hole, undrawn) = cover_over(&layers, before.layers.len(), latest.content, view, size);
@@ -1183,7 +1183,7 @@ pub struct Screen {
     buffers: Vec<(Surface, BackendRenderTarget)>,
     size: (u32, u32),
     /// The render thread's textures as this context's images
-    images: std::collections::HashMap<usize, (Arc<Tex>, Image)>,
+    images: crate::native_renderer::fast::HashMap<usize, (Arc<Tex>, Image)>,
     patterns: Patterns,
     queue: ID3D12CommandQueue,
     /// Passes each frame's number once the GPU has drawn it
@@ -1338,7 +1338,7 @@ impl Screen {
             waitable,
             buffers: Vec::new(),
             size: (width.max(1), height.max(1)),
-            images: std::collections::HashMap::new(),
+            images: crate::native_renderer::fast::HashMap::default(),
             patterns: Patterns::new(),
             covered: None,
             queue,

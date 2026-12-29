@@ -3,7 +3,7 @@
 //! nothing built in for are small SkSL programs
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 
 use skia_safe::image_filters::CropRect;
 use skia_safe::{
@@ -751,6 +751,9 @@ pub struct Img {
     /// The id it's still known by, once moved to where `image` is, that one's
     /// id with it, see `Img::moved`
     pub known: Option<(u32, u32)>,
+    /// Where it is with others in a texture, `image` having none of its
+    /// pixels, which only Vello draws from, see `sheets.rs`
+    pub cell: Option<std::sync::Arc<super::sheets::Cell>>,
 }
 
 impl Img {

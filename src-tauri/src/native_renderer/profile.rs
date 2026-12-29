@@ -1,7 +1,7 @@
 //! Dev tools: samples the render thread's stack every millisecond, with
 //! `LIGMA_NATIVE_PROFILE=1`, for `profile` to report where its time goes
 
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -103,7 +103,7 @@ fn sample() {
         let mut samples = SAMPLES.lock().unwrap();
         let samples = samples.get_or_insert_with(Default::default);
         samples.count += 1;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = crate::native_renderer::fast::HashSet::default();
         for (i, &(pc, base)) in frames[..depth].iter().enumerate() {
             samples.bases.insert(pc, base);
             if i == 0 {

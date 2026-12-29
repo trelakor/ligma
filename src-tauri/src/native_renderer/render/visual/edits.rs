@@ -285,7 +285,7 @@ macro_rules! edits {
 fn whole_view_on_the_grid() {
     for shown in [40, 300, 512, 720, 1000, 1080, 1600, 2560, 3840] {
         let spare = shown / 16;
-        let sizes: std::collections::HashSet<i32> = (-300..300)
+        let sizes: crate::native_renderer::fast::HashSet<i32> = (-300..300)
             .map(|at| {
                 let (start, size) = whole_along(at - spare, at + shown + spare, (at, at + shown));
                 assert!(start.rem_euclid(PATCH_GRID) == 0 && start <= at && start + size >= at + shown, "{start} and {size} for {shown} at {at}");

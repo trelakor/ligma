@@ -103,6 +103,8 @@ vello = { version = "=0.11.0", default-features = false, features = ["wgpu"] }
 bytemuck = "1"
 # The experimental native renderer (src/native_renderer): Skia on D3D12,
 # and the GPU memory counters it shows (PDH, above)
+# Maps of images and nodes looked in thousands of times a frame
+rustc-hash = "2"
 skia-safe = { version = "0.157", features = ["d3d"] }
 # Figma's interface font, which comes as WOFF2, for what the native
 # renderer draws over the canvas (src/native_renderer/overlay.rs)

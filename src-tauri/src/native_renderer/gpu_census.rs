@@ -3,7 +3,7 @@
 //! it, and dropped from the count once let go, so `census` can say what
 //! holds the process's GPU memory
 
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -467,7 +467,7 @@ unsafe extern "system" fn heap1(this: *mut c_void, desc: *const D3D12_HEAP_DESC,
 pub fn sums() -> HashMap<String, (u64, u64)> {
     let live = live().lock().unwrap();
     let kind = |entry: &Entry| format!("{} {} on {}", entry.kind, entry.purpose, entry.thread);
-    let mut sums: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut sums: HashMap<String, (u64, u64)> = HashMap::default();
     for entry in live.values() {
         if entry.heap == 0 {
             sums.entry(kind(entry)).or_default().0 += entry.bytes;
@@ -486,8 +486,8 @@ pub fn report() -> String {
     let live = live().lock().unwrap();
     let mb = |bytes: u64| bytes as f64 / 1e6;
     let kind = |entry: &Entry| format!("{} {} on {}", entry.kind, entry.purpose, entry.thread);
-    let mut used: HashMap<usize, u64> = HashMap::new();
-    let mut inside: HashMap<String, HashMap<String, (u64, usize)>> = HashMap::new();
+    let mut used: HashMap<usize, u64> = HashMap::default();
+    let mut inside: HashMap<String, HashMap<String, (u64, usize)>> = HashMap::default();
     for entry in live.values().filter(|entry| entry.heap != 0) {
         *used.entry(entry.heap).or_default() += entry.bytes;
         let (width, height, format) = entry.shape;
@@ -501,7 +501,7 @@ pub fn report() -> String {
             *sum = (sum.0 + entry.bytes, sum.1 + 1);
         }
     }
-    let mut sums: HashMap<String, (u64, usize, u64)> = HashMap::new();
+    let mut sums: HashMap<String, (u64, usize, u64)> = HashMap::default();
     for (object, entry) in live.iter().filter(|(_, entry)| entry.heap == 0) {
         let sum = sums.entry(kind(entry)).or_default();
         *sum = (sum.0 + entry.bytes, sum.1 + 1, sum.2 + used.get(object).copied().unwrap_or(0));
@@ -523,7 +523,7 @@ pub fn report() -> String {
         }
     }
     // The commonest shapes of textures, which says what they're for
-    let mut shapes: HashMap<(u64, u32, i32, &'static str), (u64, usize)> = HashMap::new();
+    let mut shapes: HashMap<(u64, u32, i32, &'static str), (u64, usize)> = HashMap::default();
     for entry in live.values().filter(|entry| entry.shape.0 > 0 && (entry.kind == "texture" || entry.kind == "buffer")) {
         let sum = shapes.entry((entry.shape.0, entry.shape.1, entry.shape.2, entry.purpose)).or_default();
         sum.0 += entry.bytes;

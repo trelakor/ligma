@@ -1,7 +1,7 @@
 //! The renderer with no window: the thread that draws, as the app runs it,
 //! fed frames Figma sent as they were recorded, and what it would show
 
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -50,7 +50,7 @@ impl Fixture {
         use std::io::Read;
         let file = std::fs::File::open(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         let mut zip = zip::ZipArchive::new(file).unwrap();
-        let mut fixture = Fixture { meta: Value::Null, frames: Vec::new(), images: HashMap::new(), code: HashMap::new() };
+        let mut fixture = Fixture { meta: Value::Null, frames: Vec::new(), images: HashMap::default(), code: HashMap::default() };
         for index in 0..zip.len() {
             let mut entry = zip.by_index(index).unwrap();
             let name = entry.name().to_string();
@@ -119,7 +119,7 @@ impl Fixture {
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95).encode_image(&image).unwrap();
             out
         };
-        Fixture { meta: Value::Null, frames: Vec::new(), images: self.images.iter().map(|(hash, bytes)| (hash.clone(), resized(bytes))).collect(), code: HashMap::new() }
+        Fixture { meta: Value::Null, frames: Vec::new(), images: self.images.iter().map(|(hash, bytes)| (hash.clone(), resized(bytes))).collect(), code: HashMap::default() }
     }
 
     /// With `other` in place of each image `which` is true of
@@ -136,7 +136,7 @@ impl Fixture {
             image.resize_exact(image.width() * by, image.height() * by, image::imageops::FilterType::Triangle).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
             out
         };
-        Fixture { meta: Value::Null, frames: Vec::new(), images: self.images.iter().map(|(hash, bytes)| (hash.clone(), enlarged(bytes))).collect(), code: HashMap::new() }
+        Fixture { meta: Value::Null, frames: Vec::new(), images: self.images.iter().map(|(hash, bytes)| (hash.clone(), enlarged(bytes))).collect(), code: HashMap::default() }
     }
 }
 

@@ -4,7 +4,7 @@
 //! image. What they draw is kept whole, compressed once the thread's idle,
 //! so another size of it doesn't run them again
 
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -41,10 +41,10 @@ pub struct Results {
     /// Those of `kept` whose node has gone, there till the view's been left
     /// alone for long. Figma sends nodes again as others as a file loads,
     /// whose effects would run again on the same
-    gone: std::collections::HashSet<String>,
+    gone: crate::native_renderer::fast::HashSet<String>,
     clock: u64,
     /// Runs asked for of what's since changed or gone, not to be run
-    pub stale: std::collections::HashSet<String>,
+    pub stale: crate::native_renderer::fast::HashSet<String>,
     /// The last run asked for of each key that's yet to end, by number
     coming: HashMap<String, u64>,
     /// And the last asked for before what it draws changed, as an image came
@@ -239,7 +239,7 @@ impl Results {
     #[cfg(test)]
     pub fn bytes(&self) -> [usize; 2] {
         // Once each, however many share them
-        let mut all = std::collections::HashSet::new();
+        let mut all = crate::native_renderer::fast::HashSet::default();
         self.kept.values().fold([0; 2], |[memory, files], full| match &full.data {
             Pixels::Raw(bytes) | Pixels::Compressed(bytes) => [memory + bytes.len() * all.insert(Arc::as_ptr(bytes) as usize) as usize, files],
             Pixels::Put(put) => [memory, files + put.bytes * all.insert(Arc::as_ptr(put) as usize) as usize],
@@ -341,7 +341,7 @@ impl Results {
         self.kept.insert(key.to_string(), full);
         // Once each, however many nodes share it, as each counted for its own
         // put out what the others would have shared, to be run again
-        let mut all: HashMap<usize, (u64, usize)> = HashMap::new();
+        let mut all: HashMap<usize, (u64, usize)> = HashMap::default();
         for full in self.kept.values() {
             let (used, _) = all.entry(full.data.at()).or_insert((0, full.counted()));
             *used = full.used.max(*used);
@@ -420,7 +420,7 @@ pub fn spawn(jobs: Receiver<Job>, messages: Sender<Msg>, adapter: Result<wgpu::A
         .stack_size(16 << 20)
         .spawn(move || {
             super::shader_cache::install();
-            run(Hosted { adapter, host: None, code: HashMap::new() }, jobs, messages, fetch, kept);
+            run(Hosted { adapter, host: None, code: HashMap::default() }, jobs, messages, fetch, kept);
         });
     if let Err(error) = started {
         log::warn!("native renderer: effects thread: {error}");
@@ -502,7 +502,7 @@ fn wait_while(held: impl Fn() -> bool) {
 fn run(mut hosted: Hosted, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fetch, kept: Kept) {
     // Code that couldn't be had, and when: not asked for again for a while,
     // as a tab that didn't answer may have crashed and loaded again since
-    let mut missing: HashMap<String, (String, Instant)> = HashMap::new();
+    let mut missing: HashMap<String, (String, Instant)> = HashMap::default();
     loop {
         let first = match jobs.try_recv() {
             Ok(job) => job,
@@ -804,7 +804,7 @@ pub(super) fn shrunk(pixels: &[u8], width: u32, height: u32, scale: f32, shown: 
     // A pixel to a pixel at its scale, so the last column and row, which the
     // box only partly covers, reach a little past it
     let area = Rect::from_wh(width as f32 / scale, height as f32 / scale);
-    Ok(Img { image, original: (width, height), area: Some(area), opaque: false, stale: false, uploaded: None, known: None })
+    Ok(Img { image, original: (width, height), area: Some(area), opaque: false, stale: false, uploaded: None, known: None, cell: None })
 }
 
 /// Premultiplied `pixels`, `width` by `height`, half the size, each pixel
@@ -914,13 +914,13 @@ mod tests {
     #[test]
     fn pixels_told_apart() {
         let pixels: Vec<u8> = (0..1003u32).map(|at| (at * 7 % 251) as u8).collect();
-        let mut seen = std::collections::HashSet::from([told_apart(&pixels), told_apart(&pixels[1..]), told_apart(&[&pixels[..], &[0]].concat())]);
+        let mut seen: crate::native_renderer::fast::HashSet<_> = [told_apart(&pixels), told_apart(&pixels[1..]), told_apart(&[&pixels[..], &[0]].concat())].into_iter().collect();
         for bit in 0..pixels.len() * 8 {
             let mut other = pixels.clone();
             other[bit / 8] ^= 1 << (bit % 8);
             seen.insert(told_apart(&other));
         }
-        let [first, second] = [0, 1].map(|part| seen.iter().map(|hash| hash[part]).collect::<std::collections::HashSet<_>>().len());
+        let [first, second] = [0, 1].map(|part| seen.iter().map(|hash| hash[part]).collect::<crate::native_renderer::fast::HashSet<_>>().len());
         assert_eq!([seen.len(), first, second], [pixels.len() * 8 + 3; 3]);
     }
 

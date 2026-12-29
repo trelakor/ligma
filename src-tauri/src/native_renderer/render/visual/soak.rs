@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::super::super::rt::IdMap;
-use super::super::super::{committed, gpu_census, run};
+use super::super::super::{committed, gpu_census};
 use super::super::{Painter, OUTDATED, PASSES};
 use super::heap::{self, heaps};
 use super::memory::gpu_used;
@@ -354,7 +354,7 @@ fn lasts(or: u64) -> Duration {
 /// All the files' images and effects at once, as one renderer has them all,
 /// and as many threads as the app has images come on
 fn opened(files: &[File], edits: &[File]) -> Stage {
-    FETCHES.store(run::FETCHES, Ordering::Relaxed);
+    FETCHES.store(super::super::FETCHES_LEAST, Ordering::Relaxed);
     let all: Vec<_> = files.iter().chain(edits).map(|file| file.fixture.clone()).collect();
     Stage::open(&all[0].with(&all[1..]), true, None)
 }

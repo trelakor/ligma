@@ -7,7 +7,7 @@
 //! Self-contained, so it can be tried on its own
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -1129,7 +1129,7 @@ impl Host {
                 caught.push(error.to_string());
             }
         }));
-        let gpu = Rc::new(RefCell::new(Gpu { device, queue, objects: HashMap::new(), next: 0, owners: HashMap::new(), owner: None, errors, scopes: Vec::new(), logs: Vec::new(), ops: HashMap::new(), most: (0, 0), keys: HashMap::new(), made: HashMap::new() }));
+        let gpu = Rc::new(RefCell::new(Gpu { device, queue, objects: HashMap::default(), next: 0, owners: HashMap::default(), owner: None, errors, scopes: Vec::new(), logs: Vec::new(), ops: HashMap::default(), most: (0, 0), keys: HashMap::default(), made: HashMap::default() }));
         let runtime = Runtime::new().map_err(|error| error.to_string())?;
         runtime.set_memory_limit(512 << 20);
         runtime.set_max_stack_size(4 << 20);

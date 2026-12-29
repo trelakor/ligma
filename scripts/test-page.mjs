@@ -589,6 +589,53 @@ await check("images are handed over whole in memory shared with Ligma, or as req
     });
   }
 });
+await check("the addresses of many images are looked up ahead, a few lookups at once and each once", async () => {
+  const images = new Map(Array.from({ length: 950 }, (_, nth) => new Uint8Array(new Uint32Array([nth, 1, 2]).buffer)).map((bytes) => [createHash("sha1").update(bytes).digest("hex"), bytes]));
+  const hashes = [...images.keys()];
+  const lookups = [];
+  let now = 0;
+  let most = 0;
+  let fails = false;
+  const had = page.__ligmaHook;
+  page.__ligmaHook = {
+    ...had,
+    imageManager: {
+      resolveImageUrls: async (some) => {
+        lookups.push(some);
+        most = Math.max(most, ++now);
+        await wait(20);
+        now--;
+        if (fails) throw new Error("offline");
+        return { s3_urls: Object.fromEntries(some.map((hash) => [hash, `https://files.test/img/${hash.slice(0, 4)}/${hash.slice(4, 8)}/${hash.slice(8)}`])) };
+      },
+    },
+  };
+  const answer = async (url) => ({ ok: true, arrayBuffer: async () => images.get(/\/img\/(.*)$/.exec(url)[1].replaceAll("/", "")).slice().buffer });
+  const come = async (native, key) => {
+    const since = performance.now();
+    while (native.status(key).state === "pending" && performance.now() - since < 3000) await wait(5);
+    return native.status(key).state;
+  };
+  try {
+    await withWorker(answer, async (native) => {
+      native.addresses(hashes.slice(0, 600));
+      native.addresses(hashes.slice(500, 900));
+      is(await come(native, native.image(hashes[899])), "done", "one asked for before its address came");
+      is(await come(native, native.image(hashes[0])), "done", "one asked for after");
+      is(lookups.length, 9, "lookups");
+      is(new Set(lookups.flat()).size, lookups.flat().length, "looked up once each");
+      is(most, 4, "lookups at once");
+      fails = true;
+      native.addresses(hashes.slice(900));
+      await wait(40);
+      fails = false;
+      native.addresses(hashes.slice(900));
+      is(await come(native, native.image(hashes[949])), "done", "one whose lookup failed before");
+    });
+  } finally {
+    page.__ligmaHook = had;
+  }
+});
 await check("images kept on the disk aren't downloaded, unless they can't be read", async () => {
   const images = madeUp(3, 70_000);
   const [kept, gone, missing] = images.keys();

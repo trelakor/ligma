@@ -4,7 +4,7 @@
 //!
 //! Off unless `LIGMA_IMAGE_FILES` is set
 
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::fs::File;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -54,7 +54,7 @@ impl Pages {
         let page = pages.entry(tab.into()).or_default();
         let first = page.id != asked.page;
         if first {
-            *page = Page { id: asked.page.clone(), files: HashMap::new() };
+            *page = Page { id: asked.page.clone(), files: HashMap::default() };
         }
         let (mut ready, mut look) = (Vec::new(), Vec::new());
         for (hash, digest) in asked.files {

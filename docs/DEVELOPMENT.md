@@ -70,7 +70,7 @@ Figma's page changes all the time, so a script that looks for something in it as
 
 ## Testing what the native renderer draws
 
-`npm run test:renderer` draws pages and edits recorded from Figma with Ligma's renderer, in a window that's never shown, and checks every pixel. All of it takes about eight minutes on Windows, at idle priority so the computer stays usable, and part of it seconds:
+`npm run test:renderer` draws pages and edits recorded from Figma with Ligma's renderer, in a window that's never shown, and checks every pixel. All of it takes about twenty minutes on Windows, at idle priority so the computer stays usable, and part of it seconds:
 
 ```powershell
 npm run test:renderer                   # everything
@@ -79,6 +79,7 @@ npm run test:renderer -- --accept text  # what's drawn now is right, keep it
 npm run test:renderer -- --speed        # GPU time of some scenes against the last run
 npm run test:renderer -- --waits dense  # how long a frame waits for the GPU while a busy scene's drawn
 npm run test:renderer -- --steady photos  # how even frames are while a file opens and after, and what held them up
+npm run test:renderer -- --crowd         # how long thousands of small photos take to draw, and what memory
 npm run test:renderer -- --software     # without a GPU
 npm run test:renderer -- --checks       # with D3D12 checking what it's asked, as for memory freed too soon, failing a test on what it finds
 npm run test:renderer -- --no-build     # with the last build

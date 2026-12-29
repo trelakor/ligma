@@ -3,7 +3,7 @@
 //! finds goes to the trace, and what's wrong rather than only slow to the
 //! log too. In tests, that fails the one running (scripts/test-renderer.mjs)
 
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::ffi::{c_void, CStr};
 use std::sync::Mutex;
 

@@ -132,7 +132,7 @@ fn change(page: &mut Page, random: &mut Random) -> Option<(String, Vec<u8>)> {
     if kind == 12 {
         // Another mode of variables: every color another, all at once
         let filled = which(&|node| node.op() == "FILL" && painted(node).is_some_and(|paint| solid.contains(&paint)));
-        let mut now: HashMap<u32, u32> = HashMap::new();
+        let mut now: HashMap<u32, u32> = HashMap::default();
         let sent = page.edit(&filled, |page, _, node| {
             let paint = painted(node).unwrap();
             let paint = *now.entry(paint).or_insert_with(|| page.paint(paint, [random.unit(), random.unit(), random.unit()]));
@@ -407,7 +407,7 @@ fn arriving(name: &str, seed: u64, times: usize, split: Option<u32>) -> Vec<Stri
     let mut random = Random::seeded(seed);
     let looks = LOOKS.map(|(x, y, scale)| Look::new(x, y, scale, (820, 720)).on_pixels());
     let mut stage = Stage::open(&fixture, true, split);
-    let mut truths = HashMap::new();
+    let mut truths: HashMap<_, _> = HashMap::default();
     let mut off = Vec::new();
     // Passes stop for as long as a tile's drawn where the processor does
     let pause = Duration::from_millis(if super::software() { 1500 } else { 40 });

@@ -1,7 +1,7 @@
 //! Runs the native renderer: the threads that keep the scene and viewport in
 //! step with the Figma tab, and the dev tools
 
-use std::collections::{HashMap, HashSet};
+use crate::native_renderer::fast::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -56,7 +56,7 @@ struct Ctx {
     parked: Mutex<Vec<String>>,
     /// Tabs closed since `sync` last looked
     closed: Mutex<Vec<String>>,
-    hooked: Mutex<std::collections::HashSet<String>>,
+    hooked: Mutex<crate::native_renderer::fast::HashSet<String>>,
     /// The tab handing over frames of Figma's render tree, and when it was
     /// asked to
     framing: Mutex<Option<(String, Instant)>>,
@@ -105,7 +105,7 @@ struct Pushed {
     bodies: Mutex<Bodies>,
     arrived: Condvar,
     /// Tabs whose requests to that address Ligma answers
-    tabs: Mutex<std::collections::HashSet<String>>,
+    tabs: Mutex<crate::native_renderer::fast::HashSet<String>>,
 }
 
 fn pushed() -> &'static Pushed {
@@ -485,7 +485,7 @@ fn take_frames(ctx: Arc<Ctx>) {
         *ctx.given_up.lock().unwrap() = framing;
         stop_framing(&ctx, Stop::GivenUp);
     };
-    let mut tabs: HashMap<String, Tab> = HashMap::new();
+    let mut tabs: HashMap<String, Tab> = HashMap::default();
     let mut drawn: Option<String> = None;
     let mut asked: Option<Instant> = None;
     let mut resyncs = Resyncs::default();
@@ -1265,7 +1265,7 @@ fn open(app: &AppHandle) -> Result<(), String> {
     spawn("native-view", ctx.clone(), poll_view);
     spawn("native-frames", ctx.clone(), take_frames);
     // Images come from the page in parallel, as each mostly waits on it
-    for _ in 0..FETCHES {
+    for _ in 0..super::render::FETCHES_MOST {
         let requests = requests.clone();
         spawn("native-fetch", ctx.clone(), move |ctx| fetch(ctx, requests));
     }
@@ -2169,8 +2169,9 @@ fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
             continue;
         };
         let here = || !ctx.stop.load(Ordering::Relaxed) && current(&ctx).is_some_and(|shown| shown.label() == webview.label());
+        look_up_ahead(&webview, &requests);
         super::mark(|| format!("image {} asked", key.get(..8).unwrap_or(&key)));
-        let fetched = fetch_image(&ctx, &webview, Some(&requests.uploads), &key, width, here);
+        let fetched = fetch_image(&ctx, &webview, Some(&requests), &key, width, here);
         requests.fetched(&key, width, fetched.as_ref().ok().map(|(img, _)| img.original));
         match fetched {
             // The next image is decoded only once this one's on the GPU, which
@@ -2195,10 +2196,20 @@ fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
 /// Longer than anything's waited for that's told of
 const NEVER: Duration = Duration::from_secs(3600);
 
-/// Images read from the page at once. Each waits 0.2 s for the first of it to
-/// come, so with 12 half the time went by with nothing coming
-pub(super) const FETCHES: usize = 24;
-/// Of those, decoded at once, as more would take the cores Figma's page
+/// With thousands of images waiting, has the page look up the addresses of
+/// those fetched next, but for those on disk already
+fn look_up_ahead(webview: &Webview, requests: &super::render::Requests) {
+    let mut hashes: Vec<String> = requests.ahead();
+    for key in &mut hashes {
+        key.truncate(key.find('#').unwrap_or(key.len()));
+    }
+    hashes.retain(|hash| hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && small_path(hash).is_none_or(|path| small_at(&path).is_none()));
+    if !hashes.is_empty() {
+        let _ = webview.eval(format!("window.__ligmaNative?.addresses?.({})", serde_json::to_string(&hashes).unwrap()));
+    }
+}
+
+/// Of the images fetched, decoded at once, as more would take the cores Figma's page
 /// and the renderer need
 const DECODES: usize = 8;
 
@@ -2322,7 +2333,7 @@ fn used_by(hash: &str, file: String) {
 /// Once a file's closed, removes the images on disk that only files that
 /// aren't `open` have past `most` bytes of them, those of the file closed
 /// longest ago first
-fn let_go_of_closed(open: &HashSet<String>, now: Instant, most: u64) {
+fn let_go_of_closed<S: std::hash::BuildHasher>(open: &std::collections::HashSet<String, S>, now: Instant, most: u64) {
     let mut users = USERS.lock().unwrap();
     let Some(users) = users.as_mut() else { return };
     let mut closing = false;
@@ -2339,7 +2350,7 @@ fn let_go_of_closed(open: &HashSet<String>, now: Instant, most: u64) {
     }
     let mut files: Vec<_> = users.values().collect();
     files.sort_by_key(|(_, closed)| std::cmp::Reverse(closed.map_or((true, now), |at| (false, at))));
-    let (mut bytes, mut kept, mut gone) = (0, HashSet::new(), HashSet::new());
+    let (mut bytes, mut kept, mut gone) = (0, HashSet::default(), HashSet::default());
     for (hashes, closed) in files {
         for hash in hashes {
             if gone.contains(hash) || !kept.insert(hash.clone()) || closed.is_none() {
@@ -2504,7 +2515,7 @@ impl Encoded {
     }
 
     fn clear(&mut self) {
-        self.held = HashMap::new();
+        self.held = HashMap::default();
         self.bytes = 0;
         ENCODED_HELD.0.store(0, Ordering::Relaxed);
         ENCODED_HELD.1.store(0, Ordering::Relaxed);
@@ -2534,11 +2545,11 @@ impl Encoded {
 
 /// Image fill `key` (its hash, then `#` and its adjustments if it has
 /// any), decoded at about `width` pixels wide, and its turn at that, held
-/// till its pixels are let go of, copied with `uploads` already where it's a
+/// till its pixels are let go of, copied with `requests`' uploads already where it's a
 /// big one. The page isn't waited on once its tab isn't
 /// `here`: closed or resting it may not answer for minutes, with the images of
 /// the tab shown waiting behind it
-fn fetch_image(ctx: &Ctx, webview: &Webview, uploads: Option<&Uploads>, key: &str, width: f64, here: impl Fn() -> bool) -> Result<(Img, Option<Decoding>), String> {
+fn fetch_image(ctx: &Ctx, webview: &Webview, requests: Option<&super::render::Requests>, key: &str, width: f64, here: impl Fn() -> bool) -> Result<(Img, Option<Decoding>), String> {
     let (hash, adjust) = match key.split_once('#') {
         Some((hash, adjust)) => (hash, Adjust::parse(adjust)),
         None => (key, None),
@@ -2590,6 +2601,9 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, uploads: Option<&Uploads>, key: &st
             let key = key.as_str().ok_or("no job")?.to_string();
             let bytes = Arc::new(read_key(webview, &key, Duration::from_secs(120), &here)?);
             super::mark(|| format!("image {short} read, the job started after {} ms, read after {} ms", started_in_page.as_millis(), asked.elapsed().as_millis()));
+            if let Some(requests) = requests {
+                requests.downloaded(bytes.len());
+            }
             spill(hash, &bytes);
             ctx.encoded.lock().unwrap().insert(hash, bytes.clone());
             bytes
@@ -2597,7 +2611,7 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, uploads: Option<&Uploads>, key: &st
     };
     let fetched = started.elapsed();
     let decoding = Decoding::start();
-    let (img, whole) = ready_keeping(&bytes, width, adjust, small.as_deref(), uploads)?;
+    let (img, whole) = ready_keeping(&bytes, width, adjust, small.as_deref(), requests.map(|requests| &*requests.uploads))?;
     // As big as it's ever kept, it's never decoded again bigger
     if whole {
         ctx.encoded.lock().unwrap().remove(hash);
@@ -2716,7 +2730,7 @@ fn finish(mut image: image::RgbaImage, original: (u32, u32), kept: u32, adjust: 
     }
     let opaque = image.as_raw().chunks_exact(4).all(|texel| texel[3] == 255);
     let image = premultiplied(image).ok_or("couldn't make the image")?;
-    Ok((Img { image, original, area: None, opaque, stale: false, uploaded: None, known: None }, kept == halvings(longest, f64::INFINITY)))
+    Ok((Img { image, original, area: None, opaque, stale: false, uploaded: None, known: None, cell: None }, kept == halvings(longest, f64::INFINITY)))
 }
 
 /// The longest side an image `original` big needs to show `width` pixels
@@ -2799,11 +2813,27 @@ pub(super) fn fitted((w, h): (u32, u32), width: f64) -> u32 {
 /// that or more it reads the image whole, so photos shown small are a little
 /// crisper there. Kept as big, those of a file of hundreds take 15 times this
 const IMAGE_FLOOR: f64 = 64.0;
-/// And with so many images that those kept that small take over
-/// `render::MANY_SMALL` alone, thousands in one view: a third the memory each
-const IMAGE_FLOOR_OF_MANY: f64 = 32.0;
-/// Whether there are that many, for as long as any are kept
-pub(super) static MANY_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How small they're kept now: with thousands of images, avatars and
+/// thumbnails a few pixels wide each, only as big as they're shown, or each
+/// took tens of times what's seen of it. Smaller for as long as any are kept,
+/// see `floor_of`
+pub(super) static IMAGE_FLOOR_NOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(IMAGE_FLOOR as u32);
+
+/// Whether there are so many small images that each is kept smaller
+pub(super) fn kept_smaller() -> bool {
+    IMAGE_FLOOR_NOW.load(std::sync::atomic::Ordering::Relaxed) < IMAGE_FLOOR as u32
+}
+
+/// The size `images` small ones are to be kept at to take no more than about
+/// `most` bytes. No smaller than 16 pixels, as with its mipmaps that takes
+/// the least a texture can
+pub(super) fn floor_of(images: usize, most: usize) -> u32 {
+    match images.saturating_mul(32 << 10) {
+        all if all <= most => IMAGE_FLOOR as u32,
+        all if all / 2 <= most => 32,
+        _ => 16,
+    }
+}
 
 /// Whether an image `original` big is only ever kept whole, as Figma keeps it
 pub(super) fn always_whole(original: (u32, u32)) -> bool {
@@ -2836,8 +2866,8 @@ pub(super) const CASTING_TEXELS: f64 = 8.0;
 /// `IMAGE_LIMIT`
 pub(super) fn halvings(longest: u32, side: f64) -> u32 {
     // Those only ever kept whole are however many there are
-    let many = longest as f64 >= IMAGE_FLOOR * 2.0 && MANY_IMAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let floor = if many { IMAGE_FLOOR_OF_MANY } else { IMAGE_FLOOR };
+    let halved = longest as f64 >= IMAGE_FLOOR * 2.0;
+    let floor = if halved { IMAGE_FLOOR_NOW.load(std::sync::atomic::Ordering::Relaxed) as f64 } else { IMAGE_FLOOR };
     let mut k = 0;
     while k < 16 && ((longest >> (k + 1)) as f64 >= side.max(floor) || (longest >> k) > IMAGE_LIMIT) {
         k += 1;
@@ -3793,6 +3823,45 @@ mod small_copies {
         assert_eq!(after(1, |seconds| seconds < 5), None, "till the schema's there");
         assert_eq!(after(40, |_| true), None, "one now and then");
         assert_eq!(after(1, |_| false), None, "none, but slow to come");
+    }
+
+    /// Small ones are fetched many more at once than big ones, and with many
+    /// waiting their addresses are looked up ahead, once each
+    #[test]
+    fn many_small_ones_at_once() {
+        use super::super::render::{FETCHES_LEAST, FETCHES_MOST};
+        let requests = super::super::render::Requests::default();
+        for i in 0..2000 {
+            requests.send(Request { key: format!("image {i}"), width: 30.0, at: None, tab: None });
+        }
+        let most = || std::iter::from_fn(|| requests.take(Duration::ZERO)).map(|request| request.key).collect::<Vec<_>>();
+        let first = most();
+        assert_eq!(first.len(), FETCHES_LEAST, "before it's known how big they are");
+        for _ in 0..40 {
+            requests.downloaded(20_000);
+        }
+        let more = most();
+        assert_eq!(first.len() + more.len(), FETCHES_MOST, "small ones");
+        let mut looked_up = HashSet::default();
+        let mut fetched = 0;
+        let mut fetching = [first, more].concat();
+        while let Some(key) = fetching.pop() {
+            for key in requests.ahead() {
+                assert!(looked_up.insert(key), "looked up twice");
+            }
+            requests.fetched(&key, 30.0, None);
+            fetched += 1;
+            fetching.extend(most());
+        }
+        assert_eq!(fetched, 2000);
+        assert!(looked_up.len() > 1800, "only {} looked up ahead", looked_up.len());
+        for i in 0..200 {
+            requests.send(Request { key: format!("big {i}"), width: 3000.0, at: None, tab: None });
+        }
+        for _ in 0..40 {
+            requests.downloaded(4_000_000);
+        }
+        assert_eq!(most().len(), FETCHES_LEAST, "big ones");
     }
 
     /// Asked for while it's being fetched, an image waits for that, and is

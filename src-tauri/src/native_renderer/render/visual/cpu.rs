@@ -9,7 +9,8 @@
 //! `LIGMA_VISUAL_PROFILE="native-render images"` which functions on those
 //! threads, both of which take some themselves
 
-use std::collections::{BTreeMap, HashMap};
+use crate::native_renderer::fast::HashMap;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -185,7 +186,7 @@ pub fn switches() -> HashMap<u32, u32> {
             return (0..number(at + 4) as usize).map(|index| at + THREADS + index * THREAD).map(|thread| (number(thread + 48), number(thread + 64))).collect();
         }
         match number(at) {
-            0 => return HashMap::new(),
+            0 => return HashMap::default(),
             next => at += next as usize,
         }
     }
@@ -257,7 +258,7 @@ pub(super) fn standing(name: &str, stop: &AtomicBool) -> Vec<(Instant, Vec<u64>)
 /// `within`, only past the outermost one named like `LIGMA_VISUAL_UNDER`
 /// where that's set
 pub(super) fn stood_in(what: &str, stood: &[(Instant, Vec<u64>)], within: impl Fn(Instant) -> bool) {
-    let (mut stacks, mut names) = (Stacks::new(), HashMap::new());
+    let (mut stacks, mut names) = (Stacks::default(), HashMap::default());
     let under = std::env::var("LIGMA_VISUAL_UNDER").ok();
     for two in stood.windows(2).filter(|two| within(two[0].0)) {
         let mut frames = two[0].1.clone();
@@ -277,7 +278,7 @@ const LOOKED_AT: u64 = 100_000;
 /// cycles it took since it was last looked at, till `stop`. Looked at with no
 /// pause, as after one most would have finished what took them, and wait
 fn sample(only: &str, stop: &AtomicBool) -> Stacks {
-    let mut stacks = Stacks::new();
+    let mut stacks = Stacks::default();
     let me = unsafe { GetCurrentThreadId() };
     let mut threads: Vec<(u32, *mut c_void, String, u64)> = Vec::new();
     let mut looked: Option<Instant> = None;
@@ -355,7 +356,7 @@ pub(super) fn short(name: &str) -> String {
 /// The functions most of the time went in on each of the busiest threads,
 /// with what they called and by themselves
 fn functions(stacks: &Stacks, ms: impl Fn(u64) -> f64) {
-    let (mut names, mut by) = (HashMap::new(), BTreeMap::<&str, Vec<(&Vec<u64>, u64)>>::new());
+    let (mut names, mut by) = (HashMap::default(), BTreeMap::<&str, Vec<(&Vec<u64>, u64)>>::new());
     for ((thread, frames), took) in stacks {
         by.entry(thread).or_default().push((frames, *took));
     }
@@ -363,9 +364,9 @@ fn functions(stacks: &Stacks, ms: impl Fn(u64) -> f64) {
     by.sort_by_key(|(all, ..)| std::cmp::Reverse(*all));
     for (all, thread, stacks) in by.into_iter().take(8) {
         println!("    {thread:?} {:.0} ms", ms(all));
-        let (mut within, mut itself) = (HashMap::<String, u64>::new(), HashMap::<String, u64>::new());
+        let (mut within, mut itself) = (HashMap::<String, u64>::default(), HashMap::<String, u64>::default());
         for (frames, took) in stacks {
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = crate::native_renderer::fast::HashSet::default();
             for (depth, &frame) in frames.iter().enumerate() {
                 let name = name_of(&mut names, frame - u64::from(depth > 0));
                 if depth == 0 {

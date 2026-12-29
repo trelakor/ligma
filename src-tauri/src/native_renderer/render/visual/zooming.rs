@@ -4,7 +4,7 @@
 //! your own, as `opening` is: `LIGMA_VISUAL_OWN="path|x|y|scale"`, looked at
 //! where all of it shows
 
-use std::collections::HashMap;
+use crate::native_renderer::fast::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -63,7 +63,7 @@ impl Painter {
     /// How many pixels wide each image on screen is needed, and how much of
     /// the view it's drawn over
     fn on_screen(&self) -> HashMap<&str, (f64, f64)> {
-        let mut out: HashMap<&str, (f64, f64)> = HashMap::new();
+        let mut out: HashMap<&str, (f64, f64)> = HashMap::default();
         let Some(view) = &self.view else { return out };
         let seen = Rect::from_xywh(view.x as f32, view.y as f32, view.w as f32, view.h as f32);
         for (px, uses) in self.vello_uses.values() {
@@ -84,18 +84,18 @@ impl Painter {
         let mut watched = WATCHED.lock().unwrap();
         let Some(watched) = watched.as_mut() else { return };
         if watched.places.is_empty() {
-            watched.places = self.vello_uses.values().flat_map(|(_, uses)| uses).filter_map(|(key, _, at)| Some((self.images.get(key).filter(|_| !key.starts_with(EFFECT))?.original.0, *at))).collect();
+            watched.places = self.vello_uses.values().flat_map(|(_, uses)| uses).filter_map(|(key, _, at)| Some((self.images.get(&**key).filter(|_| !key.starts_with(EFFECT))?.original.0, *at))).collect();
             for unit in &self.units {
                 watched.all.join(unit.bounds);
             }
         }
         let shown = self.on_screen();
         let near = self.view.as_ref().map_or(Rect::default(), |view| Rect::from_xywh(view.x as f32, view.y as f32, view.w as f32, view.h as f32).with_outset((view.w as f32, view.h as f32)));
-        let around: std::collections::HashSet<&str> = self.vello_uses.values().flat_map(|(_, uses)| uses).filter(|(.., at)| Rect::intersects2(at, &near)).map(|(key, ..)| key.as_str()).collect();
+        let around: crate::native_renderer::fast::HashSet<&str> = self.vello_uses.values().flat_map(|(_, uses)| uses).filter(|(.., at)| Rect::intersects2(at, &near)).map(|(key, ..)| &**key).collect();
         let mut bytes = [0; WHY.len()];
         let (mut blurry, mut blur, mut lessened) = (0, 0.0, 0);
-        let mut widths = HashMap::new();
-        let mut once = std::collections::HashSet::new();
+        let mut widths = HashMap::default();
+        let mut once = crate::native_renderer::fast::HashSet::default();
         for (key, img) in &self.images {
             let side = img.image.width().max(img.image.height());
             if let Some((width, over)) = shown.get(key.as_str()) {

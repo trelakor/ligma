@@ -565,7 +565,7 @@ impl Renderer {
         render.record_fine(&self.shaders, &mut recording);
         let external_resources = [ExternalResource::Image(target, texture)];
         let recorded = at.elapsed();
-        self.engine.run_recording(
+        let ran = self.engine.run_recording(
             device,
             queue,
             &recording,
@@ -573,7 +573,11 @@ impl Renderer {
             "render_to_texture",
             #[cfg(feature = "wgpu-profiler")]
             &mut self.profiler,
-        )?;
+        );
+        if ran.is_err() {
+            self.resolver.forget_images();
+        }
+        ran?;
         for command in recording.commands {
             if let recording::Command::Upload(proxy, data) = command
                 && proxy.name == "vello.scene"
@@ -713,6 +717,7 @@ impl Renderer {
         image: &ImageData,
         texture: Option<wgpu::TexelCopyTextureInfoBase<wgpu::Texture>>,
     ) -> Option<wgpu::TexelCopyTextureInfoBase<wgpu::Texture>> {
+        self.resolver.forget_image(image.data.id());
         match texture {
             Some(texture) => self.engine.image_overrides.insert(image.data.id(), texture),
             None => self.engine.image_overrides.remove(&image.data.id()),
@@ -783,6 +788,7 @@ impl Renderer {
         }
         self.engine = engine;
         self.image_atlas = None;
+        self.resolver.forget_images();
         self.retained = None;
         self.shaders = shaders;
         #[cfg(feature = "debug_layers")]

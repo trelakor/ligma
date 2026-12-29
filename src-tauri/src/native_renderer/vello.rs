@@ -6,7 +6,7 @@
 //! effects, Skia draws into an atlas at the same zoom first, which Vello
 //! places where it goes, under the same clips, masks and layers
 
-use std::collections::{HashMap, HashSet};
+use crate::native_renderer::fast::{HashMap, HashSet, Name};
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 
@@ -114,9 +114,11 @@ pub struct Vello {
     /// Set if wgpu reports an error, after which Vello isn't used
     broken: Arc<std::sync::atomic::AtomicBool>,
     /// Image fills' textures Vello has, by key and mipmap level
-    pictures: HashMap<(String, u32), Held>,
+    pictures: HashMap<(Name, u32), Held>,
+    /// Sheets those are in as wgpu's, by their address
+    sheets: HashMap<usize, wgpu::Texture>,
     /// Parts of pictures views put in the atlas alone, see `part`
-    parts: HashMap<(String, u32), Vec<Part>>,
+    parts: HashMap<(Name, u32), Vec<Part>>,
     /// Patterns' tiles, by their images' ids, and the last view to draw each
     patterns: HashMap<u32, (ImageData, u64)>,
     /// When `keep_pictures` last looked over them
@@ -138,11 +140,36 @@ struct Held {
     data: ImageData,
     /// Its texture as wgpu's, which parts of it are copied from
     texture: wgpu::Texture,
-    /// Skia's, whose state it tracks
-    backend: skia_safe::gpu::BackendTexture,
-    resource: ID3D12Resource,
+    /// Which level of that it is, and where in it
+    from: (u32, (u32, u32)),
+    /// Skia's, whose state it tracks, or its place in a sheet
+    kept: Whose,
     /// The Skia image's, so a new one for the key makes a new picture
     id: u32,
+}
+
+impl Held {
+    /// Bytes of all of the image
+    #[cfg(test)]
+    fn whole(&self) -> usize {
+        let (width, height) = match &self.kept {
+            Whose::Alone(backend, _) => (backend.width() as usize, backend.height() as usize),
+            Whose::Cell(cell) => (cell.size.0 as usize, cell.size.1 as usize),
+        };
+        width * height * 4 * 4 / 3
+    }
+
+    fn sheet(&self) -> usize {
+        match &self.kept {
+            Whose::Alone(..) => 0,
+            Whose::Cell(cell) => cell.texture.as_raw() as usize,
+        }
+    }
+}
+
+enum Whose {
+    Alone(skia_safe::gpu::BackendTexture, ID3D12Resource),
+    Cell(Arc<super::sheets::Cell>),
 }
 
 /// Barriers on Skia's queue, from command allocators each used again once
@@ -464,15 +491,16 @@ impl Vello {
             out: None,
             kept: [None, None, None],
             pages: Vec::new(),
-            pieces: HashMap::new(),
-            pieces_drawn: HashMap::new(),
+            pieces: HashMap::default(),
+            pieces_drawn: HashMap::default(),
             piece_bytes: 0,
             views: 0,
 
             broken,
-            pictures: HashMap::new(),
-            parts: HashMap::new(),
-            patterns: HashMap::new(),
+            pictures: HashMap::default(),
+            sheets: HashMap::default(),
+            parts: HashMap::default(),
+            patterns: HashMap::default(),
             kept_pictures: std::time::Instant::now(),
             skia: SendDevice(skia.clone()),
             blurrer: Some(blurrer),
@@ -602,7 +630,7 @@ impl Vello {
         width: i32,
         height: i32,
         pages: usize,
-        pictures: &[(String, u32)],
+        pictures: &[(Name, u32)],
         plan: &Plan,
         kept: Kept,
     ) -> Result<Arc<Tex>, String> {
@@ -820,7 +848,7 @@ impl Vello {
         }
         // Dev tools: what Vello's memory holds
         if let Some(report) = super::switched!("LIGMA_NATIVE_VELLO_MEMORY").then(|| self.device.generate_allocator_report()).flatten() {
-            let mut named: HashMap<String, (u64, u32)> = HashMap::new();
+            let mut named: HashMap<String, (u64, u32)> = HashMap::default();
             for allocation in &report.allocations {
                 let entry = named.entry(allocation.name.clone()).or_default();
                 entry.0 += allocation.size;
@@ -926,16 +954,27 @@ impl Vello {
     /// Mipmap level `level` of `img`, image `key`, as Vello draws it, its
     /// texture Skia's. None where Vello can't copy it, or the image has no
     /// such level
-    pub fn picture(&mut self, key: &str, img: &Img, level: u32) -> Option<ImageData> {
-        let _span = super::span::span("vello picture");
+    pub fn picture(&mut self, key: &Name, img: &Img, level: u32) -> Option<ImageData> {
         let id = img.id();
-        let at = (key.to_string(), level);
+        let at = (key.clone(), level);
         if let Some(picture) = self.pictures.get(&at).filter(|picture| picture.id == id) {
             return Some(picture.data.clone());
         }
         if let Some(old) = self.pictures.remove(&at) {
             self.renderer.override_image(&old.data, None);
             let_go_aside(old.texture);
+        }
+        if let Some(cell) = &img.cell {
+            if level >= cell.levels {
+                return None;
+            }
+            let ((x, y), (width, height)) = cell.level(level);
+            let texture = self.sheet(cell);
+            let data = picture_data(width, height);
+            let base = wgpu::TexelCopyTextureInfoBase { texture: texture.clone(), mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All };
+            self.renderer.override_image(&data, Some(base));
+            self.pictures.insert(at, Held { data: data.clone(), texture, from: (0, (x, y)), kept: Whose::Cell(cell.clone()), id });
+            return Some(data);
         }
         let (backend, origin) = skia_safe::gpu::images::get_backend_texture_from_image(&img.image, false)?;
         let info = backend.d3d_texture_resource_info()?;
@@ -953,28 +992,61 @@ impl Vello {
             return None;
         }
         let texture = wrap_picture(&self.device, info.resource.clone(), (full_width, full_height), info.level_count.max(1));
-        let data = ImageData {
-            data: peniko::Blob::new(Arc::new([0u8; 0])),
-            format: peniko::ImageFormat::Rgba8,
-            alpha_type: peniko::ImageAlphaType::AlphaPremultiplied,
-            width,
-            height,
-        };
+        let data = picture_data(width, height);
         let base = wgpu::TexelCopyTextureInfoBase { texture: texture.clone(), mip_level: level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All };
         self.renderer.override_image(&data, Some(base));
-        self.pictures.insert(at, Held { data: data.clone(), texture, backend, resource: info.resource, id });
+        self.pictures.insert(at, Held { data: data.clone(), texture, from: (level, (0, 0)), kept: Whose::Alone(backend, info.resource), id });
         Some(data)
+    }
+
+    /// The sheet `cell` is in. It's always in the common state, from which
+    /// copies take it, so there's nothing for `ready` to do
+    fn sheet(&mut self, cell: &super::sheets::Cell) -> wgpu::Texture {
+        let device = &self.device;
+        let sheet = self.sheets.entry(cell.texture.as_raw() as usize).or_insert_with(|| {
+            let desc = unsafe { cell.texture.GetDesc() };
+            wrap_picture(device, cell.texture.clone(), (desc.Width as u32, desc.Height), 1)
+        });
+        sheet.clone()
+    }
+
+    /// Lets go of sheets no picture's in
+    pub fn drop_sheets(&mut self) {
+        if !self.sheets.is_empty() {
+            let used: super::fast::HashSet<usize> = self.pictures.values().filter_map(|picture| matches!(&picture.kept, Whose::Cell(_)).then(|| picture.sheet())).collect();
+            self.sheets.retain(|at, _| used.contains(at));
+        }
     }
 
     /// Image `key` is in another texture, its pixels the same: what's drawn
     /// with it stays, and what's drawn next copies it from there
     pub fn moved(&mut self, key: &str, img: &Img) {
+        let key = Name::from(key);
+        if let Some(cell) = &img.cell {
+            for level in 0..cell.levels {
+                let at = (key.clone(), level);
+                if self.pictures.get(&at).is_none_or(|held| held.id != img.id()) {
+                    continue;
+                }
+                let texture = self.sheet(cell);
+                let Some(held) = self.pictures.get_mut(&at) else { continue };
+                let (x, y) = cell.level(level).0;
+                let base = |origin| wgpu::TexelCopyTextureInfoBase { texture: texture.clone(), mip_level: 0, origin, aspect: wgpu::TextureAspect::All };
+                self.renderer.override_image(&held.data, Some(base(wgpu::Origin3d { x, y, z: 0 })));
+                for part in self.parts.get(&at).into_iter().flatten().filter(|part| part.whole == held.data.data.id()) {
+                    self.renderer.override_image(&part.data, Some(base(wgpu::Origin3d { x: x + part.rect[0], y: y + part.rect[1], z: 0 })));
+                }
+                (held.from, held.kept) = ((0, (x, y)), Whose::Cell(cell.clone()));
+                let_go_aside(std::mem::replace(&mut held.texture, texture));
+            }
+            return;
+        }
         let Some((backend, _)) = skia_safe::gpu::images::get_backend_texture_from_image(&img.image, false) else { return };
         let Some(info) = backend.d3d_texture_resource_info() else { return };
         let levels = info.level_count.max(1);
         let mut wrapped = None;
         for level in 0..levels {
-            let at = (key.to_string(), level);
+            let at = (key.clone(), level);
             let Some(held) = self.pictures.get_mut(&at).filter(|held| held.id == img.id()) else { continue };
             let texture = wrapped.get_or_insert_with(|| wrap_picture(&self.device, info.resource.clone(), (backend.width() as u32, backend.height() as u32), levels)).clone();
             let base = |origin| wgpu::TexelCopyTextureInfoBase { texture: texture.clone(), mip_level: level, origin, aspect: wgpu::TextureAspect::All };
@@ -982,7 +1054,7 @@ impl Vello {
             for part in self.parts.get(&at).into_iter().flatten().filter(|part| part.whole == held.data.data.id()) {
                 self.renderer.override_image(&part.data, Some(base(wgpu::Origin3d { x: part.rect[0], y: part.rect[1], z: 0 })));
             }
-            (held.backend, held.resource) = (backend.clone(), info.resource.clone());
+            held.kept = Whose::Alone(backend.clone(), info.resource.clone());
             let_go_aside(std::mem::replace(&mut held.texture, texture));
         }
     }
@@ -991,10 +1063,10 @@ impl Vello {
     /// `key`'s at `level`, or a part kept that holds them, not much bigger,
     /// for Vello's atlas to take alone, and where that part is. Kept while
     /// views draw it, so views drawn again, or zoomed in, copy it once
-    pub fn part(&mut self, key: &str, level: u32, whole: &ImageData, rect: [u32; 4]) -> Option<(ImageData, [u32; 4])> {
-        let held = self.pictures.get(&(key.to_string(), level)).filter(|held| held.data.data.id() == whole.data.id())?;
+    pub fn part(&mut self, key: &Name, level: u32, whole: &ImageData, rect: [u32; 4]) -> Option<(ImageData, [u32; 4])> {
+        let held = self.pictures.get(&(key.clone(), level)).filter(|held| held.data.data.id() == whole.data.id())?;
         let views = self.views;
-        let parts = self.parts.entry((key.to_string(), level)).or_default();
+        let parts = self.parts.entry((key.clone(), level)).or_default();
         let area = |r: &[u32; 4]| r[2] as u64 * r[3] as u64;
         let holds = |r: &[u32; 4]| r[0] <= rect[0] && r[1] <= rect[1] && r[0] + r[2] >= rect[0] + rect[2] && r[1] + r[3] >= rect[1] + rect[3];
         if let Some(part) = parts.iter_mut().filter(|part| part.whole == whole.data.id() && holds(&part.rect) && area(&part.rect) <= area(&rect) * PART_SLACK).min_by_key(|part| area(&part.rect)) {
@@ -1002,7 +1074,7 @@ impl Vello {
             return Some((part.data.clone(), part.rect));
         }
         let data = ImageData { data: peniko::Blob::new(Arc::new([0u8; 0])), format: whole.format, alpha_type: whole.alpha_type, width: rect[2], height: rect[3] };
-        let base = wgpu::TexelCopyTextureInfoBase { texture: held.texture.clone(), mip_level: level, origin: wgpu::Origin3d { x: rect[0], y: rect[1], z: 0 }, aspect: wgpu::TextureAspect::All };
+        let base = wgpu::TexelCopyTextureInfoBase { texture: held.texture.clone(), mip_level: held.from.0, origin: wgpu::Origin3d { x: held.from.1 .0 + rect[0], y: held.from.1 .1 + rect[1], z: 0 }, aspect: wgpu::TextureAspect::All };
         self.renderer.override_image(&data, Some(base));
         parts.push(Part { data: data.clone(), rect, whole: whole.data.id(), view: views });
         Some((data, rect))
@@ -1022,7 +1094,7 @@ impl Vello {
     }
 
     /// Pixels pictures `keys` take in Vello's atlas, with its pages
-    pub fn atlas_area(&self, keys: &[(String, u32)], pages: usize) -> u64 {
+    pub fn atlas_area(&self, keys: &[(Name, u32)], pages: usize) -> u64 {
         let pictures: u64 = keys.iter().filter_map(|key| self.pictures.get(key)).map(|picture| (picture.data.width as u64 + 2) * (picture.data.height as u64 + 2)).sum();
         let pages: u64 = self.pages.iter().take(pages).map(|page| page.target.tex.width as u64 * page.target.tex.height as u64).sum();
         pictures + pages
@@ -1159,37 +1231,39 @@ impl Vello {
         let gone: HashMap<u32, usize> = self
             .pictures
             .iter()
-            .filter(|((key, _), picture)| images.get(key).is_none_or(|img| img.id() != picture.id))
-            .map(|(_, picture)| (picture.id, picture.backend.width() as usize * picture.backend.height() as usize * 4 * 4 / 3))
+            .filter(|((key, _), picture)| images.get(&**key).is_none_or(|img| img.id() != picture.id))
+            .map(|(_, picture)| (picture.id, picture.whole()))
             .collect();
         gone.values().sum()
     }
 
     fn drop_pictures(&mut self, images: &HashMap<String, Img>) {
         self.kept_pictures = std::time::Instant::now();
-        let gone: Vec<(String, u32)> =
-            self.pictures.iter().filter(|((key, _), picture)| images.get(key).is_none_or(|img| img.id() != picture.id)).map(|(key, _)| key.clone()).collect();
+        let gone: Vec<(Name, u32)> =
+            self.pictures.iter().filter(|((key, _), picture)| images.get(&**key).is_none_or(|img| img.id() != picture.id)).map(|(key, _)| key.clone()).collect();
         for key in gone {
             if let Some(picture) = self.pictures.remove(&key) {
                 self.renderer.override_image(&picture.data, None);
                 let_go_aside(picture.texture);
             }
         }
+        self.drop_sheets();
     }
 
     /// Puts the textures of pictures `keys` in the copy source state on
     /// Skia's queue, where Vello's copies take them, and has Skia know
-    fn ready(&mut self, skia_queue: &ID3D12CommandQueue, keys: &[(String, u32)], value: u64) -> Result<(), String> {
+    fn ready(&mut self, skia_queue: &ID3D12CommandQueue, keys: &[(Name, u32)], value: u64) -> Result<(), String> {
         let _span = super::span::span("vello ready");
         use windows::Win32::Graphics::Direct3D12::*;
         let (mut barriers, mut held) = (Vec::new(), Vec::new());
         for key in keys {
             let Some(picture) = self.pictures.get_mut(key) else { continue };
-            let Some(info) = picture.backend.d3d_texture_resource_info() else { continue };
+            let Whose::Alone(backend, resource) = &mut picture.kept else { continue };
+            let Some(info) = backend.d3d_texture_resource_info() else { continue };
             if info.resource_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
-                barriers.push(unsafe { super::committed::transition(&picture.resource, info.resource_state, D3D12_RESOURCE_STATE_COPY_SOURCE) });
-                picture.backend.set_d3d_resource_state(D3D12_RESOURCE_STATE_COPY_SOURCE.0);
-                held.push(picture.resource.clone());
+                barriers.push(unsafe { super::committed::transition(resource, info.resource_state, D3D12_RESOURCE_STATE_COPY_SOURCE) });
+                backend.set_d3d_resource_state(D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+                held.push(resource.clone());
             }
         }
         if barriers.is_empty() {
@@ -1236,6 +1310,9 @@ impl Vello {
     /// What Vello takes of `img`'s texture, where it can draw it: its
     /// mipmap levels and size
     pub fn drawable(img: &Img) -> Option<Drawable> {
+        if let Some(cell) = &img.cell {
+            return Some(Drawable { levels: cell.levels, width: cell.size.0, height: cell.size.1 });
+        }
         let (backend, origin) = skia_safe::gpu::images::get_backend_texture_from_image(&img.image, false)?;
         let info = backend.d3d_texture_resource_info()?;
         if origin != skia_safe::gpu::SurfaceOrigin::TopLeft || info.format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM || info.sample_count > 1 {
@@ -1587,18 +1664,23 @@ impl Shelf {
     }
 }
 
+/// `images`, a drawer's, as `Asked` has them
+fn named(images: &mut Vec<(String, f64)>) -> Vec<(Name, f64)> {
+    std::mem::take(images).into_iter().map(|(key, width)| (key.into(), width)).collect()
+}
+
 /// What drawing a unit asked about images, as a drawer's lists
 #[derive(Default, Clone)]
 pub struct Asked {
-    pub missing: Vec<(String, f64)>,
-    pub sharper: Vec<(String, f64)>,
-    pub used: Vec<(String, f64)>,
+    pub missing: Vec<(Name, f64)>,
+    pub sharper: Vec<(Name, f64)>,
+    pub used: Vec<(Name, f64)>,
     /// Images that would be drawn otherwise if they came any bigger: with
     /// under 2 texels a pixel, short of the mipmap level drawn then
-    pub finer: Vec<String>,
+    pub finer: Vec<Name>,
     /// Where images are drawn, in units, for those nearest the middle of
     /// the view to be had first, and those out of it to be let go
-    pub places: Vec<(String, Rect)>,
+    pub places: Vec<(Name, Rect)>,
 }
 
 /// A unit encoded once for every zoom from `2^level` up to twice that,
@@ -1612,7 +1694,7 @@ pub struct Fragment {
     pub counts: Counts,
     /// Image fills' textures it draws, by key, mipmap level and Vello's id
     /// for them
-    pub pictures: Vec<(String, u32, u64)>,
+    pub pictures: Vec<(Name, u32, u64)>,
     /// Its blurs, which each view draws and puts in place
     pub effects: Vec<Effect>,
     /// The clips it's drawn in that cut what it draws, by where they are
@@ -2345,7 +2427,7 @@ impl kurbo::Shape for Lines {
 /// and the sweep they were last used by (see `prune_simple`)
 #[allow(clippy::type_complexity)]
 static SIMPLE: std::sync::LazyLock<[std::sync::Mutex<HashMap<SimpleKey, (std::sync::Weak<rt::Path>, Simple, u32)>>; 16]> =
-    std::sync::LazyLock::new(|| std::array::from_fn(|_| std::sync::Mutex::new(HashMap::new())));
+    std::sync::LazyLock::new(|| std::array::from_fn(|_| std::sync::Mutex::new(HashMap::default())));
 
 /// Sweeps of the paths simplified so far, one every 2 s while anything's
 /// drawn and none while nothing is
@@ -2428,7 +2510,7 @@ pub(super) fn pack_simple() {
 /// How many simplified paths there are, and in how many blocks
 #[cfg(test)]
 pub fn simple_blocks() -> (usize, usize) {
-    let (mut kept, mut blocks) = (0, std::collections::HashSet::new());
+    let (mut kept, mut blocks) = (0, crate::native_renderer::fast::HashSet::default());
     for shard in SIMPLE.iter() {
         for (lines, _) in shard.lock().unwrap().values().filter_map(|(_, simple, _)| simple.as_ref()) {
             kept += 1;
@@ -2796,7 +2878,7 @@ pub static LAYERS: std::sync::Mutex<Option<HashMap<u32, u64>>> = std::sync::Mute
 #[track_caller]
 fn count_layer() {
     if super::switched!("LIGMA_NATIVE_VELLO_SIZES") {
-        *LAYERS.lock().unwrap().get_or_insert_with(HashMap::new).entry(std::panic::Location::caller().line()).or_default() += 1;
+        *LAYERS.lock().unwrap().get_or_insert_with(HashMap::default).entry(std::panic::Location::caller().line()).or_default() += 1;
     }
 }
 
@@ -2937,7 +3019,7 @@ enum Kind {
     /// An image fill, `width` device pixels wide in the scene's space, which
     /// each view has drawn from the mipmap level for the zoom it's at
     Image {
-        key: String,
+        key: Name,
         width: f32,
         /// From 0 to 1 across the image to the scene's space, as encoded at
         /// `Effect::transform`, for views to draw only the part they show
@@ -3174,8 +3256,8 @@ impl PieceKey {
 struct Piece {
     image: skia_safe::Image,
     counts: Counts,
-    used: Vec<(String, f64)>,
-    images: Vec<(String, u32)>,
+    used: Vec<(Name, f64)>,
+    images: Vec<(Name, u32)>,
     view: u64,
 }
 
@@ -3319,9 +3401,9 @@ pub struct Encoder<'a> {
     /// otherwise
     leaving: bool,
     /// Images views have drawn, at the levels they drew them
-    pub drawn: Vec<(String, u32)>,
+    pub drawn: Vec<(Name, u32)>,
     /// And how wide they showed, in device pixels
-    pub shown: Vec<(String, f32)>,
+    pub shown: Vec<(Name, f32)>,
     /// Pictures found for images at a level, and the widest each was
     /// shown, for those drawn many times over, as thousands of times a tile
     /// a lookup and two copies of their keys each took milliseconds. Each
@@ -3381,7 +3463,7 @@ pub struct Encoder<'a> {
     shows: f32,
     /// Image fills' textures drawn, by key, mipmap level and Vello's id
     /// for them
-    pub pictures: Vec<(String, u32, u64)>,
+    pub pictures: Vec<(Name, u32, u64)>,
     /// Drawing what casts a silhouette, in this color: every paint solid
     /// wherever it's at all, as Figma casts shadows
     cast: Option<Color4f>,
@@ -3497,8 +3579,8 @@ impl<'a> Encoder<'a> {
             leaving: false,
             drawn: Vec::new(),
             shown: Vec::new(),
-            picked: HashMap::new(),
-            widest: HashMap::new(),
+            picked: HashMap::default(),
+            widest: HashMap::default(),
             cast: None,
             alpha_only: false,
             lit: false,
@@ -4437,11 +4519,12 @@ impl<'a> Encoder<'a> {
         let shows = if self.retained { self.shows } else { 1.0 };
         let scale = m.scale_x().hypot(m.skew_y()).max(m.skew_x().hypot(m.scale_y())) * shows;
         let shown = (effect.area.width().max(effect.area.height()) * scale) as f64 * ASKED;
+        let effect_key = Name::from(&*effect.key);
         let own = self.images.get(&effect.key);
         let stand_in_key = if own.is_none() && !self.images.contains_key(&effect.stand_in) { effect.last_drawn.clone() } else { effect.stand_in.clone() };
         let stand_in = if own.is_none() { self.images.get(&stand_in_key) } else { None };
-        let Some((key, img)) = own.map(|img| (effect.key.clone(), img)).or(stand_in.map(|img| (stand_in_key.clone(), img))) else {
-            self.asked.missing.push((effect.key.clone(), shown));
+        let Some((key, img)) = own.map(|img| (effect_key.clone(), img)).or(stand_in.map(|img| (Name::from(&*stand_in_key), img))) else {
+            self.asked.missing.push((effect_key.clone(), shown));
             return Picture::Nothing;
         };
         let Some(area) = img.area else { return Picture::Nothing };
@@ -4450,19 +4533,19 @@ impl<'a> Encoder<'a> {
             return Picture::Skia;
         }
         if stand_in.is_some() {
-            self.asked.missing.push((effect.key.clone(), shown));
-            self.asked.used.push((stand_in_key, shown));
+            self.asked.missing.push((effect_key.clone(), shown));
+            self.asked.used.push((key.clone(), shown));
         } else if img.stale {
-            self.asked.missing.push((effect.key.clone(), shown));
+            self.asked.missing.push((effect_key.clone(), shown));
         } else {
-            self.asked.used.push((effect.key.clone(), shown));
+            self.asked.used.push((effect_key.clone(), shown));
             // Kept about as big as it shows, in steps of halves of what the
             // effects drew, as the effects thread sizes it
             let (fw, fh) = img.original;
             let longest = fw.max(fh);
             let fits = longest >> super::run::halvings(longest, longest as f64 * shown * 1.25 / fw.max(1) as f64);
             if (img.image.width().max(img.image.height()) as u32) < fits {
-                self.asked.sharper.push((effect.key.clone(), shown));
+                self.asked.sharper.push((effect_key.clone(), shown));
             }
         }
         let at = Rect::from_xywh(effect.area.left, effect.area.top, area.width(), area.height());
@@ -4783,7 +4866,7 @@ impl<'a> Encoder<'a> {
             Picture::Nothing => return true,
             Picture::Skia => return false,
         };
-        let casts = self.images.get(&key).is_some_and(|img| !img.opaque);
+        let casts = self.images.get(&*key).is_some_and(|img| !img.opaque);
         let bounds = skia.bounds().with_outset((1.0, 1.0));
         SIZES[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Where only its alpha's taken, it's drawn white without a layer
@@ -5005,16 +5088,16 @@ impl<'a> Encoder<'a> {
     }
 
     /// Where image `key`, drawn at `place` of a node, is, in units
-    fn place_asked(&mut self, key: &str, place: Rect) {
+    fn place_asked(&mut self, key: &Name, place: Rect) {
         let drawn = self.m.map_rect(place).0;
-        self.asked.places.push((key.to_string(), self.from_post.map_rect(drawn).0));
+        self.asked.places.push((key.clone(), self.from_post.map_rect(drawn).0));
     }
 
     /// Image fill `paint` of a node `size` big, as `Drawer::image` draws it,
     /// with what it asked about the image
     fn image(&mut self, paint: &rt::Paint, size: [f32; 2], opacity: f32, shape: Option<Rect>) -> Picture {
         let _t = timer(9);
-        let Some(key) = tree::image_key(paint) else { return Picture::Nothing };
+        let Some(key) = tree::image_key(paint).map(Name::from) else { return Picture::Nothing };
         let (w, h) = (size[0].max(1e-3), size[1].max(1e-3));
         // A fragment's shown up to twice as big as it's encoded, asked
         // for as it shows now, and for bigger as it's drawn bigger (see
@@ -5022,7 +5105,7 @@ impl<'a> Encoder<'a> {
         let shows = if self.retained { self.shows } else { 1.0 };
         let node_scale = self.m.scale_x().hypot(self.m.skew_y()) * shows;
         let place = tree::image_place(paint, w, h);
-        let Some(img) = self.images.get(&key) else {
+        let Some(img) = self.images.get(&*key) else {
             let asks = (tree::image_width(paint, w, h) * node_scale * ASKED as f32) as f64;
             match self.asked.missing.iter_mut().find(|(missing, _)| *missing == key) {
                 Some((_, wide)) => *wide = wide.max(asks),
@@ -6255,7 +6338,7 @@ impl<'a> Encoder<'a> {
                             plan.page.map(packed).filter(|_| effects.iter().any(|effect| matches!(effect.kind, Kind::Page { .. }))).hash(key);
                             done.numbers().for_each(|v| ((v as f64 * 4096.0).round() as i64).hash(key));
                             for (image, level) in &self.drawn[drawn_before..] {
-                                (image, level, self.images.get(image.as_str()).map(|img| img.id())).hash(key);
+                                (image, level, self.images.get(&**image).map(|img| img.id())).hash(key);
                             }
                         }
                         _ => *depth_key = None,
@@ -6309,7 +6392,7 @@ impl<'a> Encoder<'a> {
                         continue;
                     }
                     let images = self.images;
-                    let Some((name, img)) = images.get_key_value(key.as_str()) else { return Err("image gone".into()) };
+                    let Some((name, img)) = images.get_key_value(&**key) else { return Err("image gone".into()) };
                     // As `image` picks it, for how wide it's shown here
                     let texels = img.image.width() as f32 / (*width * scale as f32).max(1e-6);
                     // A fragment drawn bigger than when it was encoded
@@ -6334,7 +6417,7 @@ impl<'a> Encoder<'a> {
                         self.coarse.push(shown);
                     }
                     #[cfg(test)]
-                    self.drew.push((shown, key.clone(), img.id()));
+                    self.drew.push((shown, key.to_string(), img.id()));
                     let level = (level + self.coarser).min(12);
                     // Blurs' sources note each image they draw, to be drawn
                     // again once one changes
@@ -6450,7 +6533,7 @@ impl<'a> Encoder<'a> {
                     let reused = key.as_ref().and_then(|key| {
                         let vello = self.vello.as_deref_mut()?;
                         let piece = vello.pieces.get_mut(key)?;
-                        if !piece.images.iter().all(|(key, id)| images.get(key).is_some_and(|img| img.id() == *id)) {
+                        if !piece.images.iter().all(|(key, id)| images.get(&**key).is_some_and(|img| img.id() == *id)) {
                             return None;
                         }
                         piece.view = views;
@@ -6507,9 +6590,9 @@ impl<'a> Encoder<'a> {
                     }
                     let counts = drawer.counts;
                     let mut asked = Asked {
-                        missing: std::mem::take(&mut drawer.missing_images),
-                        sharper: std::mem::take(&mut drawer.sharper_images),
-                        used: std::mem::take(&mut drawer.used_images),
+                        missing: named(&mut drawer.missing_images),
+                        sharper: named(&mut drawer.sharper_images),
+                        used: named(&mut drawer.used_images),
                         ..Default::default()
                     };
                     drop(drawer);
@@ -6522,7 +6605,7 @@ impl<'a> Encoder<'a> {
                     if let Some(key) = key.filter(|_| asked.missing.is_empty() && asked.sharper.is_empty()).filter(again) {
                         let image = aside.or_else(|| self.pages[page].image_snapshot_with_bounds(IRect::from_xywh(x, y, width, height)));
                         if let (Some(image), Some(vello)) = (image, self.vello.as_deref_mut()) {
-                            let images = asked.used.iter().filter_map(|(key, _)| self.images.get(key).map(|img| (key.clone(), img.id()))).collect();
+                            let images = asked.used.iter().filter_map(|(key, _)| self.images.get(&**key).map(|img| (key.clone(), img.id()))).collect();
                             vello.keep_piece(key, Piece { image, counts, used: asked.used.clone(), images, view: views });
                         }
                     }
@@ -6555,6 +6638,11 @@ const CROP_GRID: f64 = 64.0;
 
 /// Part of an image past which it's put in Vello's atlas whole
 pub const CROP_WORTH: f64 = 0.75;
+
+/// What stands for an image that's on the GPU
+fn picture_data(width: u32, height: u32) -> ImageData {
+    ImageData { data: peniko::Blob::new(Arc::new([0u8; 0])), format: peniko::ImageFormat::Rgba8, alpha_type: peniko::ImageAlphaType::AlphaPremultiplied, width, height }
+}
 
 /// Skia's texture `resource` with `levels`, for Vello to copy. Always in the
 /// copy source state when Vello's GPU work starts, see `ready`
@@ -6648,7 +6736,7 @@ enum Picture {
     /// Its brush, placed from 0 to 1 across the image, with the level
     /// encoded for now, and the image's key and how wide it's shown, in
     /// device pixels (see `Kind::Image`)
-    Drawn(ImageBrush, Affine, String, f32),
+    Drawn(ImageBrush, Affine, Name, f32),
     /// Nothing, as there's no image yet or it has no layout
     Nothing,
     /// As Skia draws it
@@ -7069,7 +7157,7 @@ mod tests {
             builder.line_to((at as f32, (at % 7) as f32)).cubic_to((1.0, 2.0), (3.0, at as f32), (at as f32, 9.0));
         }
         let path = builder.close().detach();
-        let (tree, images, paths) = (Tree::new(super::super::rt::Schema::current()), HashMap::new(), Paths::default());
+        let (tree, images, paths) = (Tree::new(super::super::rt::Schema::current()), HashMap::default(), Paths::default());
         let mut encoder = Encoder::worker(&tree, &images, &paths, true, 4000, 4000);
         let device = IRect::from_wh(4000, 4000);
         let made = [0, 1].map(|_| {
