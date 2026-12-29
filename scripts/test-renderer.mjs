@@ -23,7 +23,8 @@
 //                                             moves, as a file opens and after
 //   npm run test:renderer -- --speed          how long the GPU takes over
 //                                             some, against the last time
-//   npm run test:renderer -- --jobs 5         at once, 3 unless it's said
+//   npm run test:renderer -- --jobs 5         at once, 3 to 6 by the processor
+//                                             unless it's said
 //   npm run test:renderer -- --part 1/4       a quarter of them, for four computers
 //                                             to do all between them
 //   npm run test:renderer -- --no-build       with the last build
@@ -53,7 +54,7 @@ const steady = flag("--steady");
 const programs = flag("--programs");
 const build = !flag("--no-build");
 const onlyBuild = flag("--no-run");
-let jobs = 3;
+let jobs = Math.min(6, Math.max(3, Math.floor(os.cpus().length / 4)));
 if (args.includes("--jobs")) jobs = Math.max(1, Number(args.splice(args.indexOf("--jobs"), 2)[1]) || jobs);
 let [part, parts] = [1, 1];
 if (args.includes("--part")) [part, parts] = (args.splice(args.indexOf("--part"), 2)[1] ?? "").split("/").map(Number);
@@ -244,7 +245,9 @@ const bySkia = (group) => group[0].startsWith(`${PREFIX}skia::`);
 const approvedOf = (group) => known.filter((name) => name.startsWith(`${PREFIX}scenes::${folder(group[0])[1]}::`) && name.endsWith("::looks_right"));
 const checked = accept ? all.filter(bySkia).map((group) => approvedOf(group).filter((name) => !names.includes(name))).filter((group) => group.length) : [];
 names.push(...checked.flat());
-const rounds = accept ? [all.filter((group) => !bySkia(group)), [...checked], all.filter(bySkia)] : [all];
+// How long the GPU takes is only right with nothing else on it, so those are last
+const timed = (group) => group[0].startsWith(`${PREFIX}gpu_times::`);
+const rounds = accept ? [all.filter((group) => !bySkia(group)), [...checked], all.filter(bySkia)] : [all.filter((group) => !timed(group)), all.filter(timed)];
 
 // What was left of them before
 for (const name of names) fs.rmSync(path.join(out, ...folder(name)), { recursive: true, force: true });
@@ -393,6 +396,8 @@ const lasted = [];
 const whole = part === 1 && !args.length && !accept && !checks;
 const beside = whole ? [rest("--skip", PREFIX, "--test-threads=4"), ...ALONE.map((name) => rest(name, "--exact", "--ignored"))] : [];
 for (const queue of rounds) {
+  const alone = queue.some(timed) && queue.every(timed);
+  if (alone) await Promise.all(beside);
   const worker = async () => {
     for (let group; stuck < STUCK && (group = queue.shift()); ) {
       const began = Date.now();
@@ -400,13 +405,13 @@ for (const queue of rounds) {
       lasted.push([Math.round((Date.now() - began) / 1000), folder(group[0]).slice(0, group.length > 1 ? 2 : 3).join("::"), group.length]);
     }
   };
-  await Promise.all(Array.from({ length: jobs }, worker));
+  await Promise.all(Array.from({ length: alone ? 1 : jobs }, worker));
 }
 await Promise.all(beside);
 if (tty) process.stdout.write("\r\x1b[K");
 if (whole) console.log(`${others} tests of the rest of Ligma passed`);
 // For parts that take as long as each other
-if (parts > 1) console.log(`Took: ${lasted.sort((a, b) => b[0] - a[0]).map(([took, first, count]) => `${took} s for the ${count} from ${first}`).join(", ")}`);
+if (parts > 1 || whole) console.log(`Took: ${lasted.sort((a, b) => b[0] - a[0]).slice(0, parts > 1 ? undefined : 12).map(([took, first, count]) => `${took} s for the ${count} from ${first}`).join(", ")}`);
 
 // Where Figma's pictures were compared with, against fixed limits too, as
 // figma.json only keeps them from getting further off than they were. Not
