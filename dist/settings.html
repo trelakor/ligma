@@ -1425,7 +1425,7 @@
       <h2>Image cache</h2>
       <label class="row" data-keywords="faster loading">
         <span class="label">Keep images for faster loading</span>
-        <input type="checkbox" class="switch" id="image-cache">
+        <button type="button" class="picker" id="image-cache" aria-haspopup="listbox" aria-expanded="false" data-options='[["off","Off"],["all","All files"],["chosen","Only files I choose"]]'><span class="picker-label"></span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       </label>
       <label class="row nested" id="image-cache-limit-row" data-keywords="maximum limit size">
         <span class="label">Storage limit</span>
@@ -1435,6 +1435,7 @@
         <span class="label" id="image-cache-used"></span>
         <button class="button" id="image-cache-clear">Clear</button>
       </div>
+      <div id="image-cache-files"></div>
     </section>
     <section class="models" data-keywords="download models storage disk">
       <h2>Models</h2>
@@ -2608,7 +2609,7 @@
     $("local-heal").checked = settings.localHeal;
     $("local-upscale").checked = settings.localUpscale;
     $("image-bar-icons").checked = settings.imageBarIcons;
-    $("image-cache").checked = settings.imageCache;
+    $("image-cache").value = settings.imageCache;
     $("image-cache-limit").value = settings.imageCacheLimitGb;
     showImageCache();
     $("copy-as-code").checked = settings.copyAsCode;
@@ -2640,7 +2641,7 @@
       ["local-select-object-row", settings.hideFreeAiActions],
       ["local-heal-row", settings.hideFreeAiActions],
       ["local-upscale-row", settings.hideFreeAiActions],
-      ["image-cache-limit-row", settings.imageCache],
+      ["image-cache-limit-row", settings.imageCache !== "off"],
       ["mcp-status-row", settings.ligmaMcp],
       ["new-home-start-row", settings.ligmaHome],
       ["new-home-tab-search-row", settings.ligmaHome],
@@ -2729,7 +2730,7 @@
       localHeal: $("local-heal").checked,
       localUpscale: $("local-upscale").checked,
       imageBarIcons: $("image-bar-icons").checked,
-      imageCache: $("image-cache").checked,
+      imageCache: $("image-cache").value,
       imageCacheLimitGb: Math.min(1000, whole($("image-cache-limit"), 1, settings.imageCacheLimitGb)),
       copyAsCode: $("copy-as-code").checked,
       lassoFill: $("lasso-fill").checked,
@@ -2862,11 +2863,32 @@
   let imageCache = null;
   let imageCacheLoads = 0;
   function showImageCache() {
-    $("image-cache-used-row").hidden = !settings.imageCache || !imageCache?.bytes;
+    const on = settings.imageCache !== "off";
+    $("image-cache-used-row").hidden = !on || !imageCache?.bytes;
     $("image-cache-used").textContent = `${storage(imageCache?.bytes ?? 0)} used`;
+    // The files open now, and those switched before
+    const only = settings.imageCache === "chosen";
+    const key = only ? "imageCacheChosen" : "imageCacheSkipped";
+    const files = on ? Object.entries({ ...settings[key], ...imageCache?.open }).sort(([, a], [, b]) => a.localeCompare(b)) : [];
+    const focused = document.activeElement?.dataset.cachedFile;
+    $("image-cache-files").replaceChildren(
+      ...files.map(([file, name]) => {
+        const row = Object.assign(document.createElement("label"), { className: "row nested" });
+        const toggle = Object.assign(document.createElement("input"), { type: "checkbox", className: "switch", checked: file in settings[key] === only });
+        toggle.dataset.cachedFile = file;
+        toggle.addEventListener("change", async () => {
+          const { [file]: _, ...rest } = settings[key];
+          await save(undefined, { [key]: toggle.checked === only ? { ...rest, [file]: name } : rest });
+          loadImageCache();
+        });
+        row.append(Object.assign(document.createElement("span"), { className: "label", textContent: name || "Unnamed file" }), toggle);
+        return row;
+      }),
+    );
+    if (focused) document.querySelector(`[data-cached-file="${CSS.escape(focused)}"]`)?.focus();
   }
   async function loadImageCache() {
-    if (current?.id !== "tab-images" || !settings?.imageCache) return;
+    if (current?.id !== "tab-images" || (settings?.imageCache ?? "off") === "off") return;
     const load = ++imageCacheLoads;
     const read = await invoke("get_image_cache");
     if (load !== imageCacheLoads || !read) return;

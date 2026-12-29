@@ -3046,6 +3046,12 @@ pub fn scriptable_tabs_with_ids(app: &AppHandle) -> Vec<(u32, Webview)> {
     ids.into_iter().filter_map(|id| Some((id, app.get_webview(&label(id))?))).collect()
 }
 
+/// The names of files open in tabs, asleep or not, by key
+pub fn file_names(app: &AppHandle) -> std::collections::BTreeMap<String, String> {
+    let state = app.state::<Tabs>().inner().0.lock().unwrap();
+    state.tabs.iter().filter_map(|tab| Some((tab.file_key.clone()?, tab.title.clone()))).collect()
+}
+
 /// A file open in its editor, in a tab that can run JavaScript now
 pub struct EditorFile {
     pub tab: u32,

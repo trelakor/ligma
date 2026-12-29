@@ -25,8 +25,8 @@
   const MOST_WAITING_BYTES = 256 * MB;
   const CLOSE_AFTER_MS = 20000;
 
-  // `{ on, rev, limit, skipped }`: the most bytes to keep, and the keys of
-  // files to keep none of. As when the tab was made, where a page loaded
+  // `{ on, rev, limit, files, only }`: the most bytes to keep, and the keys of
+  // the only files to keep images of, or where not `only`, to keep none of. As when the tab was made, where a page loaded
   // later may find newer in `localStorage`
   let config = __LIGMA_IMAGE_CACHE__;
   try {
@@ -35,10 +35,11 @@
   } catch {}
 
   const FILE = /^\/(?:design|file|board|slides|make|site|buzz|spec|proto|deck|presenter)\/([^/]+)/;
+  const keeps = (file) => config.files.includes(file) === config.only;
   // The file in this page, if its images are to be kept
   const currentFile = () => {
     const file = FILE.exec(location.pathname)?.[1];
-    return file && !config.skipped.includes(file) ? file : null;
+    return file && keeps(file) ? file : null;
   };
 
   // What an image is worth keeping for: when it was last used, in ms, later
@@ -215,7 +216,7 @@
     await change(async ({ store, totals, drop, first }) => {
       const now = Date.now();
       for (const { file, hash, size, blob, lost } of checked) {
-        if (config.skipped.includes(file)) continue;
+        if (!keeps(file)) continue;
         const use = await done(store("uses").get(hash));
         if (use) {
           if (lost) store("images").put(blob, hash);
@@ -259,15 +260,27 @@
   // after either's changed. A few hundred at a time, for images looked up
   // meanwhile not to wait
   const trim = async () => {
-    const limits = JSON.stringify([config.limit, config.skipped]);
+    const limits = JSON.stringify([config.limit, config.files, config.only]);
     for (let more = true; more && config.on; ) {
       more = await change(async ({ store, totals, drop, first }) => {
         // Done by another tab, or before
         if ((await done(store("totals").get("limits"))) === limits) return false;
+        const unkept = await new Promise((resolve, reject) => {
+          const files = [];
+          const request = store("uses").index("file").openKeyCursor(null, "nextunique");
+          request.onerror = () => reject(request.error);
+          request.onsuccess = () => {
+            const cursor = request.result;
+            if (!cursor) return resolve(files);
+            if (!keeps(cursor.key)) files.push(cursor.key);
+            cursor.continue();
+          };
+        });
         const next = async () => {
-          for (const file of config.skipped) {
-            const use = await first("file", IDBKeyRange.only(file));
+          while (unkept.length) {
+            const use = await first("file", IDBKeyRange.only(unkept[0]));
             if (use) return use;
+            unkept.shift();
           }
           return totals.bytes > config.limit ? first("worth") : null;
         };

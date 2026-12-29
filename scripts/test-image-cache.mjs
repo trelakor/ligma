@@ -111,7 +111,7 @@ try {
         if (script) await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: script });
         script = null;
         if (config) {
-          const all = { on: true, limit: 1e9, skipped: [], ...config };
+          const all = { on: true, limit: 1e9, files: [], only: false, ...config };
           const page = `const real = Date.now; Date.now = () => real() + ${days * DAY};\n${sooner.replace("__LIGMA_IMAGE_CACHE__", JSON.stringify({ rev: ++revision, ...all }))};\n(${helpers})();`;
           script = (await send("Page.addScriptToEvaluateOnNewDocument", { source: `{${page}}` })).identifier;
         }
@@ -227,11 +227,18 @@ try {
   const e = image(5);
   check("in another file, it's there already", await fetched(page, [a, b, e]), [2]);
   check("and kept once", await kept(page), 500);
-  await page.run(`__ligmaImageCache.apply({ on: true, rev: ${++revision}, limit: 1e9, skipped: ["two"] })`);
+  await page.run(`__ligmaImageCache.apply({ on: true, rev: ${++revision}, limit: 1e9, files: ["two"], only: false })`);
   check("a file that's left out has none", await kept(page), 400);
   check("and keeps none", (await fetched(page, [e]), await fetched(page, [e, a])), [0, 1]);
-  await page.open(file("one"), { skipped: ["two"] });
+  await page.open(file("one"), { files: ["two"] });
   check("where others do", await fetched(page, [a, b, c]), []);
+  await page.open(file("one"), { files: ["two"], only: true });
+  check("with only another chosen, it keeps none", (await fetched(page, [a, b]), await fetched(page, [a, b])), [0, 1]);
+  await page.open(file("two"), { files: ["two"], only: true });
+  check("where the chosen one does", (await fetched(page, [e]), await fetched(page, [e])), []);
+  await page.run(`__ligmaImageCache.apply({ on: true, rev: ${++revision}, limit: 1e9, files: ["two"], only: true })`);
+  check("and only its images are left", await kept(page), 100);
+  await page.open(file("one"), {});
   check("cleared", (await page.run('ask("clear")')).bytes, 0);
   check("and downloaded again", await fetched(page, [a]), [0]);
   await page.run('ask("clear")');
@@ -260,7 +267,7 @@ try {
   check("once full, those used least go", await fetched(page, [...often.slice(0, 5), ...fresh.slice(0, 2)]), [3, 4]);
   const small = image(500, 4 * KB);
   check("a small one is worth a large one's place", (await fetched(page, [small]), await fetched(page, [small])), []);
-  await page.run(`__ligmaImageCache.apply({ on: true, rev: ${++revision}, limit: ${250 * KB}, skipped: [] })`);
+  await page.run(`__ligmaImageCache.apply({ on: true, rev: ${++revision}, limit: ${250 * KB}, files: [], only: false })`);
   const less = await kept(page);
   check("a limit made smaller", less, 204);
   check("the total is what's there", await page.run(`(async () => {
@@ -298,7 +305,7 @@ try {
   check("all of 80 MB from the disk", downloads.length, 0);
 
   // Off again
-  await page.run(`__ligmaImageCache.apply({ on: false, rev: ${++revision}, limit: 1e9, skipped: [] })`);
+  await page.run(`__ligmaImageCache.apply({ on: false, rev: ${++revision}, limit: 1e9, files: [], only: false })`);
   await till(async () => !(await databases(page))[1]);
   check("turned off, it's downloaded", await fetched(page, [heavy[0]]), [0]);
   check("and nothing's left, another tab open or not", await databases(page), [0, 0]);
@@ -314,9 +321,9 @@ try {
   const settings = await newPage();
   const values = (text) => Object.fromEntries([...text.matchAll(/settings\.(\w+)|: "((?:discord|show)[A-Z]\w+)"/g)].map(([, key, listed]) => [key ?? listed, false]));
   const answers = {
-    get_settings: { ...values(fs.readFileSync(path.join(root, "dist/settings.html"), "utf8")), interfaceScale: 100, interfaceFont: "", lightTheme: "figma", darkTheme: "figma", colorScheme: "light", appIcon: "ligma", framePalette: "rainbow", ligmaHomeStart: "home", keyboardShortcuts: {}, figmaFlags: {}, sleepTabsAfterMinutes: 30, maxHiddenTabsLoaded: null, imageCache: true, imageCacheLimitGb: 5, imageCacheSkipped: [] },
-    get_image_cache: { bytes: 1.9 * 1024 ** 3 },
-    clear_image_cache: { bytes: 0 },
+    get_settings: { ...values(fs.readFileSync(path.join(root, "dist/settings.html"), "utf8")), interfaceScale: 100, interfaceFont: "", lightTheme: "figma", darkTheme: "figma", colorScheme: "light", appIcon: "ligma", framePalette: "rainbow", ligmaHomeStart: "home", keyboardShortcuts: {}, figmaFlags: {}, sleepTabsAfterMinutes: 30, maxHiddenTabsLoaded: null, imageCache: "all", imageCacheLimitGb: 5, imageCacheSkipped: { old: "Old" }, imageCacheChosen: {} },
+    get_image_cache: { bytes: 1.9 * 1024 ** 3, open: { aaa: "First file", bbb: "<b>Second file</b>" } },
+    clear_image_cache: { bytes: 0, open: {} },
     get_plugins: [],
     get_mcp_clients: [],
     get_interface_fonts: [],
@@ -329,12 +336,23 @@ try {
   await wait(300);
   const shown = () => settings.run(`[...document.querySelectorAll("#image-cache-used-row:not([hidden]) .label")].map((el) => el.innerText)`);
   check("settings show what's kept", await shown(), ["1.9 GB used"]);
+  const files = () => settings.run(`[...document.querySelectorAll("#image-cache-files .row")].map((row) => row.innerText.trim() + (row.querySelector("input").checked ? " on" : " off"))`);
+  const press = (what) => settings.run(`(async () => { ${what}; await new Promise((resolve) => setTimeout(resolve, 60)); return sent.splice(0); })()`);
+  const pick = (option) => press(`document.getElementById("image-cache").click(); [...document.querySelectorAll(".menu [role=option]")].find((el) => el.textContent.trim() === "${option}").click()`);
+  const flip = (key) => press(`document.querySelector('[data-cached-file="${key}"]').click()`);
+  check("and the files it's for", await files(), ["<b>Second file</b> on", "First file on", "Old off"]);
   if (picture) {
     await settings.send("Emulation.setDeviceMetricsOverride", { width: 760, height: 720, deviceScaleFactor: 1, mobile: false });
     await settings.run(`document.getElementById("image-cache").closest("section").scrollIntoView()`);
     await wait(200);
     fs.writeFileSync(picture, Buffer.from((await settings.send("Page.captureScreenshot")).data, "base64"));
   }
+  check("a file left out", [await flip("aaa"), await files()], [[{ imageCacheSkipped: { old: "Old", aaa: "First file" } }], ["<b>Second file</b> on", "First file off", "Old off"]]);
+  check("and in again", await flip("old"), [{ imageCacheSkipped: { aaa: "First file" } }]);
+  check("only chosen files", [await pick("Only files I choose"), await files()], [[{ imageCache: "chosen" }], ["<b>Second file</b> off", "First file off"]]);
+  check("one chosen", [await flip("bbb"), await files()], [[{ imageCacheChosen: { bbb: "<b>Second file</b>" } }], ["<b>Second file</b> on", "First file off"]]);
+  check("off", [await pick("Off"), await files()], [[{ imageCache: "off" }], []]);
+  await pick("All files");
   check("the limit", await settings.run(`(async () => { const input = document.getElementById("image-cache-limit"); input.value = 12; input.dispatchEvent(new Event("change")); await new Promise((resolve) => setTimeout(resolve, 50)); return sent.splice(0); })()`), [{ imageCacheLimitGb: 12 }]);
   check("cleared from settings", (await settings.run(`document.getElementById("image-cache-clear").click()`), await wait(100), await shown()), []);
 

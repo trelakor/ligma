@@ -24,9 +24,9 @@
 //! than the limit keeps the same part of its images rather than pushing them
 //! out by turns
 //!
-//! A tab's menu leaves a file out (`imageCacheSkipped`)
+//! It's for all files but those left out (`imageCacheSkipped`), or only for
+//! chosen ones (`imageCacheChosen`), in Settings and in tabs' menus
 
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -34,7 +34,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use tauri::{AppHandle, Webview};
 
-use crate::settings::Settings;
+use crate::settings::{ImageCache, Settings};
 
 const PAGE_JS: &str = include_str!("image_cache.js");
 
@@ -51,16 +51,21 @@ struct Config {
     on: bool,
     rev: u64,
     limit: u64,
-    skipped: BTreeSet<String>,
+    /// Keys of the files it's for where `only`, else of those it isn't for
+    files: Vec<String>,
+    only: bool,
 }
 
 impl Config {
     fn new(settings: &Settings) -> Self {
+        let only = settings.image_cache == ImageCache::Chosen;
+        let files = if only { &settings.image_cache_chosen } else { &settings.image_cache_skipped };
         Self {
-            on: settings.image_cache,
+            on: settings.image_cache != ImageCache::Off,
             rev: 0,
             limit: u64::from(settings.image_cache_limit_gb.max(1)) * GB,
-            skipped: settings.image_cache_skipped.clone(),
+            files: files.keys().cloned().collect(),
+            only,
         }
     }
 }
@@ -104,7 +109,21 @@ pub fn apply_settings(app: &AppHandle, settings: &Settings) {
 /// Whether images of file `key` are kept, or None while none are of any
 pub fn keeps(app: &AppHandle, key: &str) -> Option<bool> {
     let settings = crate::settings::current(app);
-    settings.image_cache.then(|| !settings.image_cache_skipped.contains(key))
+    match settings.image_cache {
+        ImageCache::Off => None,
+        ImageCache::All => Some(!settings.image_cache_skipped.contains_key(key)),
+        ImageCache::Chosen => Some(settings.image_cache_chosen.contains_key(key)),
+    }
+}
+
+fn set(settings: &mut Settings, key: String, name: String, keep: bool) {
+    let only = settings.image_cache == ImageCache::Chosen;
+    let files = if only { &mut settings.image_cache_chosen } else { &mut settings.image_cache_skipped };
+    if keep == only {
+        files.insert(key, name);
+    } else {
+        files.remove(&key);
+    }
 }
 
 /// From a tab's menu
@@ -112,12 +131,10 @@ pub fn set_kept(app: &AppHandle, key: String, keep: bool) {
     let app = app.clone();
     // Saving waits for other changes
     std::thread::spawn(move || {
+        let name = crate::tabs::file_names(&app).remove(&key).unwrap_or_default();
         match crate::settings::update_blocking(&app, |settings| {
-            if keep {
-                settings.image_cache_skipped.remove(&key)
-            } else {
-                settings.image_cache_skipped.insert(key)
-            }
+            set(settings, key, name, keep);
+            true
         }) {
             Ok(Some(settings)) => crate::settings::show_in_window(&app, &settings),
             Ok(None) => {}
@@ -157,13 +174,19 @@ fn ask(app: &AppHandle, run: &str) -> Option<serde_json::Value> {
     None
 }
 
+/// What `run` leaves, with the open files, for the settings window to list
+fn shown(app: &AppHandle, run: &str) -> serde_json::Value {
+    let bytes = ask(app, run).map(|answer| answer["bytes"].clone());
+    serde_json::json!({ "bytes": bytes, "open": crate::tabs::file_names(app) })
+}
+
 /// What's kept, for the settings window
 #[tauri::command]
 pub async fn get_image_cache(app: AppHandle, webview: Webview) -> Option<serde_json::Value> {
     if !crate::settings::from_settings_window(&webview) {
         return None;
     }
-    tauri::async_runtime::spawn_blocking(move || ask(&app, "read")).await.ok().flatten()
+    tauri::async_runtime::spawn_blocking(move || shown(&app, "read")).await.ok()
 }
 
 /// Deletes all the images kept, and gives what's left
@@ -172,7 +195,7 @@ pub async fn clear_image_cache(app: AppHandle, webview: Webview) -> Option<serde
     if !crate::settings::from_settings_window(&webview) {
         return None;
     }
-    tauri::async_runtime::spawn_blocking(move || ask(&app, "clear")).await.ok().flatten()
+    tauri::async_runtime::spawn_blocking(move || shown(&app, "clear")).await.ok()
 }
 
 #[cfg(test)]
@@ -181,8 +204,22 @@ mod tests {
 
     #[test]
     fn settings_reach_the_page() {
-        let settings = Settings { image_cache_limit_gb: 2, image_cache_skipped: ["a".to_owned()].into(), ..Settings::default() };
+        let settings = Settings { image_cache_limit_gb: 2, image_cache_skipped: [("a".to_owned(), "A".to_owned())].into(), ..Settings::default() };
         let config = serde_json::to_value(Config::new(&settings)).unwrap();
-        assert_eq!(config, serde_json::json!({ "on": false, "rev": 0, "limit": 2 * GB, "skipped": ["a"] }));
+        assert_eq!(config, serde_json::json!({ "on": false, "rev": 0, "limit": 2 * GB, "files": ["a"], "only": false }));
+    }
+
+    #[test]
+    fn a_file_is_left_out_of_all_or_chosen() {
+        let mut settings = Settings { image_cache: ImageCache::All, ..Settings::default() };
+        let mut files = |cache, keep| {
+            settings.image_cache = cache;
+            set(&mut settings, "a".into(), "A".into(), keep);
+            (settings.image_cache_skipped.len(), settings.image_cache_chosen.len())
+        };
+        assert_eq!(files(ImageCache::All, false), (1, 0));
+        assert_eq!(files(ImageCache::All, true), (0, 0));
+        assert_eq!(files(ImageCache::Chosen, true), (0, 1));
+        assert_eq!(files(ImageCache::Chosen, false), (0, 0));
     }
 }

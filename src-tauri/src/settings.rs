@@ -7,7 +7,7 @@
 //! the gear by the window controls elsewhere)
 //! edits the same file and applies each change right away
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -168,12 +168,14 @@ pub struct Settings {
     /// Show the image bar's buttons as icons only, their names on hover
     pub image_bar_icons: bool,
     /// Keep the images of files opened on the disk, to not download them
-    /// again (see image_cache.rs),
-    pub image_cache: bool,
-    /// up to this many GB,
+    /// again (see image_cache.rs)
+    pub image_cache: ImageCache,
+    /// The most to keep, in GB
     pub image_cache_limit_gb: u32,
-    /// but for these files, by key
-    pub image_cache_skipped: BTreeSet<String>,
+    /// Files left out while it's for all files, their names by key,
+    pub image_cache_skipped: BTreeMap<String, String>,
+    /// and those it's for while it's for chosen ones
+    pub image_cache_chosen: BTreeMap<String, String>,
     /// Tailwind and React in Figma's right-click menu, under Copy as code,
     /// on every plan
     pub copy_as_code: bool,
@@ -286,9 +288,10 @@ impl Default for Settings {
             local_heal: true,
             local_upscale: true,
             image_bar_icons: false,
-            image_cache: false,
+            image_cache: ImageCache::Off,
             image_cache_limit_gb: 5,
-            image_cache_skipped: BTreeSet::new(),
+            image_cache_skipped: BTreeMap::new(),
+            image_cache_chosen: BTreeMap::new(),
             copy_as_code: true,
             lasso_fill: true,
             effects_library: false,
@@ -315,6 +318,16 @@ pub enum ColorScheme {
     System,
     Light,
     Dark,
+}
+
+/// Which files' images are kept
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageCache {
+    #[default]
+    Off,
+    All,
+    Chosen,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
