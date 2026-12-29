@@ -1232,6 +1232,10 @@ fn private() -> usize {
 #[cfg(test)]
 pub(super) static FITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Has them gone over as often as they ever may be
+/// How much longer each look over the images for those to let go of takes, in
+/// ms, as with thousands of them in view, and how many looks there were
+#[cfg(test)]
+static FIT_LOOKS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 #[cfg(test)]
 static FITS_ALWAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1810,6 +1814,9 @@ const FIT_SOON: Duration = Duration::from_millis(250);
 /// this after the last time: a hundred megabytes and more came between two
 const FIT_GREW: usize = 32 << 20;
 const FIT_AGAIN: Duration = Duration::from_millis(30);
+/// Nor for less than this many times as long as the last look for them took,
+/// so it's a small part of the time however many images there are
+const FIT_SPARING: u32 = 10;
 /// Images let go are kept this many pixels on their longest side, so
 /// there's something to show where they're drawn till they come again
 const PLACEHOLDER: i32 = 256;
@@ -2762,6 +2769,8 @@ pub struct Painter {
     fresh: bool,
     /// When images were last fitted to what's drawn
     fitted: Instant,
+    /// How long that took, over thousands of images tens of milliseconds
+    fit_took: Duration,
     /// Where the view is drawn live, and the view and pictures it shows
     live: Option<(Surface, Option<(i32, i32, u32, Vec<u32>)>)>,
     /// Averages each 4 by 4 block of samples into a pixel
@@ -3173,6 +3182,7 @@ impl Painter {
             drew: false,
             live: None,
             fitted: Instant::now(),
+            fit_took: Duration::ZERO,
             fresh: false,
             rest: (0, (0.0, 0.0)),
             average: skia_safe::RuntimeEffect::make_for_shader(AVERAGE, None)
@@ -3611,7 +3621,9 @@ impl Painter {
                     // left behind go at once, zooming too, not a second on
                     self.fitted = Instant::now();
                     self.fit_images(true);
-                } else if next != Some(Duration::ZERO) && self.smaller_left() {
+                } else if self.smaller_left() && (next != Some(Duration::ZERO) || self.smaller_found.elapsed() > FIT_SOON) {
+                    // Between what's drawn, or once they've waited a while
+                    // for that, as with photos coming there's always more
                     self.make_smaller_later();
                 }
             } else if self.smaller_left() {
@@ -9183,7 +9195,13 @@ impl Painter {
         if FITS_ALWAYS.load(std::sync::atomic::Ordering::Relaxed) {
             return held > budget;
         }
-        held > budget && (since > FIT_SOON || self.kept_for_levels || held > budget.max(seen_most()) && held > self.fitted_to + FIT_GREW)
+        if held > budget.max(seen_most()) && held > self.fitted_to + FIT_GREW {
+            return true;
+        }
+        // What the last found goes first, as looking again finds the same,
+        // and over thousands of images, which takes longer than `FIT_AGAIN`,
+        // did so without end with none let go of
+        held > budget && !self.smaller_left() && since > self.fit_took * FIT_SPARING && (since > FIT_SOON || self.kept_for_levels)
     }
 
     /// Holds the process's GPU memory to what it takes at rest and a little
@@ -9286,8 +9304,11 @@ impl Painter {
     /// till it's had bigger again, so it'd flicker. `soon`, only those
     /// nowhere near the view go
     fn fit_images(&mut self, soon: bool) {
+        let started = Instant::now();
         self.fit_images_within(self.images_budget(), soon, true);
         self.fitted_to = self.images.bytes();
+        // From when it's done, or a long one would be due again at once
+        (self.fitted, self.fit_took) = (Instant::now(), started.elapsed());
     }
 
     /// Notes in `need` how wide the furthest level and those between draw each
@@ -9361,6 +9382,11 @@ impl Painter {
     /// shown, as each takes the GPU's driver a while
     fn fit_images_within(&mut self, budget: usize, soon: bool, later: bool) {
         let _span = super::span::span("fit images");
+        #[cfg(test)]
+        {
+            FIT_LOOKS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(FIT_LOOKS[0].load(std::sync::atomic::Ordering::Relaxed)));
+        }
         // As run.rs sizes images it fetches
         let fitted = super::run::fitted;
         // Pictures of other zooms are quick to record again, and hold on to
@@ -9755,7 +9781,7 @@ impl Painter {
             let mut smaller: Vec<(bool, usize, &String, f64)> = self
                 .images
                 .iter()
-                .filter(|(key, img)| !key.starts_with(EFFECT) && !img.stale && !self.floors.contains_key(*key) && !going.contains(*key))
+                .filter(|(key, img)| !key.starts_with(EFFECT) && !img.stale && !self.floors.contains_key(*key) && !going.contains(*key) && !yet_to_run_on.contains(*key))
                 .filter_map(|(key, img)| {
                     let shown = in_view_now.contains(key.as_str());
                     let width = if shown || fine_use.contains(key.as_str()) { need_now.get(key.as_str()).copied() } else { coarse_need.get(key.as_str()).map(|(width, _)| *width) };
@@ -9772,7 +9798,10 @@ impl Painter {
                     break;
                 }
                 total = total.saturating_sub(saving);
-                now.push((key, width));
+                // On its way as small already
+                if self.asked.get(key) != Some(&width) {
+                    now.push((key, width));
+                }
             }
             trace(|| format!("images past the budget: {} made as small as the view needs now", now.len()));
             let keys: std::collections::HashSet<&String> = now.iter().map(|(key, _)| *key).collect();

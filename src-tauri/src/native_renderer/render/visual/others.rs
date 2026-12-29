@@ -9,7 +9,7 @@ use super::super::super::effects::HELD;
 use super::super::super::present::{COARSE_SHOWN, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
-use super::super::{ATLAS_IN_TEST, FINER_TIMES, HOLDS, MADE_SMALLER, MADE_SMALLER_AT_ONCE, NO_ROOM_IN_TEST, OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, VELLO_PACE, WORK};
+use super::super::{ATLAS_IN_TEST, FINER_TIMES, FIT_LOOKS, HOLDS, MADE_SMALLER, MADE_SMALLER_AT_ONCE, NO_ROOM_IN_TEST, OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, VELLO_PACE, WORK};
 use super::bursts::{Cards, ACROSS, APART, BLUE, GRAY, GREEN, RED, SQUARES};
 use super::editing::{boxed, set_geometry};
 use super::memory::gpu_used;
@@ -449,6 +449,49 @@ fn photos_past_the_room_go_a_few_at_a_time() {
     println!("{test}: {all} made smaller, {most} at a time at most");
     if all < 100 || most > MADE_SMALLER_AT_ONCE {
         fail(test, &[], &format!("{all} photos were made smaller, {most} at a time at most"));
+    }
+}
+
+/// Nor where finding them takes long, as with thousands of photos in view,
+/// which each look for more began anew before any found by the last were made
+/// smaller: they are while the rest still come, and it isn't looked for most
+/// of the time
+#[test]
+fn photos_past_the_room_go_as_others_come() {
+    let test = "others::photos_past_the_room_go_as_others_come";
+    const COUNT: usize = 1200;
+    const TAKES: u64 = 40;
+    super::close();
+    let mut cards = Cards::new();
+    let first = cards.group(60, 0, GRAY, 9000);
+    cards.show(&[first]);
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    let look = Look::new(-10.0, -10.0, 0.4, (1600, 1000));
+    // What's made for the first of any isn't waited for below
+    stage.tab("first").send(&cards.page.whole(), |header| look.put(header));
+    stage.still();
+    let group = cards.group(COUNT, 0, GRAY, 0);
+    cards.show(&[group]);
+    let _budget = super::memory::Budget::of(24 << 20);
+    let _slower = (Set::to(&PACE, 4), Set::to(&FIT_LOOKS[0], TAKES));
+    MADE_SMALLER.all.store(0, Ordering::Relaxed);
+    DECODED.lock().unwrap().replace(Vec::new());
+    FIT_LOOKS[1].store(0, Ordering::Relaxed);
+    let began = Instant::now();
+    // As big as close up, then out to all of them
+    stage.tab("others").send(&cards.page.whole(), |header| Look { scale: 3.2, ..look }.put(header));
+    std::thread::sleep(Duration::from_millis(700));
+    stage.look(look);
+    while DECODED.lock().unwrap().as_ref().unwrap().len() < COUNT && began.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (took, looks, made) = (began.elapsed(), FIT_LOOKS[1].load(Ordering::Relaxed), MADE_SMALLER.all.load(Ordering::Relaxed));
+    stage.still();
+    DECODED.lock().unwrap().take();
+    let looking = looks as f64 * TAKES as f64 / took.as_secs_f64() / 1000.0;
+    println!("{test}: {COUNT} came in {:.1} s, {looks} looks took {:.0} % of it, {made} made smaller meanwhile, {} in all", took.as_secs_f64(), looking * 100.0, MADE_SMALLER.all.load(Ordering::Relaxed));
+    if looking > 0.3 || made < 50 {
+        fail(test, &[], &format!("looking for photos to make smaller took {:.0} % of the time, and {made} were as the rest came", looking * 100.0));
     }
 }
 
