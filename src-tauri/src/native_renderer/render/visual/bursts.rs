@@ -245,6 +245,11 @@ fn photos_shown_stay_as_others_come() {
     const COUNT: usize = 240;
     super::close();
     let mut cards = Cards::new();
+    // Each row drawn apart, where what a photo shows in is drawn again alone
+    // while all of the view is
+    let rows: Vec<u32> = (0..COUNT / ACROSS).map(|row| cards.group(ACROSS, row, GREEN, row * ACROSS)).collect();
+    cards.show(&rows);
+    let apart = cards.page.clone().whole();
     let all = cards.group(COUNT, 0, GREEN, 0);
     cards.show(&[all]);
     let first = cards.page.whole();
@@ -255,19 +260,23 @@ fn photos_shown_stay_as_others_come() {
     let mut stage = Stage::open(&cards.fixture, true, None);
     let mut wrong = Vec::new();
     let near = Look::new(20.3, 10.6, 1.0, (900, 520));
-    for (name, from, drawing, edits) in [
-        ("zoomed into", 0.5, 0, false),
-        ("zoomed into, drawn slowly", 0.5, 25, false),
-        ("zoomed out of, drawn slowly", 1.6, 25, false),
-        ("panned, drawn slowly", 1.0, 25, false),
-        ("edited, drawn slowly", 0.5, 25, true),
+    for (name, from, drawing, edits, rows) in [
+        ("zoomed into", 0.5, 0, false, false),
+        ("zoomed into, drawn slowly", 0.5, 25, false, false),
+        ("zoomed out of, drawn slowly", 1.6, 25, false, false),
+        ("panned, drawn slowly", 1.0, 25, false, false),
+        ("edited, drawn slowly", 0.5, 25, true, false),
+        ("rows left alone", 1.0, 0, false, true),
+        ("rows left alone, drawn slowly", 1.0, 25, false, true),
+        ("rows zoomed into, drawn slowly", 0.5, 25, false, true),
     ] {
+        let first = if rows { &apart } else { &first };
         let slower = (Set::to(&PACE, 12), Set::to(&VELLO_PACE, drawing));
         stage.forget();
         stage.tab(name);
         let act = |stage: &mut Stage| {
             let before = if from == 1.0 { near.moved(37.0, 23.0) } else { near.zoomed(from) };
-            stage.send(&first, |header| before.put(header));
+            stage.send(first, |header| before.put(header));
             std::thread::sleep(Duration::from_millis(500));
             if from == 1.0 {
                 (1..=37).for_each(|step| {
@@ -281,9 +290,9 @@ fn photos_shown_stay_as_others_come() {
                 stage.send(&edit, |header| near.put(header));
             }
         };
-        let (mut frames, mut shown_with, mut had, mut back) = (0, HashSet::new(), HashSet::new(), Vec::new());
+        let (mut frames, mut shown_with, mut had, mut back, mut last) = (0, HashSet::new(), HashSet::new(), Vec::new(), None);
         stage.watch(act, |shown| {
-            let Some((_, view, picture)) = shown else { return false };
+            let Some((seq, view, picture)) = shown else { return false };
             frames += 1;
             let scale = picture.width as f64 / view.w;
             // Those all in the view, and whether its photo's there: none of
@@ -308,14 +317,16 @@ fn photos_shown_stay_as_others_come() {
             shown_with.insert(there.iter().filter(|(_, photo)| *photo).count());
             if !gone.is_empty() {
                 back.push(gone.len());
+                super::super::trace(|| format!("photos {gone:?} went in frame {frames}, of change {seq}"));
                 if back.len() == 1 {
-                    super::left(&format!("{test} {name}"), &[("shown", &picture)], &format!("photos {gone:?} went"));
+                    super::left(&format!("{test} {name}"), &[("shown", &picture), ("before", last.as_ref().unwrap_or(&picture))], &format!("photos {gone:?} went in frame {frames}, of change {seq}"));
                 }
                 // Told once for each time it goes
                 gone.iter().for_each(|index| {
                     had.remove(index);
                 });
             }
+            last = Some(picture);
             false
         });
         println!("{test} {name}: {frames} frames, with {} numbers of photos, up to {}, {} photos went again in {} of them", shown_with.len(), shown_with.iter().max().unwrap(), back.iter().sum::<usize>(), back.len());

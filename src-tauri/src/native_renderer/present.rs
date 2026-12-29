@@ -252,6 +252,10 @@ pub struct Layer {
     /// The edits it's as of, where that's more than its snapshot is (see
     /// `extended`)
     pub edits: Option<u64>,
+    /// How many photos had come when it was drawn, all of which it has, or
+    /// the most there is where it's without none. None where it's not to be
+    /// told from others by that
+    pub photos: Option<u64>,
 }
 
 impl Layer {
@@ -809,6 +813,19 @@ fn cover_over(layers: &[Layer], behind: usize, content: Option<Rect>, view: &Vie
             (if i >= behind { rank + 1000.0 } else { rank }, i)
         })
         .collect();
+    // While photos come, a tile and the whole view under it each have some
+    // the other's without, and which is shown changes as the view moves, so
+    // photos went and came back. The one with the latest is shown over the
+    // others, but at rest between pixels, with all of the view drawn from
+    // there, which a tile would be moved to
+    let rests = (px_x, px_y) != (0.0, 0.0) && ranked.iter().any(|&(_, i)| layers[i].kind == LayerKind::Whole && layers[i].px == drawn && at_phase(&layers[i]) && skia_safe::Contains::contains(&outer(&place(&layers[i]).0), shown));
+    let mut sharp: Vec<usize> = (0..ranked.len()).filter(|&at| ranked[at].1 < behind && layers[ranked[at].1].px == drawn && layers[ranked[at].1].photos.is_some() && matches!(layers[ranked[at].1].kind, LayerKind::Tile | LayerKind::Whole | LayerKind::Draft)).collect();
+    let photos = |at: usize| layers[ranked[at].1].photos;
+    if !rests && sharp.iter().any(|&at| photos(at) != photos(sharp[0])) {
+        sharp.sort_by(|&a, &b| photos(b).cmp(&photos(a)).then(ranked[a].0.total_cmp(&ranked[b].0)));
+        let first = sharp.iter().map(|&at| ranked[at].0).fold(f32::MAX, f32::min);
+        sharp.into_iter().enumerate().for_each(|(nth, at)| ranked[at].0 = first + nth as f32 * 1e-4);
+    }
     // Of those ranked the same, the one drawn last first: a tile out of date
     // since before the whole view was drawn would show it as it was before
     // whatever came since, an image that came showing and going again
@@ -2337,7 +2354,7 @@ mod tests {
     fn zooms_out_past_what_a_frame_showed() {
         let device = Device::open().unwrap();
         let fence = Arc::new(Fence(unsafe { device.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap()));
-        let layer = |at: i32, width: i32, height: i32, drawn: u64, dirt: Vec<skia_safe::IRect>| Layer { tex: Tex::new(&device.device, width, height).unwrap(), x: at, y: at, phase: (0.0, 0.0), px: 1.0, counts: Default::default(), kind: LayerKind::Whole, drawn, dirt, edits: None };
+        let layer = |at: i32, width: i32, height: i32, drawn: u64, dirt: Vec<skia_safe::IRect>| Layer { tex: Tex::new(&device.device, width, height).unwrap(), x: at, y: at, phase: (0.0, 0.0), px: 1.0, counts: Default::default(), kind: LayerKind::Whole, drawn, dirt, edits: None, photos: None };
         let snapshot = |serial: u64, layers: Vec<Layer>| {
             Arc::new(Snapshot {
                 seq: serial,

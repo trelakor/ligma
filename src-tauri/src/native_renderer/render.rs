@@ -1332,6 +1332,8 @@ struct Unchecked {
     blurry: bool,
     /// The frame it's drawn as of
     seq: u64,
+    /// As `Whole::came`
+    came: u64,
 }
 
 /// The view Vello draws exactly once it's still, a part the size of a
@@ -1354,7 +1356,29 @@ struct Chunked {
     /// Images in parts drawn came sharper since. It's drawn to its end, as
     /// one started again each time would never be while many come
     blurry: bool,
+    /// Where photos came since in parts drawn, in units, to have them before
+    /// it's shown: what's shown meanwhile has them, and they'd go and come
+    /// back
+    soft: Vec<Rect>,
+    /// Times parts were drawn again for those
+    again: usize,
+    /// `Painter::arrivals` when it started, or its parts drawn again did:
+    /// what's drawn otherwise as of later ones may show photos it's without
+    came: u64,
 }
+
+impl Chunked {
+    /// Whether what's in `area`, in units, shows in a part drawn already, or
+    /// begun
+    fn has_drawn(&self, area: &Rect) -> bool {
+        let reach = reach_of(area, (self.at.0, self.at.1), self.phase, f32::from_bits(self.at.2));
+        self.parts[..(self.next + 1).min(self.parts.len())].iter().any(|&(x, y, w, h)| skia_safe::IRect::intersects(&reach, &skia_safe::IRect::from_xywh(x, y, w, h)))
+    }
+}
+
+/// Most times `Chunked` has parts drawn again for photos that came, as each
+/// takes far less than the last while they do
+const CHUNKED_AGAIN: usize = 8;
 
 /// Longest an image that couldn't be had waits to be asked for again
 const FAILED_MOST: Duration = Duration::from_secs(30);
@@ -1439,6 +1463,8 @@ struct Whole {
     vello: bool,
     /// The frame it's drawn as of, everything changed since in `patch`
     seq: u64,
+    /// `Painter::arrivals` as of which it has all photos
+    came: u64,
     /// Parts of it drawn again since by Vello, or images in it came sharper
     /// since, to draw it all again at rest
     patched: bool,
@@ -2149,6 +2175,7 @@ struct DrawnTile {
     lacked: bool,
     resized: Vec<Rect>,
     coarse: Coarse,
+    came: u64,
     /// The images it was drawn with and where, in units, by id
     #[cfg(test)]
     drew: Vec<(Rect, String, u32)>,
@@ -2163,7 +2190,7 @@ impl Coarse {
 
 impl DrawnTile {
     fn new(key: TileKey, tex: Arc<Tex>) -> DrawnTile {
-        DrawnTile { key, tex, stale: false, seen: false, dirt: Vec::new(), draft: false, photos: false, soft: Vec::new(), lacks: Default::default(), lacked: false, resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new() }
+        DrawnTile { key, tex, stale: false, seen: false, dirt: Vec::new(), draft: false, photos: false, soft: Vec::new(), lacks: Default::default(), lacked: false, resized: Vec::new(), coarse: Coarse::default(), came: 0, #[cfg(test)] drew: Vec::new() }
     }
 }
 
@@ -2211,6 +2238,8 @@ struct Tile {
     vello: bool,
     /// When it was drawn, see `Layer::drawn`
     drawn: u64,
+    /// `Painter::arrivals` as of which it has all photos
+    came: u64,
 }
 
 impl Drop for Gpu {
@@ -2750,6 +2779,8 @@ pub struct Painter {
     /// Counts the changes tiles and the whole view were marked out of date
     /// for, see `Snapshot::edits`
     edits: u64,
+    /// Goes up as images come, for whether what's drawn has those
+    arrivals: u64,
     /// Draws snapshots as the present thread does, for dev tools
     patterns: Patterns,
     /// Counts up, for each thing drawn to be told apart from what it was
@@ -3174,6 +3205,7 @@ impl Painter {
             images_later: std::collections::VecDeque::new(),
             edited_seq: 0,
             edits: 0,
+            arrivals: 0,
             patterns: Patterns::new(),
             serial: 0,
             whole: None,
@@ -4421,7 +4453,7 @@ impl Painter {
             Ok((tex, counts, stats, rough)) => {
                 let fence = self.gpu.signal();
                 let renders = self.vello.as_ref().map_or(0, |vello| vello.renders);
-                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, at, renders, started, stats, rough, patch: Vec::new(), soft: Vec::new(), blurry: false, seq: self.seq });
+                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None, photos: None }, fence, at, renders, started, stats, rough, patch: Vec::new(), soft: Vec::new(), blurry: false, seq: self.seq, came: self.arrivals });
                 if let Some(last) = last {
                     self.settle(last);
                 }
@@ -4453,7 +4485,7 @@ impl Painter {
                 let fence = self.gpu.signal();
                 let renders = self.vello.as_ref().map_or(0, |vello| vello.renders);
                 let at = (ox, oy, px.to_bits());
-                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase, px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, at, renders, started, stats, rough: false, patch: Vec::new(), soft: Vec::new(), blurry: false, seq: self.seq });
+                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase, px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None, photos: None }, fence, at, renders, started, stats, rough: false, patch: Vec::new(), soft: Vec::new(), blurry: false, seq: self.seq, came: self.arrivals });
                 if let Some(last) = last {
                     self.settle(last);
                 }
@@ -4486,7 +4518,7 @@ impl Painter {
             }
             let (cx, cy) = (width / 2, height / 2);
             parts.sort_by_key(|&(x, y, w, h)| (x + w / 2 - cx).pow(2) + (y + h / 2 - cy).pow(2));
-            self.chunked = Some(Chunked { at, phase, tex, next: 0, parts, counts: Counts::default(), started: Instant::now(), seq: self.seq, edits: self.edits, blurry: false });
+            self.chunked = Some(Chunked { at, phase, tex, next: 0, parts, counts: Counts::default(), started: Instant::now(), seq: self.seq, edits: self.edits, blurry: false, soft: Vec::new(), again: 0, came: self.arrivals });
         }
         let (x, y, w, h, first) = {
             let chunked = self.chunked.as_ref()?;
@@ -4566,19 +4598,90 @@ impl Painter {
         chunked.next += 1;
         trace(|| format!("  chunked vello px={px:.3} part {} of {} at {x},{y} {w}x{h} {:.1}ms", chunked.next, chunked.parts.len(), started.elapsed().as_secs_f64() * 1000.0));
         if chunked.next == chunked.parts.len() {
-            let chunked = self.chunked.take()?;
+            let mut chunked = self.chunked.take()?;
+            let mut soft = chunked.soft.clone();
+            if !soft.is_empty() {
+                let view = (ox, oy, phase, px);
+                let mut shown = Vec::new();
+                // Else none came to it since this started
+                if self.whole.as_ref().is_some_and(|whole| whole.at == at && whole.came > chunked.came) {
+                    match self.copy_photos(&chunked.tex, view, &soft) {
+                        Some(left) => soft = left,
+                        None => shown.clone_from(&soft),
+                    }
+                }
+                shown.extend(self.tiles_with(&chunked.soft, view, (width, height), chunked.came));
+                if !shown.is_empty() && chunked.again < CHUNKED_AGAIN {
+                    chunked.again += 1;
+                    chunked.came = self.arrivals;
+                    chunked.parts.extend(Self::patch_cells(&shown, view, width, height).iter().map(|rect| (rect.left, rect.top, rect.width(), rect.height())));
+                    // Those not shown yet come once it is
+                    chunked.soft = soft;
+                    trace(|| format!("  chunked vello draws {} parts again for photos that came", chunked.parts.len() - chunked.next));
+                    self.chunked = Some(chunked);
+                    self.dirty = true;
+                    return Some(Some(Duration::ZERO));
+                }
+            }
             let fence = self.gpu.signal();
-            let layer = Layer { tex: chunked.tex, x: ox, y: oy, phase, px, counts: chunked.counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None };
+            let layer = Layer { tex: chunked.tex, x: ox, y: oy, phase, px, counts: chunked.counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None, photos: None };
             trace(|| format!("  whole vello chunked px={px:.3} {width}x{height} in {} parts {:.1}ms", chunked.parts.len(), chunked.started.elapsed().as_secs_f64() * 1000.0));
             vello::took_whole(true);
             self.hand_whole(layer, fence, at, false, true, chunked.seq);
             if let Some(whole) = self.whole.as_mut() {
                 whole.patched = chunked.blurry;
+                whole.soft = soft;
             }
             self.drew = true;
         }
         self.dirty = true;
         Some(Some(Duration::ZERO))
+    }
+
+    /// Where tiles of `view` over `areas`, in units, have photos that came
+    /// after `came`, those the GPU still draws too, as they show once they are
+    fn tiles_with(&self, areas: &[Rect], (x, y, phase, px): (i32, i32, (f32, f32), f32), (width, height): (i32, i32), came: u64) -> Vec<Rect> {
+        let view = skia_safe::IRect::from_wh(width, height);
+        let drawn = self.drawn_tiles.iter().flat_map(|drawn| &drawn.tiles).map(|tile| (tile.key, tile.came));
+        let newer = self.tiles.iter().map(|(key, tile)| (*key, tile.came)).chain(drawn).filter(|(key, as_of)| key.px() == px && *as_of > came).map(|(key, _)| key.area());
+        newer
+            .flat_map(|tile| {
+                areas.iter().filter_map(move |area| {
+                    let mut both = tile;
+                    both.intersect(area).then_some(both)
+                })
+            })
+            .filter(|area| skia_safe::IRect::intersects(&view, &reach_of(area, (x, y), phase, px)))
+            .collect()
+    }
+
+    /// Photos that came in `areas`, in units, copied from the whole view shown
+    /// into `tex`, another of the same view drawn without them. Where there
+    /// are more to draw there still, or None where what's shown isn't that
+    /// view drawn as exactly
+    fn copy_photos(&mut self, tex: &Arc<Tex>, view: (i32, i32, (f32, f32), f32), areas: &[Rect]) -> Option<Vec<Rect>> {
+        let (x, y, phase, px) = view;
+        let (width, height) = (tex.width, tex.height);
+        let whole = self.whole.as_ref().filter(|whole| {
+            let layer = &whole.layer;
+            whole.at == (x, y, px.to_bits()) && layer.phase == phase && (layer.tex.width, layer.tex.height) == (width, height) && whole.vello && !whole.rough && whole.is_right()
+        })?;
+        let rects = Self::patch_rects(areas, view, width, height);
+        let left = whole.soft.iter().filter(|area| rects.iter().any(|rect| skia_safe::IRect::intersects(rect, &reach_of(area, (x, y), phase, px)))).copied().collect();
+        let shown = whole.layer.tex.clone();
+        let image = gpu::images::borrow_texture_from(&mut self.gpu.context, &shown.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None)?;
+        let mut surface = self.target(tex)?;
+        let mut paint = Paint::default();
+        paint.set_blend_mode(skia_safe::BlendMode::Src);
+        for rect in &rects {
+            let part = Rect::from(*rect);
+            surface.canvas().draw_image_rect(&image, Some((&part, skia_safe::canvas::SrcRectConstraint::Fast)), part, &paint);
+        }
+        drop(surface);
+        drop(image);
+        self.finish(&tex.backend(), false)?;
+        trace(|| format!("  photos that came copied from the view shown, {} parts", rects.len()));
+        Some(left)
     }
 
     /// What Vello drew into `out`, premultiplied, copied into a texture
@@ -5048,7 +5151,7 @@ impl Painter {
         }
         // Wrapped once, as Skia keeps track of a texture's state by the wrap
         let Some((tex, image)) = self.blank.clone() else { return false };
-        self.put_tile(key, Tile { image, tex, phase: (0.0, 0.0), used: self.frame, counts: Counts::default(), stale: false, dirt: Vec::new(), seen: false, exact: true, draft: false, photos: false, soft: Vec::new(), lacks: Default::default(), lacked: false, resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: true, drawn: 0 });
+        self.put_tile(key, Tile { image, tex, phase: (0.0, 0.0), used: self.frame, counts: Counts::default(), stale: false, dirt: Vec::new(), seen: false, exact: true, draft: false, photos: false, soft: Vec::new(), lacks: Default::default(), lacked: false, resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: true, drawn: 0, came: self.arrivals });
         self.drew = true;
         self.dirty = true;
         true
@@ -5189,6 +5292,7 @@ impl Painter {
                     coarse: self.coarse_in(&key, (left, top), kept),
                     #[cfg(test)]
                     drew: self.drew_in(&key, (left, top), had.is_some().then_some(&parts), kept.map_or(&[], |coarse| &coarse.at)),
+                    came: self.arrivals,
                     ..DrawnTile::new(key, tex)
                 });
             }
@@ -5294,7 +5398,8 @@ impl Painter {
                 #[cfg(test)]
                 drew: self.drew_in(&key, (left, top), Some(&vec![skia_safe::IRect::from_wh(part.width(), part.height())]), &resized),
                 resized,
-                ..DrawnTile::new(key, tex)
+                came: self.arrivals,
+                    ..DrawnTile::new(key, tex)
             };
             Ok(DrawnTiles { tiles: vec![tile], first: key, renders: 0, fence: self.gpu.signal(), exact: true, counts, stats, started, submitted: started.elapsed(), span: (key.x, key.y, 1, 1), finer: again })
         });
@@ -5523,13 +5628,13 @@ impl Painter {
         for drawn_tile in drawn.tiles {
             #[cfg(test)]
             let drew = drawn_tile.drew;
-            let DrawnTile { key, tex, stale, seen, dirt, draft, photos, soft, lacks, lacked, resized, coarse, .. } = drawn_tile;
+            let DrawnTile { key, tex, stale, seen, dirt, draft, photos, soft, lacks, lacked, resized, coarse, came, .. } = drawn_tile;
             let Some(image) = gpu::images::borrow_texture_from(&mut self.gpu.context, &tex.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None) else {
                 self.retire(tex);
                 continue;
             };
             self.vello_cant.remove(&key);
-            self.put_tile(key, Tile { image, tex, phase: (0.0, 0.0), used: self.frame, counts: drawn.counts, stale, dirt, seen, exact, draft, photos, soft, lacks, lacked, resized, coarse, #[cfg(test)] drew, vello: true, drawn: 0 });
+            self.put_tile(key, Tile { image, tex, phase: (0.0, 0.0), used: self.frame, counts: drawn.counts, stale, dirt, seen, exact, draft, photos, soft, lacks, lacked, resized, coarse, #[cfg(test)] drew, vello: true, drawn: 0, came });
         }
         self.drew = true;
         self.dirty = true;
@@ -5828,6 +5933,7 @@ impl Painter {
                 if let Some(whole) = self.whole.as_mut() {
                     whole.patch = last.patch;
                     whole.soft = last.soft;
+                    whole.came = last.came;
                     whole.patched = last.blurry;
                 }
                 // At rest alone, as it waits for the GPU
@@ -6661,7 +6767,7 @@ impl Painter {
                 }
             )
         });
-        self.hand_whole(Layer { tex, x: ox, y: oy, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, at, false, false, self.seq);
+        self.hand_whole(Layer { tex, x: ox, y: oy, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None, photos: None }, fence, at, false, false, self.seq);
         self.whole_took = started.elapsed();
         stats().lock().unwrap().whole_ms = self.whole_took.as_secs_f64() * 1000.0;
         self.drew = true;
@@ -6696,7 +6802,8 @@ impl Painter {
         let mut older = None;
         let old = match self.whole.as_mut() {
             Some(whole) => {
-                let old = std::mem::replace(&mut whole.layer, layer);
+                let mut old = std::mem::replace(&mut whole.layer, layer);
+                old.photos = Some(whole.came);
                 // Kept as the last whole view, it's retired once that lets
                 // go of it, not now as well
                 let old = if whole.is_right() {
@@ -6711,11 +6818,11 @@ impl Painter {
                 whole.stale = false;
                 whole.patch.clear();
                 whole.soft.clear();
-                (whole.rough, whole.vello, whole.seq, whole.patched) = (rough, vello, seq, false);
+                (whole.rough, whole.vello, whole.seq, whole.came, whole.patched) = (rough, vello, seq, self.arrivals, false);
                 old
             }
             None => {
-                self.whole = Some(Whole { layer, at, stale: false, patch: Vec::new(), soft: Vec::new(), fence, serial, rough, vello, seq, patched: false });
+                self.whole = Some(Whole { layer, at, stale: false, patch: Vec::new(), soft: Vec::new(), fence, serial, rough, vello, seq, came: self.arrivals, patched: false });
                 None
             }
         };
@@ -6971,6 +7078,7 @@ impl Painter {
         if let Some(whole) = self.whole.as_mut() {
             whole.fence = fence;
             whole.serial = serial;
+            whole.came = self.arrivals;
             whole.layer.drawn = serial;
             whole.stale |= image.is_none();
             if !in_place {
@@ -7413,7 +7521,7 @@ impl Painter {
             return false;
         }
         let fence = self.gpu.signal();
-        self.hand_whole(Layer { tex, x, y, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, (ox, oy, pxb), false, true, self.seq);
+        self.hand_whole(Layer { tex, x, y, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None, photos: None }, fence, (ox, oy, pxb), false, true, self.seq);
         if let Some(whole) = self.whole.as_mut() {
             whole.patch = areas;
         }
@@ -7546,6 +7654,7 @@ impl Painter {
         if let Some(whole) = self.whole.as_mut() {
             whole.fence = fence;
             whole.serial = serial;
+            whole.came = self.arrivals;
             whole.layer.drawn = serial;
             whole.stale |= image.is_none();
             // Each area's reach is in `rects` (see `patch_rects`)
@@ -7869,16 +7978,17 @@ impl Painter {
         // it's drawn again
         let whole_area = self.whole.as_ref().map(|whole| {
             let layer = &whole.layer;
-            (Rect::from_xywh(layer.x as f32 / layer.px, layer.y as f32 / layer.px, layer.tex.width as f32 / layer.px, layer.tex.height as f32 / layer.px), layer.drawn, layer.px, whole.rough)
+            (Rect::from_xywh(layer.x as f32 / layer.px, layer.y as f32 / layer.px, layer.tex.width as f32 / layer.px, layer.tex.height as f32 / layer.px), layer.drawn, layer.px, whole.rough, if whole.soft.is_empty() { u64::MAX } else { whole.came })
         });
-        let older = |key: &TileKey, tile: &Tile| whole_area.is_some_and(|(area, drawn, _, _)| tile.drawn < drawn && Rect::intersects2(&area, &key.area()));
+        let older = |key: &TileKey, tile: &Tile| whole_area.is_some_and(|(area, drawn, ..)| tile.drawn < drawn && Rect::intersects2(&area, &key.area()));
         // One drawn before it at its zoom and wholly inside it is no newer
         // where it's up to date, and may not be where it's not marked so,
-        // as for what effects drew while it was drawn
+        // as for what effects drew while it was drawn. Unless it has photos
+        // that came since
         let under = |key: &TileKey, tile: &Tile| {
-            whole_area.is_some_and(|(area, drawn, px, rough)| {
+            whole_area.is_some_and(|(area, drawn, px, rough, came)| {
                 let tile_area = key.area();
-                !rough && tile.drawn < drawn && key.px() == px && area.left <= tile_area.left && area.top <= tile_area.top && area.right >= tile_area.right && area.bottom >= tile_area.bottom
+                !rough && tile.came <= came && tile.drawn < drawn && key.px() == px && area.left <= tile_area.left && area.top <= tile_area.top && area.right >= tile_area.right && area.bottom >= tile_area.bottom
             })
         };
         let tiles = self.tiles.iter().filter(|(key, tile)| !under(key, tile) && (!tile.stale || stale)).map(|(key, tile)| {
@@ -7902,6 +8012,7 @@ impl Painter {
                 },
                 dirt: Vec::new(),
                 edits: None,
+                photos: if !tile.draft { Some(u64::MAX) } else { tile.exact.then_some(tile.came) },
             };
             if tile.stale {
                 layer.dirt = dirt_in(&tile.dirt, &layer);
@@ -7914,6 +8025,7 @@ impl Painter {
                 false => stale.then(|| Layer { kind: LayerKind::Stale, ..whole.layer.clone() })?,
             };
             let texture = skia_safe::IRect::from_wh(layer.tex.width, layer.tex.height);
+            layer.photos = Some(if whole.soft.is_empty() { u64::MAX } else { whole.came });
             if whole.stale {
                 layer.dirt = vec![texture];
             } else {
@@ -7949,7 +8061,7 @@ impl Painter {
             layer.dirt.iter().for_each(|dirt| [dirt.left, dirt.top, dirt.right, dirt.bottom].hash(&mut hasher));
         }
         if let Some(whole) = &self.whole {
-            (whole.serial, whole.stale, whole.rough).hash(&mut hasher);
+            (whole.serial, whole.stale, whole.rough, whole.came, whole.soft.is_empty()).hash(&mut hasher);
             whole.patch.iter().for_each(|area| rect(area).hash(&mut hasher));
         }
         let made_of = hasher.finish();
@@ -7961,7 +8073,7 @@ impl Painter {
         let layers = Arc::new(self.layers(true));
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         for layer in &*layers {
-            (Arc::as_ptr(&layer.tex) as usize, layer.x, layer.y, layer.px.to_bits(), layer.kind, layer.drawn).hash(&mut hasher);
+            (Arc::as_ptr(&layer.tex) as usize, layer.x, layer.y, layer.px.to_bits(), layer.kind, layer.drawn, layer.photos).hash(&mut hasher);
         }
         // Held by what's handed over only, so it's let go of with that
         self.listed = (made_of, Arc::downgrade(&layers), hasher.finish());
@@ -10566,6 +10678,7 @@ impl Painter {
         if areas.is_empty() {
             return;
         }
+        self.arrivals += 1;
         let zoom = self.zoom.0;
         let photos = areas.iter().all(|(_, from)| *from == PHOTO_CAME);
         let drawn_otherwise = |px: f32, (from, to): (f32, f32)| px >= from.min(zoom) * 0.999 && (px <= to * 1.001 || px >= zoom * 0.999);
@@ -10711,6 +10824,10 @@ impl Painter {
         }
         if let Some(unchecked) = &mut self.unchecked {
             unchecked.soft.extend(within_whole(areas, &unchecked.layer));
+        }
+        if let Some(chunked) = &mut self.chunked {
+            let came: Vec<Rect> = areas.iter().filter(|area| chunked.has_drawn(area)).copied().collect();
+            chunked.soft.extend(came);
         }
     }
 
@@ -11966,7 +12083,7 @@ impl Painter {
             EXACT_DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             *LAST_EXACT.lock().unwrap() = Some(Instant::now());
         }
-        Some(Tile { image, tex, phase, used: self.frame, counts, stale: false, dirt: Vec::new(), seen: false, exact, draft: draft || blurry, photos: false, soft: Vec::new(), lacks: Default::default(), lacked: false, resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: false, drawn: 0 })
+        Some(Tile { image, tex, phase, used: self.frame, counts, stale: false, dirt: Vec::new(), seen: false, exact, draft: draft || blurry, photos: false, soft: Vec::new(), lacks: Default::default(), lacked: false, resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: false, drawn: 0, came: if blurry { 0 } else { self.arrivals } })
     }
 
     /// The color of the page, which what's right on it and blends blends
