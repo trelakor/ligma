@@ -343,7 +343,8 @@
     find,
     // What `run` gives is in `answers` under `id` once it's there
     ask(id, run) {
-      const asking = config.on ? after(run === "clear" ? clear : read) : Promise.reject(new Error("off"));
+      // Read right away, as there may be hundreds of images left to write
+      const asking = config.on ? (run === "clear" ? after(clear) : read()) : Promise.reject(new Error("off"));
       asking.then((answer) => (answers[id] = answer), (error) => (answers[id] = { error: String(error?.message ?? error) }));
     },
     answers,

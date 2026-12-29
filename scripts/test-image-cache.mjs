@@ -294,6 +294,8 @@ try {
   const time = () => page.run(`(async () => { const from = performance.now(); await Promise.all(${JSON.stringify(heavy.map(address))}.map((url) => download(url, { type: "blob" }))); return performance.now() - from; })()`);
   const first = await time();
   const from = Date.now();
+  await page.run('ask("read")');
+  const asked = Date.now() - from;
   await till(async () => (await kept(page)) === 200 * 400 + 1200);
   const written = Date.now() - from;
   await page.open(file("many"), on);
@@ -327,7 +329,7 @@ try {
   };
   await settings.send("Page.addScriptToEvaluateOnNewDocument", {
     source: `localStorage.setItem("settingsPage", "tab-images"); window.sent = [];
-      window.__TAURI_INTERNALS__ = { invoke: async (name, args) => (name === "update_settings" && sent.push(args.changes), name === "update_settings" ? { ...(${JSON.stringify(answers)}).get_settings, ...args.changes } : (${JSON.stringify(answers)})[name] ?? null), transformCallback: () => 0, metadata: { currentWindow: { label: "settings" }, currentWebview: { label: "settings" } } };`,
+      window.__TAURI_INTERNALS__ = { invoke: async (name, args) => (name === "update_settings" && sent.push(args.changes), name === "get_image_cache" && "kept" in window ? window.kept : name === "update_settings" ? { ...(${JSON.stringify(answers)}).get_settings, ...args.changes } : (${JSON.stringify(answers)})[name] ?? null), transformCallback: () => 0, metadata: { currentWindow: { label: "settings" }, currentWebview: { label: "settings" } } };`,
   });
   await settings.open("https://www.figma.com/settings.html");
   await wait(300);
@@ -346,9 +348,14 @@ try {
   check("off", [await pick("Off"), await shown()], [[{ imageCache: "off" }], []]);
   await pick("All files");
   check("the limit", await settings.run(`(async () => { const input = document.getElementById("image-cache-limit"); input.value = 12; input.dispatchEvent(new Event("change")); await new Promise((resolve) => setTimeout(resolve, 50)); return sent.splice(0); })()`), [{ imageCacheLimitGb: 12 }]);
-  check("cleared from settings", (await settings.run(`document.getElementById("image-cache-clear").click()`), await wait(100), await shown()), []);
+  const clear = () => settings.run(`getComputedStyle(document.getElementById("image-cache-clear")).display !== "none" && !document.getElementById("image-cache-clear").closest("[hidden]")`);
+  await settings.run("window.kept = null");
+  check("cleared from settings", (await settings.run(`document.getElementById("image-cache-clear").click()`), await wait(100), [await shown(), await clear()]), [["0 MB used"], false]);
+  await settings.run("window.kept = { bytes: 50 * 1024 ** 2 }");
+  await till(async () => (await shown())[0] !== "0 MB used");
+  check("shown again as it grows, after a page that didn't answer", [await shown(), await clear()], [["50 MB used"], true]);
 
-  console.log(`200 images of 400 KB: ${first.toFixed(0)} ms downloaded, kept ${written} ms later, ${again.toFixed(0)} ms from the disk`);
+  console.log(`200 images of 400 KB: ${first.toFixed(0)} ms downloaded, kept ${written} ms later, ${again.toFixed(0)} ms from the disk, how much is kept told in ${asked} ms meanwhile`);
   console.log(failed ? `${failed} of ${failed + passed} failed` : `all ${passed} passed`);
 } finally {
   running.kill();

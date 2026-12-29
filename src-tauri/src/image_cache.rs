@@ -146,7 +146,11 @@ fn ask(app: &AppHandle, run: &str) -> Option<serde_json::Value> {
         let (tx, rx) = std::sync::mpsc::channel();
         let read = format!("(() => {{ const all = window.__ligmaImageCache?.answers; const answer = all?.[{id}] ?? null; if (answer) delete all[{id}]; return answer; }})()");
         webview.eval_with_callback(read, move |json| drop(tx.send(json))).ok()?;
-        let answer: serde_json::Value = serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).ok()?).ok()?;
+        // A page loading a file may be too busy to answer for a while
+        let Ok(json) = rx.recv_timeout(Duration::from_secs(5)) else {
+            continue;
+        };
+        let answer: serde_json::Value = serde_json::from_str(&json).ok()?;
         if answer.is_null() {
             continue;
         }

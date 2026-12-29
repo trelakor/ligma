@@ -2863,8 +2863,10 @@
   const storage = (bytes) => (bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.ceil(bytes / 1024 ** 2)} MB`);
   let imageCache = null;
   let imageCacheLoads = 0;
+  let imageCacheTimer = 0;
   function showImageCache() {
-    $("image-cache-used-row").hidden = settings.imageCache === "off" || !imageCache?.bytes;
+    $("image-cache-used-row").hidden = settings.imageCache === "off" || !imageCache;
+    $("image-cache-clear").hidden = !imageCache?.bytes;
     $("image-cache-used").textContent = `${storage(imageCache?.bytes ?? 0)} used`;
     $("image-cache-hint").hidden = settings.imageCache !== "chosen";
   }
@@ -2872,7 +2874,11 @@
     if (current?.id !== "tab-images" || (settings?.imageCache ?? "off") === "off") return;
     const load = ++imageCacheLoads;
     const read = await invoke("get_image_cache");
-    if (load !== imageCacheLoads || !read) return;
+    if (load !== imageCacheLoads) return;
+    // Again while it's shown, as it grows while files load
+    clearTimeout(imageCacheTimer);
+    imageCacheTimer = setTimeout(() => document.visibilityState === "visible" && loadImageCache(), 2000);
+    if (!read || read.bytes === imageCache?.bytes) return;
     imageCache = read;
     showImageCache();
     refreshSearch();
@@ -2885,6 +2891,10 @@
   $("image-cache-clear").addEventListener("click", async () => {
     $("image-cache-clear").disabled = true;
     imageCache = (await invoke("clear_image_cache")) ?? imageCache;
+    // One asked for before it was cleared is out of date
+    imageCacheLoads++;
+    clearTimeout(imageCacheTimer);
+    imageCacheTimer = setTimeout(loadImageCache, 2000);
     $("image-cache-clear").disabled = false;
     showImageCache();
     refreshSearch();
