@@ -1207,7 +1207,8 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .page_script(crate::page_avatars::PAGE_JS)
         .page_script(crate::mcp_bridge::PANEL_JS)
         .page_script(crate::split::CARRY_JS)
-        .page_script(crate::view_state::PAGE_JS);
+        .page_script(crate::view_state::PAGE_JS)
+        .page_script(crate::image_cache::page_js());
     if home_page {
         scripts = scripts.page_script(crate::new_home::page_js());
     }
@@ -2784,6 +2785,14 @@ fn show_menu(app: &AppHandle, id: u32) -> tauri::Result<()> {
             ("discord-hide", "Hide File on Discord")
         }
     });
+    // While images are kept (see image_cache.rs)
+    let images = file_key_of(app, id).and_then(|key| crate::image_cache::keeps(app, &key)).map(|kept| {
+        if kept {
+            ("images-drop", "Don't Cache Images")
+        } else {
+            ("images-keep", "Cache Images")
+        }
+    });
     // A file's emoji, picked under its tab (see emoji_picker.rs)
     let emoji = file_key_of(app, id).map(|_| {
         if with_tab(app, id, |tab| has_emoji(&tab.title)).unwrap_or(false) {
@@ -2812,6 +2821,9 @@ fn show_menu(app: &AppHandle, id: u32) -> tauri::Result<()> {
         }
         if discord.is_some() {
             items.extend([None, discord]);
+        }
+        if images.is_some() {
+            items.extend([None, images]);
         }
         items.extend([
             None,
@@ -2887,6 +2899,11 @@ pub fn on_menu(app: &AppHandle, item: &str) -> tauri::Result<()> {
                     origin.y as f64 + (GRIP.1 + 32.0) * px,
                 );
                 move_to_new_window(app, id, at, false)?;
+            }
+        }
+        "images-keep" | "images-drop" => {
+            if let Some(key) = file_key_of(app, id) {
+                crate::image_cache::set_kept(app, key, action == "images-keep");
             }
         }
         "discord-hide" | "discord-show" => {

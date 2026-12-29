@@ -7,7 +7,7 @@
 //! the gear by the window controls elsewhere)
 //! edits the same file and applies each change right away
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -167,6 +167,13 @@ pub struct Settings {
     pub local_upscale: bool,
     /// Show the image bar's buttons as icons only, their names on hover
     pub image_bar_icons: bool,
+    /// Keep the images of files opened on the disk, to not download them
+    /// again (see image_cache.rs),
+    pub image_cache: bool,
+    /// up to this many GB,
+    pub image_cache_limit_gb: u32,
+    /// but for these files, by key
+    pub image_cache_skipped: BTreeSet<String>,
     /// Tailwind and React in Figma's right-click menu, under Copy as code,
     /// on every plan
     pub copy_as_code: bool,
@@ -279,6 +286,9 @@ impl Default for Settings {
             local_heal: true,
             local_upscale: true,
             image_bar_icons: false,
+            image_cache: false,
+            image_cache_limit_gb: 5,
+            image_cache_skipped: BTreeSet::new(),
             copy_as_code: true,
             lasso_fill: true,
             effects_library: false,
@@ -637,6 +647,7 @@ pub fn change(app: &AppHandle, settings: Settings) -> Result<(), String> {
     crate::adjustments::apply_settings(app, &settings);
     crate::color_adjustments::apply_settings(app, &settings);
     crate::ai_actions::apply_settings(app, &settings);
+    crate::image_cache::apply_settings(app, &settings);
     crate::three_d::apply_settings(app, &settings);
     crate::copy_code::apply_settings(app, &settings);
     crate::lasso::apply_settings(app, &settings);

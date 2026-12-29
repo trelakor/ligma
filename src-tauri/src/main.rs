@@ -29,6 +29,7 @@ mod game_mode;
 mod handoff;
 mod heal;
 mod home;
+mod image_cache;
 mod interface_font;
 mod keyboard;
 mod lasso;
@@ -497,6 +498,8 @@ fn main() {
             prompt::prompt_answer,
             prompt::prompt_open_setting,
             whats_new::get_releases,
+            image_cache::get_image_cache,
+            image_cache::clear_image_cache,
             keyboard::get_keyboard,
             keyboard::set_keyboard_recording,
         ])
@@ -529,6 +532,7 @@ fn main() {
             app_icon::init(app.handle(), &settings);
             #[cfg(target_os = "linux")]
             desktop_entry::register(app.handle());
+            image_cache::init(&settings);
             layers::init(&settings);
             frame_colors::init(&settings);
             home::init(&settings);
