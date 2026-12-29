@@ -1424,7 +1424,9 @@
     <section data-keywords="download storage disk network offline speed">
       <h2>Image cache</h2>
       <label class="row" data-keywords="faster loading">
-        <span class="label">Keep images for faster loading</span>
+        <span class="label">Keep images for faster loading
+          <div class="hint" id="image-cache-hint" hidden>Right-click a file's tab to choose it</div>
+        </span>
         <button type="button" class="picker" id="image-cache" aria-haspopup="listbox" aria-expanded="false" data-options='[["off","Off"],["all","All files"],["chosen","Only files I choose"]]'><span class="picker-label"></span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       </label>
       <label class="row nested" id="image-cache-limit-row" data-keywords="maximum limit size">
@@ -1435,7 +1437,6 @@
         <span class="label" id="image-cache-used"></span>
         <button class="button" id="image-cache-clear">Clear</button>
       </div>
-      <div id="image-cache-files"></div>
     </section>
     <section class="models" data-keywords="download models storage disk">
       <h2>Models</h2>
@@ -2863,29 +2864,9 @@
   let imageCache = null;
   let imageCacheLoads = 0;
   function showImageCache() {
-    const on = settings.imageCache !== "off";
-    $("image-cache-used-row").hidden = !on || !imageCache?.bytes;
+    $("image-cache-used-row").hidden = settings.imageCache === "off" || !imageCache?.bytes;
     $("image-cache-used").textContent = `${storage(imageCache?.bytes ?? 0)} used`;
-    // The files open now, and those switched before
-    const only = settings.imageCache === "chosen";
-    const key = only ? "imageCacheChosen" : "imageCacheSkipped";
-    const files = on ? Object.entries({ ...settings[key], ...imageCache?.open }).sort(([, a], [, b]) => a.localeCompare(b)) : [];
-    const focused = document.activeElement?.dataset.cachedFile;
-    $("image-cache-files").replaceChildren(
-      ...files.map(([file, name]) => {
-        const row = Object.assign(document.createElement("label"), { className: "row nested" });
-        const toggle = Object.assign(document.createElement("input"), { type: "checkbox", className: "switch", checked: file in settings[key] === only });
-        toggle.dataset.cachedFile = file;
-        toggle.addEventListener("change", async () => {
-          const { [file]: _, ...rest } = settings[key];
-          await save(undefined, { [key]: toggle.checked === only ? { ...rest, [file]: name } : rest });
-          loadImageCache();
-        });
-        row.append(Object.assign(document.createElement("span"), { className: "label", textContent: name || "Unnamed file" }), toggle);
-        return row;
-      }),
-    );
-    if (focused) document.querySelector(`[data-cached-file="${CSS.escape(focused)}"]`)?.focus();
+    $("image-cache-hint").hidden = settings.imageCache !== "chosen";
   }
   async function loadImageCache() {
     if (current?.id !== "tab-images" || (settings?.imageCache ?? "off") === "off") return;

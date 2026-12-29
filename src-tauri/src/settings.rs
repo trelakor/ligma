@@ -7,7 +7,7 @@
 //! the gear by the window controls elsewhere)
 //! edits the same file and applies each change right away
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -172,10 +172,8 @@ pub struct Settings {
     pub image_cache: ImageCache,
     /// The most to keep, in GB
     pub image_cache_limit_gb: u32,
-    /// Files left out while it's for all files, their names by key,
-    pub image_cache_skipped: BTreeMap<String, String>,
-    /// and those it's for while it's for chosen ones
-    pub image_cache_chosen: BTreeMap<String, String>,
+    /// Keys of the files it's for while it's for chosen ones
+    pub image_cache_chosen: BTreeSet<String>,
     /// Tailwind and React in Figma's right-click menu, under Copy as code,
     /// on every plan
     pub copy_as_code: bool,
@@ -290,8 +288,7 @@ impl Default for Settings {
             image_bar_icons: false,
             image_cache: ImageCache::Off,
             image_cache_limit_gb: 5,
-            image_cache_skipped: BTreeMap::new(),
-            image_cache_chosen: BTreeMap::new(),
+            image_cache_chosen: BTreeSet::new(),
             copy_as_code: true,
             lasso_fill: true,
             effects_library: false,

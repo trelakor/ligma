@@ -2785,10 +2785,10 @@ fn show_menu(app: &AppHandle, id: u32) -> tauri::Result<()> {
             ("discord-hide", "Hide File on Discord")
         }
     });
-    // While images are kept (see image_cache.rs)
-    let images = file_key_of(app, id).and_then(|key| crate::image_cache::keeps(app, &key)).map(|kept| {
-        if kept {
-            ("images-drop", "Don't Cache Images")
+    // While images are kept of chosen files (see image_cache.rs)
+    let images = file_key_of(app, id).and_then(|key| crate::image_cache::chosen(app, &key)).map(|chosen| {
+        if chosen {
+            ("images-drop", "Stop Caching Images")
         } else {
             ("images-keep", "Cache Images")
         }
@@ -2903,7 +2903,7 @@ pub fn on_menu(app: &AppHandle, item: &str) -> tauri::Result<()> {
         }
         "images-keep" | "images-drop" => {
             if let Some(key) = file_key_of(app, id) {
-                crate::image_cache::set_kept(app, key, action == "images-keep");
+                crate::image_cache::choose(app, key, action == "images-keep");
             }
         }
         "discord-hide" | "discord-show" => {
@@ -3044,12 +3044,6 @@ pub fn scriptable_tabs_with_ids(app: &AppHandle) -> Vec<(u32, Webview)> {
         state.tabs.iter().filter(|tab| !tab.asleep && !tab.suspended).map(|tab| tab.id).collect()
     };
     ids.into_iter().filter_map(|id| Some((id, app.get_webview(&label(id))?))).collect()
-}
-
-/// The names of files open in tabs, asleep or not, by key
-pub fn file_names(app: &AppHandle) -> std::collections::BTreeMap<String, String> {
-    let state = app.state::<Tabs>().inner().0.lock().unwrap();
-    state.tabs.iter().filter_map(|tab| Some((tab.file_key.clone()?, tab.title.clone()))).collect()
 }
 
 /// A file open in its editor, in a tab that can run JavaScript now

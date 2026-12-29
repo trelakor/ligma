@@ -25,9 +25,9 @@
   const MOST_WAITING_BYTES = 256 * MB;
   const CLOSE_AFTER_MS = 20000;
 
-  // `{ on, rev, limit, files, only }`: the most bytes to keep, and the keys of
-  // the only files to keep images of, or where not `only`, to keep none of. As when the tab was made, where a page loaded
-  // later may find newer in `localStorage`
+  // `{ on, rev, limit, files }`: the most bytes to keep, and the keys of the
+  // files to keep images of, null for all. As when the tab was made, where a
+  // page loaded later may find newer in `localStorage`
   let config = __LIGMA_IMAGE_CACHE__;
   try {
     const stored = JSON.parse(localStorage.getItem(KEY));
@@ -35,7 +35,7 @@
   } catch {}
 
   const FILE = /^\/(?:design|file|board|slides|make|site|buzz|spec|proto|deck|presenter)\/([^/]+)/;
-  const keeps = (file) => config.files.includes(file) === config.only;
+  const keeps = (file) => !config.files || config.files.includes(file);
   // The file in this page, if its images are to be kept
   const currentFile = () => {
     const file = FILE.exec(location.pathname)?.[1];
@@ -260,7 +260,7 @@
   // after either's changed. A few hundred at a time, for images looked up
   // meanwhile not to wait
   const trim = async () => {
-    const limits = JSON.stringify([config.limit, config.files, config.only]);
+    const limits = JSON.stringify([config.limit, config.files]);
     for (let more = true; more && config.on; ) {
       more = await change(async ({ store, totals, drop, first }) => {
         // Done by another tab, or before
