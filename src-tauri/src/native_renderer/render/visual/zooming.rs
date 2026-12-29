@@ -107,7 +107,7 @@ impl Painter {
                 }
                 widths.insert(key.clone(), side);
             }
-            if !once.insert(img.image.unique_id()) {
+            if !once.insert(img.id()) {
                 continue;
             }
             if key.starts_with(EFFECT) {

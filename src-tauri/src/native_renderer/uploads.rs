@@ -90,6 +90,48 @@ impl Smaller {
 
     fn send(&mut self, queue: &ID3D12CommandQueue, (from, state, down): (&ID3D12Resource, D3D12_RESOURCE_STATES, u32), (info, levels): (&ImageInfo, u32), (value, done): (u64, u64)) -> windows::core::Result<ID3D12Resource> {
         let (texture, shares) = texture(&self.device, &self.small, (info.width() as usize, info.height() as usize), levels as usize)?;
+        let list = self.list((value, done))?;
+        unsafe {
+            record(&list, (from, state, down), (&texture, shares, levels));
+            list.Close()?;
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+        }
+        self.held.push_back((value, [from.clone(), texture.clone()]));
+        Ok(texture)
+    }
+
+    /// Each of `images` whole, as `copy` copies them, all at once
+    pub fn again(&mut self, queue: &ID3D12CommandQueue, images: &[&Image], (value, done): (u64, u64)) -> windows::core::Result<Vec<Option<Uploaded>>> {
+        let list = self.list((value, done))?;
+        let mut made = Vec::with_capacity(images.len());
+        for image in images {
+            let from = gpu::images::get_backend_texture_from_image(image, false).and_then(|(backend, _)| backend.d3d_texture_resource_info());
+            let Some(from) = from.filter(|from| from.format == DXGI_FORMAT_R8G8B8A8_UNORM) else {
+                made.push(None);
+                continue;
+            };
+            let to = texture(&self.device, &self.small, (image.width() as usize, image.height() as usize), from.level_count as usize);
+            made.push(to.ok().map(|(texture, shares)| {
+                unsafe { record(&list, (&from.resource, from.resource_state, 0), (&texture, shares, from.level_count)) };
+                self.held.push_back((value, [from.resource.clone(), texture.clone()]));
+                Uploaded { texture, levels: from.level_count, info: image.image_info().clone() }
+            }));
+        }
+        unsafe {
+            list.Close()?;
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+        }
+        Ok(made)
+    }
+
+    /// Where the small ones are
+    pub fn small(&self) -> &SmallImages {
+        &self.small
+    }
+
+    /// A list to record copies in, done once the GPU's past `value`, and
+    /// it's past `done`
+    fn list(&mut self, (value, done): (u64, u64)) -> windows::core::Result<ID3D12GraphicsCommandList> {
         let allocator = match self.allocators.iter_mut().find(|(_, sent)| *sent <= done) {
             Some((allocator, sent)) => {
                 unsafe { allocator.Reset() }?;
@@ -102,37 +144,37 @@ impl Smaller {
                 allocator
             }
         };
-        let list = match &self.list {
+        Ok(match &self.list {
             Some(list) => {
                 unsafe { list.Reset(&allocator, None) }?;
                 list.clone()
             }
             None => self.list.insert(unsafe { self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }?).clone(),
-        };
-        let level = |of: &ID3D12Resource, level: u32| D3D12_TEXTURE_COPY_LOCATION {
-            pResource: unsafe { std::mem::transmute_copy(of) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level },
-        };
-        unsafe {
-            let turn = |before: bool| {
-                let to = |state, copies| if before { (state, copies) } else { (copies, state) };
-                let (source, target) = (to(state, D3D12_RESOURCE_STATE_COPY_SOURCE), to(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
-                let both = [super::committed::transition(&texture, target.0, target.1), super::committed::transition(from, source.0, source.1)];
-                list.ResourceBarrier(if state == D3D12_RESOURCE_STATE_COPY_SOURCE { &both[..1] } else { &both });
-            };
-            if shares {
-                list.ResourceBarrier(&[super::committed::aliasing(&texture)]);
-            }
-            turn(true);
-            (0..levels).for_each(|to| list.CopyTextureRegion(&level(&texture, to), 0, 0, 0, &level(from, down + to), None));
-            turn(false);
-            list.Close()?;
-            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
-        }
-        self.held.push_back((value, [from.clone(), texture.clone()]));
-        Ok(texture)
+        })
     }
+}
+
+/// Copies `levels` levels of `from`, in `state`, from level `down` on, to
+/// `texture`, which `shares` its memory or not
+unsafe fn record(list: &ID3D12GraphicsCommandList, (from, state, down): (&ID3D12Resource, D3D12_RESOURCE_STATES, u32), (texture, shares, levels): (&ID3D12Resource, bool, u32)) {
+    // Both borrowed, not dropped
+    let level = |of: &ID3D12Resource, level: u32| D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::transmute_copy(of),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level },
+    };
+    let turn = |before: bool| {
+        let to = |state, copies| if before { (state, copies) } else { (copies, state) };
+        let (source, target) = (to(state, D3D12_RESOURCE_STATE_COPY_SOURCE), to(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
+        let both = [super::committed::transition(texture, target.0, target.1), super::committed::transition(from, source.0, source.1)];
+        list.ResourceBarrier(if state == D3D12_RESOURCE_STATE_COPY_SOURCE { &both[..1] } else { &both });
+    };
+    if shares {
+        list.ResourceBarrier(&[super::committed::aliasing(texture)]);
+    }
+    turn(true);
+    (0..levels).for_each(|to| list.CopyTextureRegion(&level(texture, to), 0, 0, 0, &level(from, down + to), None));
+    turn(false);
 }
 
 /// What the render thread drew for another to read, held till it's read
@@ -510,7 +552,7 @@ impl Uploads {
         let (width, height) = rows.levels[0].size;
         let info = ImageInfo::new((width as i32, height as i32), ColorType::RGBA8888, AlphaType::Premul, None);
         let uploaded = Uploaded { texture: rows.texture?, levels: rows.levels.len() as u32, info };
-        Some(Img { image: without_pixels(uploaded.info.dimensions())?, original, area: None, opaque: !rows.clear, stale: false, uploaded: Some(uploaded) })
+        Some(Img { image: without_pixels(uploaded.info.dimensions())?, original, area: None, opaque: !rows.clear, stale: false, uploaded: Some(uploaded), known: None })
     }
 
     fn copy_rows(&self, rows: &mut Rows) -> Option<()> {

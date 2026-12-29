@@ -61,7 +61,7 @@ impl Painter {
                 ages.back[1][age(last.0)] += 1;
                 *last = (Instant::now(), img.image.width());
             }
-            if once.insert(img.image.unique_id()) {
+            if once.insert(img.id()) {
                 ages.held[1][age(last.0)] += img.bytes();
             }
         }

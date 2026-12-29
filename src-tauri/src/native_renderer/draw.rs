@@ -748,9 +748,24 @@ pub struct Img {
     pub stale: bool,
     /// On the GPU already, for `image` to be drawn from there
     pub uploaded: Option<super::uploads::Uploaded>,
+    /// The id it's still known by, once moved to where `image` is, that one's
+    /// id with it, see `Img::moved`
+    pub known: Option<(u32, u32)>,
 }
 
 impl Img {
+    /// What tells it from another, in what was drawn with it
+    pub fn id(&self) -> u32 {
+        let id = self.image.unique_id();
+        self.known.filter(|(at, _)| *at == id).map_or(id, |(_, known)| known)
+    }
+
+    /// The same, now in the texture of `image`, which has all the same pixels
+    pub fn moved(&mut self, image: Image) {
+        self.known = Some((image.unique_id(), self.id()));
+        self.image = image;
+    }
+
     /// On the GPU, with its mipmaps
     pub fn bytes(&self) -> usize {
         (self.image.width() * self.image.height() * 4) as usize * 4 / 3

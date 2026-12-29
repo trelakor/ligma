@@ -928,7 +928,7 @@ impl Vello {
     /// such level
     pub fn picture(&mut self, key: &str, img: &Img, level: u32) -> Option<ImageData> {
         let _span = super::span::span("vello picture");
-        let id = img.image.unique_id();
+        let id = img.id();
         let at = (key.to_string(), level);
         if let Some(picture) = self.pictures.get(&at).filter(|picture| picture.id == id) {
             return Some(picture.data.clone());
@@ -952,22 +952,7 @@ impl Vello {
         {
             return None;
         }
-        let size = wgpu::Extent3d { width: full_width, height: full_height, depth_or_array_layers: 1 };
-        let levels = info.level_count.max(1);
-        let hal = unsafe { <Dx12 as wgpu::hal::Api>::Device::texture_from_raw(info.resource.clone(), wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureDimension::D2, size, levels, 1) };
-        let desc = wgpu::TextureDescriptor {
-            label: None,
-            size,
-            mip_level_count: levels,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        };
-        // Always in the copy source state when Vello's GPU work starts, see
-        // `ready`
-        let texture = unsafe { self.device.create_texture_from_hal::<Dx12>(hal, &desc, wgpu::TextureUses::COPY_SRC) };
+        let texture = wrap_picture(&self.device, info.resource.clone(), (full_width, full_height), info.level_count.max(1));
         let data = ImageData {
             data: peniko::Blob::new(Arc::new([0u8; 0])),
             format: peniko::ImageFormat::Rgba8,
@@ -979,6 +964,27 @@ impl Vello {
         self.renderer.override_image(&data, Some(base));
         self.pictures.insert(at, Held { data: data.clone(), texture, backend, resource: info.resource, id });
         Some(data)
+    }
+
+    /// Image `key` is in another texture, its pixels the same: what's drawn
+    /// with it stays, and what's drawn next copies it from there
+    pub fn moved(&mut self, key: &str, img: &Img) {
+        let Some((backend, _)) = skia_safe::gpu::images::get_backend_texture_from_image(&img.image, false) else { return };
+        let Some(info) = backend.d3d_texture_resource_info() else { return };
+        let levels = info.level_count.max(1);
+        let mut wrapped = None;
+        for level in 0..levels {
+            let at = (key.to_string(), level);
+            let Some(held) = self.pictures.get_mut(&at).filter(|held| held.id == img.id()) else { continue };
+            let texture = wrapped.get_or_insert_with(|| wrap_picture(&self.device, info.resource.clone(), (backend.width() as u32, backend.height() as u32), levels)).clone();
+            let base = |origin| wgpu::TexelCopyTextureInfoBase { texture: texture.clone(), mip_level: level, origin, aspect: wgpu::TextureAspect::All };
+            self.renderer.override_image(&held.data, Some(base(wgpu::Origin3d::ZERO)));
+            for part in self.parts.get(&at).into_iter().flatten().filter(|part| part.whole == held.data.data.id()) {
+                self.renderer.override_image(&part.data, Some(base(wgpu::Origin3d { x: part.rect[0], y: part.rect[1], z: 0 })));
+            }
+            (held.backend, held.resource) = (backend.clone(), info.resource.clone());
+            let_go_aside(std::mem::replace(&mut held.texture, texture));
+        }
     }
 
     /// Texels `rect` (left, top, width, height) of picture `whole`, image
@@ -1153,7 +1159,7 @@ impl Vello {
         let gone: HashMap<u32, usize> = self
             .pictures
             .iter()
-            .filter(|((key, _), picture)| images.get(key).is_none_or(|img| img.image.unique_id() != picture.id))
+            .filter(|((key, _), picture)| images.get(key).is_none_or(|img| img.id() != picture.id))
             .map(|(_, picture)| (picture.id, picture.backend.width() as usize * picture.backend.height() as usize * 4 * 4 / 3))
             .collect();
         gone.values().sum()
@@ -1162,7 +1168,7 @@ impl Vello {
     fn drop_pictures(&mut self, images: &HashMap<String, Img>) {
         self.kept_pictures = std::time::Instant::now();
         let gone: Vec<(String, u32)> =
-            self.pictures.iter().filter(|((key, _), picture)| images.get(key).is_none_or(|img| img.image.unique_id() != picture.id)).map(|(key, _)| key.clone()).collect();
+            self.pictures.iter().filter(|((key, _), picture)| images.get(key).is_none_or(|img| img.id() != picture.id)).map(|(key, _)| key.clone()).collect();
         for key in gone {
             if let Some(picture) = self.pictures.remove(&key) {
                 self.renderer.override_image(&picture.data, None);
@@ -4464,7 +4470,7 @@ impl<'a> Encoder<'a> {
         let brush = ImageBrush { image: nothing(), sampler: ImageSampler { x_extend: Extend::Pad, y_extend: Extend::Pad, quality: ImageQuality::High, alpha } };
         // How wide the image shows, in device pixels as it's encoded
         let width = m.scale_x().hypot(m.skew_y()) * at.width();
-        self.pictures.push((key.clone(), 0, img.image.unique_id() as u64));
+        self.pictures.push((key.clone(), 0, img.id() as u64));
         Picture::Drawn(brush, local, key, width)
     }
 
@@ -5074,7 +5080,7 @@ impl<'a> Encoder<'a> {
             }
         };
         let (x_extend, y_extend) = (if covers(Point::new(1.0, 0.0)) { Extend::Pad } else { extend }, if covers(Point::new(0.0, 1.0)) { Extend::Pad } else { extend });
-        self.pictures.push((key.clone(), level, img.image.unique_id() as u64));
+        self.pictures.push((key.clone(), level, img.id() as u64));
         let brush = ImageBrush { image: data, sampler: ImageSampler { x_extend, y_extend, quality: ImageQuality::High, alpha: opacity } };
         Picture::Drawn(brush, affine(&local), key, width)
     }
@@ -6249,7 +6255,7 @@ impl<'a> Encoder<'a> {
                             plan.page.map(packed).filter(|_| effects.iter().any(|effect| matches!(effect.kind, Kind::Page { .. }))).hash(key);
                             done.numbers().for_each(|v| ((v as f64 * 4096.0).round() as i64).hash(key));
                             for (image, level) in &self.drawn[drawn_before..] {
-                                (image, level, self.images.get(image.as_str()).map(|img| img.image.unique_id())).hash(key);
+                                (image, level, self.images.get(image.as_str()).map(|img| img.id())).hash(key);
                             }
                         }
                         _ => *depth_key = None,
@@ -6328,7 +6334,7 @@ impl<'a> Encoder<'a> {
                         self.coarse.push(shown);
                     }
                     #[cfg(test)]
-                    self.drew.push((shown, key.clone(), img.image.unique_id()));
+                    self.drew.push((shown, key.clone(), img.id()));
                     let level = (level + self.coarser).min(12);
                     // Blurs' sources note each image they draw, to be drawn
                     // again once one changes
@@ -6444,7 +6450,7 @@ impl<'a> Encoder<'a> {
                     let reused = key.as_ref().and_then(|key| {
                         let vello = self.vello.as_deref_mut()?;
                         let piece = vello.pieces.get_mut(key)?;
-                        if !piece.images.iter().all(|(key, id)| images.get(key).is_some_and(|img| img.image.unique_id() == *id)) {
+                        if !piece.images.iter().all(|(key, id)| images.get(key).is_some_and(|img| img.id() == *id)) {
                             return None;
                         }
                         piece.view = views;
@@ -6516,7 +6522,7 @@ impl<'a> Encoder<'a> {
                     if let Some(key) = key.filter(|_| asked.missing.is_empty() && asked.sharper.is_empty()).filter(again) {
                         let image = aside.or_else(|| self.pages[page].image_snapshot_with_bounds(IRect::from_xywh(x, y, width, height)));
                         if let (Some(image), Some(vello)) = (image, self.vello.as_deref_mut()) {
-                            let images = asked.used.iter().filter_map(|(key, _)| self.images.get(key).map(|img| (key.clone(), img.image.unique_id()))).collect();
+                            let images = asked.used.iter().filter_map(|(key, _)| self.images.get(key).map(|img| (key.clone(), img.id()))).collect();
                             vello.keep_piece(key, Piece { image, counts, used: asked.used.clone(), images, view: views });
                         }
                     }
@@ -6549,6 +6555,24 @@ const CROP_GRID: f64 = 64.0;
 
 /// Part of an image past which it's put in Vello's atlas whole
 pub const CROP_WORTH: f64 = 0.75;
+
+/// Skia's texture `resource` with `levels`, for Vello to copy. Always in the
+/// copy source state when Vello's GPU work starts, see `ready`
+fn wrap_picture(device: &wgpu::Device, resource: ID3D12Resource, (width, height): (u32, u32), levels: u32) -> wgpu::Texture {
+    let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+    let hal = unsafe { <Dx12 as wgpu::hal::Api>::Device::texture_from_raw(resource, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureDimension::D2, size, levels, 1) };
+    let desc = wgpu::TextureDescriptor {
+        label: None,
+        size,
+        mip_level_count: levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    };
+    unsafe { device.create_texture_from_hal::<Dx12>(hal, &desc, wgpu::TextureUses::COPY_SRC) }
+}
 
 /// Lets go of `texture` on a thread of its own, one after another, as this may
 /// be all that's left of a photo by now, and the driver takes up to a

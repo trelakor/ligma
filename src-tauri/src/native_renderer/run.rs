@@ -2716,7 +2716,7 @@ fn finish(mut image: image::RgbaImage, original: (u32, u32), kept: u32, adjust: 
     }
     let opaque = image.as_raw().chunks_exact(4).all(|texel| texel[3] == 255);
     let image = premultiplied(image).ok_or("couldn't make the image")?;
-    Ok((Img { image, original, area: None, opaque, stale: false, uploaded: None }, kept == halvings(longest, f64::INFINITY)))
+    Ok((Img { image, original, area: None, opaque, stale: false, uploaded: None, known: None }, kept == halvings(longest, f64::INFINITY)))
 }
 
 /// The longest side an image `original` big needs to show `width` pixels
@@ -2799,6 +2799,11 @@ pub(super) fn fitted((w, h): (u32, u32), width: f64) -> u32 {
 /// that or more it reads the image whole, so photos shown small are a little
 /// crisper there. Kept as big, those of a file of hundreds take 15 times this
 const IMAGE_FLOOR: f64 = 64.0;
+/// And with so many images that those kept that small take over
+/// `render::MANY_SMALL` alone, thousands in one view: a third the memory each
+const IMAGE_FLOOR_OF_MANY: f64 = 32.0;
+/// Whether there are that many, for as long as any are kept
+pub(super) static MANY_IMAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether an image `original` big is only ever kept whole, as Figma keeps it
 pub(super) fn always_whole(original: (u32, u32)) -> bool {
@@ -2830,8 +2835,11 @@ pub(super) const CASTING_TEXELS: f64 = 8.0;
 /// be `side` pixels, no less than `IMAGE_FLOOR`, and no more than
 /// `IMAGE_LIMIT`
 pub(super) fn halvings(longest: u32, side: f64) -> u32 {
+    // Those only ever kept whole are however many there are
+    let many = longest as f64 >= IMAGE_FLOOR * 2.0 && MANY_IMAGES.load(std::sync::atomic::Ordering::Relaxed);
+    let floor = if many { IMAGE_FLOOR_OF_MANY } else { IMAGE_FLOOR };
     let mut k = 0;
-    while k < 16 && ((longest >> (k + 1)) as f64 >= side.max(IMAGE_FLOOR) || (longest >> k) > IMAGE_LIMIT) {
+    while k < 16 && ((longest >> (k + 1)) as f64 >= side.max(floor) || (longest >> k) > IMAGE_LIMIT) {
         k += 1;
     }
     k

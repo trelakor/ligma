@@ -462,6 +462,8 @@ struct Pool {
     /// Heaps can be made without clearing them first
     not_zeroed: bool,
     slabs: Vec<Option<Slab>>,
+    /// The heap of each small image placed, by its resource's address
+    images: std::collections::HashMap<usize, usize>,
 }
 
 struct Slab {
@@ -470,13 +472,15 @@ struct Slab {
     in_use: usize,
     /// When it was last left empty
     emptied: std::time::Instant,
+    /// What's in it is being moved to others, so nothing's placed there
+    leaving: bool,
 }
 
 impl Pool {
     /// `count` slots in a row, in a heap made if none has room
     fn take(&mut self, device: &ID3D12Device, count: usize) -> Option<(usize, usize, ID3D12Heap)> {
         // The fullest first, so those with little in them empty and go
-        let mut order: Vec<usize> = (0..self.slabs.len()).filter(|index| self.slabs[*index].is_some()).collect();
+        let mut order: Vec<usize> = (0..self.slabs.len()).filter(|index| self.slabs[*index].as_ref().is_some_and(|slab| !slab.leaving)).collect();
         order.sort_by_key(|index| std::cmp::Reverse(self.slabs[*index].as_ref().map_or(0, |slab| slab.in_use)));
         for index in order {
             let Some(slab) = &mut self.slabs[index] else { continue };
@@ -511,7 +515,7 @@ impl Pool {
         let heap = heap?;
         let mut used = vec![false; (size / self.kind.slot) as usize];
         used[..count].fill(true);
-        let slab = Slab { heap: heap.clone(), used, in_use: count, emptied: std::time::Instant::now() };
+        let slab = Slab { heap: heap.clone(), used, in_use: count, emptied: std::time::Instant::now(), leaving: false };
         let index = match self.slabs.iter().position(Option::is_none) {
             Some(index) => {
                 self.slabs[index] = Some(slab);
@@ -611,6 +615,19 @@ pub fn holds() -> (Vec<(u64, u64)>, Vec<(String, u64, usize)>) {
     (heaps, by)
 }
 
+/// Dev tools: KB of heaps small images are placed in, and KB of images there
+#[cfg(test)]
+pub fn small_images() -> (usize, usize) {
+    let pools: Vec<_> = POOLS.lock().unwrap().iter().filter_map(std::sync::Weak::upgrade).collect();
+    let slabs = |pool: &Arc<Mutex<Pool>>| {
+        let pool = pool.lock().unwrap();
+        let small = std::ptr::eq(pool.kind, &SMALL_IMAGES);
+        pool.slabs.iter().flatten().filter(|_| small).fold((0, 0), |(all, used), slab| (all + slab.used.len(), used + slab.in_use))
+    };
+    let (all, used) = pools.iter().map(slabs).fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+    (all * SMALL_IMAGES.slot as usize >> 10, used * SMALL_IMAGES.slot as usize >> 10)
+}
+
 /// Dev tools: MB of heaps Skia uploads through
 #[cfg(test)]
 pub fn uploads() -> u64 {
@@ -686,12 +703,22 @@ struct Slots {
     slab: usize,
     first: usize,
     count: usize,
+    /// The resource's address
+    at: usize,
 }
 
 impl SmallImages {
+    /// Those of `device`, the same heaps for all that make them there
     pub fn new(device: &ID3D12Device) -> Self {
-        let pool = Arc::new(Mutex::new(Pool { kind: &SMALL_IMAGES, not_zeroed: !zeroed_only(device), slabs: Vec::new() }));
+        static SHARED: Mutex<Vec<(usize, std::sync::Weak<Mutex<Pool>>)>> = Mutex::new(Vec::new());
+        let mut shared = SHARED.lock().unwrap();
+        shared.retain(|(_, pool)| pool.strong_count() > 0);
+        if let Some(pool) = shared.iter().filter(|(of, _)| *of == device.as_raw() as usize).find_map(|(_, pool)| pool.upgrade()) {
+            return Self { device: device.clone(), pool };
+        }
+        let pool = Arc::new(Mutex::new(Pool { kind: &SMALL_IMAGES, not_zeroed: !zeroed_only(device), slabs: Vec::new(), images: Default::default() }));
         POOLS.lock().unwrap().push(Arc::downgrade(&pool));
+        shared.push((device.as_raw() as usize, Arc::downgrade(&pool)));
         Self { device: device.clone(), pool }
     }
 
@@ -711,7 +738,11 @@ impl SmallImages {
         let (slab, first, heap) = self.pool.lock().unwrap().take(&self.device, count)?;
         let mut resource: Option<ID3D12Resource> = None;
         let made = unsafe { self.device.CreatePlacedResource(&heap, first as u64 * SMALL_IMAGES.slot, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource) };
-        let slots = Box::into_raw(Box::new(Slots { pool: self.pool.clone(), slab, first, count }));
+        let at = resource.as_ref().map_or(0, |resource| resource.as_raw() as usize);
+        if at != 0 {
+            self.pool.lock().unwrap().images.insert(at, slab);
+        }
+        let slots = Box::into_raw(Box::new(Slots { pool: self.pool.clone(), slab, first, count, at }));
         let told = made.and_then(|_| resource.as_ref().ok_or_else(windows::core::Error::empty)?.cast::<ID3DDestructionNotifier>()).and_then(|notifier| unsafe { notifier.RegisterDestructionCallback(Some(gone), slots.cast()) });
         if let Err(error) = told {
             log::warn!("native renderer: GPU memory: {error}");
@@ -721,19 +752,50 @@ impl SmallImages {
         }
         resource
     }
+
+    /// How many heaps there are, and how many slots of them are in use
+    pub fn held(&self) -> (usize, usize) {
+        let pool = self.pool.lock().unwrap();
+        pool.slabs.iter().flatten().fold((0, 0), |(heaps, used), slab| (heaps + 1, used + slab.in_use))
+    }
+
+    /// Has nothing more placed in the emptiest heaps, where a quarter of all
+    /// there are would do without, and returns the images in them, by their
+    /// resources' addresses, to be moved to others. A heap's only freed once
+    /// all in it is gone, so as those of thousands of images are let go of
+    /// here and there, a few left in each held nearly all of them
+    pub fn gather(&self) -> std::collections::HashSet<usize> {
+        let mut pool = self.pool.lock().unwrap();
+        pool.slabs.iter_mut().flatten().for_each(|slab| slab.leaving = false);
+        let (heaps, used) = pool.slabs.iter().flatten().fold((0, 0), |(heaps, used), slab| (heaps + 1, used + slab.in_use));
+        let slots = SMALL_IMAGES.slab as usize / SMALL_SLOT;
+        if heaps - used.div_ceil(slots).min(heaps) < GATHER_FROM.max(heaps / 4) {
+            return Default::default();
+        }
+        pool.slabs.iter_mut().flatten().for_each(|slab| slab.leaving = slab.in_use <= slab.used.len() * 3 / 4);
+        pool.images.iter().filter(|(_, slab)| pool.slabs[**slab].as_ref().is_some_and(|slab| slab.leaving)).map(|(at, _)| *at).collect()
+    }
 }
+
+/// Bytes of each slot `SmallImages::held` counts
+pub const SMALL_SLOT: usize = SMALL_IMAGES.slot as usize;
+
+/// Fewest heaps, 1 MiB each, `SmallImages::gather` empties
+const GATHER_FROM: usize = 8;
 
 /// Called as the resource placed in `slots` goes. A heap left empty is freed
 /// by `tidy`, as the resource isn't done with it yet
 unsafe extern "system" fn gone(slots: *mut c_void) {
     let slots = Box::from_raw(slots.cast::<Slots>());
-    slots.pool.lock().unwrap().free(slots.slab, slots.first, slots.count);
+    let mut pool = slots.pool.lock().unwrap();
+    pool.images.remove(&slots.at);
+    pool.free(slots.slab, slots.first, slots.count);
 }
 
 /// An allocator for a Skia context on `device` drawing with `queue`
 pub fn allocator(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> MemoryAllocator {
     let zeroed_only = zeroed_only(device);
-    let pools: [Arc<Mutex<Pool>>; 6] = std::array::from_fn(|kind| Arc::new(Mutex::new(Pool { kind: &KINDS_PLACED[kind], not_zeroed: !zeroed_only, slabs: Vec::new() })));
+    let pools: [Arc<Mutex<Pool>>; 6] = std::array::from_fn(|kind| Arc::new(Mutex::new(Pool { kind: &KINDS_PLACED[kind], not_zeroed: !zeroed_only, slabs: Vec::new(), images: Default::default() })));
     POOLS.lock().unwrap().extend(pools.iter().map(Arc::downgrade));
     let clears = Clears::new(device, queue).map_err(|error| log::warn!("native renderer: clears: {error}")).ok().map(|clears| Arc::new(Mutex::new(clears)));
     CLEARS.lock().unwrap().extend(clears.iter().map(Arc::downgrade));

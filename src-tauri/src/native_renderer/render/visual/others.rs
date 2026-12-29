@@ -597,6 +597,137 @@ fn rests_zoomed_back(test: &str, stage: &mut Stage, cards: &Cards) {
     }
 }
 
+/// Small photos left once most of those that came with them are gone take
+/// about what they need, not nearly all of the memory they all did, a few in
+/// each heap. Moved together, what they draw stays, and draws the same after
+#[test]
+fn photos_left_share_heaps() {
+    let test = "others::photos_left_share_heaps";
+    let _placeholders = Set::to(&super::super::PLACEHOLDERS_IN_TEST, 1 << 10);
+    let look = Look::new(-10.0, -10.0, 0.25, (1600, 1000));
+    let mut cards = Cards::new();
+    let group = cards.group(3000, 0, GRAY, 0);
+    cards.show(&[group]);
+    let all = cards.page.clone().whole();
+    let few = cards.page.edit(&[group], |_, _, node| node.set_children(&node.children().into_iter().step_by(8).collect::<Vec<_>>()));
+    let mut held = Vec::new();
+    for gathers in [0, 1] {
+        super::close();
+        let _gathers = Set::to(&super::super::GATHERS, gathers);
+        let moved = &super::super::GATHERED;
+        moved.store(0, Ordering::SeqCst);
+        let mut stage = Stage::open(&cards.fixture, true, None);
+        stage.tab("photos").send(&all, |header| look.put(header));
+        stage.still();
+        let full = super::super::super::committed::small_images();
+        stage.send(&few, |header| look.put(header));
+        let before = stage.still();
+        // Till those kept in case they're needed again are let go, and the
+        // heaps that leaves empty a second after
+        let began = Instant::now();
+        while super::super::super::committed::small_images().1 > full.1 / 4 && began.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_secs(4));
+        let left = super::super::super::committed::small_images();
+        let moved = moved.load(Ordering::SeqCst);
+        println!("{test}: {} KB of heaps for {} KB of photos, then {} for {}, {moved} moved", full.0, full.1, left.0, left.1);
+        check(test, &before, "once moved", &stage.still(), &Allow { most: 1, some: 0, line: 0 });
+        let near = look.zoomed(1.3);
+        stage.look(near);
+        let shown = stage.still();
+        stage.tab("opened").send(&cards.page.clone().whole(), |header| near.put(header));
+        check(test, &shown.coarse(), "opened there", &stage.still().coarse(), &SQUARES);
+        held.push((left, moved));
+    }
+    let [(apart, _), (together, moved)] = held[..] else { unreachable!() };
+    assert!(apart.0 > apart.1 * 3, "{test}: {apart:?} KB as they're left, too little to say");
+    assert!(moved > 0 && together.0 <= together.1 * 4 / 3 + (9 << 10), "{test}: {together:?} KB, {moved} moved");
+}
+
+/// Thousands of photos in view, each a few pixels wide, are kept smaller
+/// than a few are, with nothing had again for it, and look the same: as they
+/// were made smaller, opened anew, and zoomed in on
+#[test]
+fn thousands_of_photos_are_kept_smaller() {
+    let test = "others::thousands_of_photos_are_kept_smaller";
+    let look = Look::new(-10.0, -10.0, 0.05, (1600, 1000));
+    let near = look.zoomed(30.0);
+    let mut cards = Cards::new();
+    let group = cards.group(3000, 0, GRAY, 0);
+    cards.show(&[group]);
+    let (mut held, mut pictures) = (Vec::new(), Vec::new());
+    for from in [usize::MAX, 16 << 20] {
+        super::close();
+        let _many = Set::to(&super::super::MANY_SMALL_IN_TEST, from);
+        let mut stage = Stage::open(&cards.fixture, true, None);
+        stage.tab("photos").send(&cards.page.clone().whole(), |header| look.put(header));
+        stage.still();
+        DECODED.lock().unwrap().replace(Vec::new());
+        let small = || super::super::super::committed::small_images();
+        let full = small();
+        // For those that came before there were that many to be made smaller
+        std::thread::sleep(Duration::from_secs(8));
+        let again = DECODED.lock().unwrap().take().unwrap().len();
+        let left = small();
+        println!("{test}: many from {} MB, {} KB for {} KB of photos, then {} for {}, {again} had again", from >> 20, full.0, full.1, left.0, left.1);
+        held.push((left.0, again));
+        // Moved a little for all of it to be drawn again
+        let moved = look.zoomed(1.1);
+        stage.look(moved);
+        pictures.push([stage.still(), {
+            stage.look(near);
+            stage.still()
+        }]);
+    }
+    let [few, many] = &pictures[..] else { unreachable!() };
+    for (what, few, many) in [("far out", &few[0], &many[0]), ("zoomed in", &few[1], &many[1])] {
+        check(test, few, what, many, &SQUARES);
+    }
+    assert!(held[1].0 * 3 < held[0].0 * 2 && held[1].1 == 0, "{test}: {held:?} KB, and photos had again");
+}
+
+/// Photos seen close up go a few seconds after the view's left them, though
+/// there's room and it never stops moving, and are as sharp once it's back
+#[test]
+fn photos_left_behind_go_on_the_move() {
+    let test = "others::photos_left_behind_go_on_the_move";
+    super::close();
+    let mut cards = Cards::new();
+    let group = cards.group(3000, 0, GRAY, 0);
+    cards.show(&[group]);
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    let look = Look::new(-10.0, -10.0, 8.0, (1600, 1000));
+    stage.tab("photos").send(&cards.page.whole(), |header| look.put(header));
+    let before = stage.still();
+    let held = || super::super::stats().lock().unwrap().image_bytes >> 20;
+    let one = held();
+    // On and on through others, each in view for less than a second
+    let (began, mut most, mut least) = (Instant::now(), 0, usize::MAX);
+    let mut last = look;
+    while began.elapsed() < Duration::from_secs(16) {
+        let at = began.elapsed().as_secs_f64();
+        last = look.moved(((at * 0.7).sin() + 1.0) * 400.0, (at / 16.0) * 400.0);
+        stage.look(last);
+        std::thread::sleep(Duration::from_millis(12));
+        most = most.max(held());
+        // What the first view and those on the way past it took is gone
+        if at > 10.0 {
+            least = least.min(held());
+        }
+    }
+    stage.look(last);
+    stage.still();
+    std::thread::sleep(Duration::from_secs(7));
+    let after = held();
+    stage.look(look);
+    let back = stage.still();
+    println!("{test}: {one} MB in one view, {least} to {most} MB moving, {after} MB 7 s after");
+    check(test, &before, "back", &back, &SQUARES);
+    // Nearly half is copies as small as they're kept, which stay
+    assert!(least + 20 < one && after + 20 < one, "{test}: {least} MB of photos are kept moving and {after} MB 7 s after, {one} MB as it began");
+}
+
 /// Nor are tiles drawn as fine as fits over and over where their photos are
 /// let go of and had again for any other reason
 #[test]

@@ -27,7 +27,7 @@ struct Held {
 impl Held {
     fn add(&mut self, key: &str, img: &Img) {
         if key.starts_with(EFFECT) {
-            let keys = self.keys.entry(img.image.unique_id()).or_default();
+            let keys = self.keys.entry(img.id()).or_default();
             *keys += 1;
             if *keys > 1 {
                 return;
@@ -38,7 +38,7 @@ impl Held {
 
     fn take(&mut self, key: &str, img: &Img) {
         if key.starts_with(EFFECT) {
-            let id = img.image.unique_id();
+            let id = img.id();
             if let Some(keys) = self.keys.get_mut(&id).filter(|keys| **keys > 1) {
                 *keys -= 1;
                 return;
@@ -88,6 +88,13 @@ impl Images {
         self.held.add(key, img);
     }
 
+    /// `key` is in the texture of `image` from now on, see `Img::moved`
+    pub fn moved(&mut self, key: &str, image: skia_safe::Image) {
+        if let Some(img) = self.by_key.get_mut(key) {
+            img.moved(image);
+        }
+    }
+
     pub fn retain(&mut self, mut keep: impl FnMut(&String, &mut Img) -> bool) {
         let held = &mut self.held;
         self.by_key.retain(|key, img| {
@@ -135,7 +142,7 @@ mod tests {
         let img = |side: i32| {
             let info = skia_safe::ImageInfo::new((side, side), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
             let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&vec![0; (side * side * 4) as usize]), side as usize * 4).unwrap();
-            Img { image, original: (side as u32, side as u32), area: None, opaque: false, stale: false, uploaded: None }
+            Img { image, original: (side as u32, side as u32), area: None, opaque: false, stale: false, uploaded: None, known: None }
         };
         let kinds: Vec<Img> = (1..6).map(|k| img(k * 16)).collect();
         let mut images = Images::default();
@@ -152,7 +159,7 @@ mod tests {
                 _ => images.retain(|other, _| *other < key),
             }
             let mut seen = std::collections::HashSet::new();
-            let all: usize = images.iter().filter(|(key, img)| !key.starts_with(EFFECT) || seen.insert(img.image.unique_id())).map(|(_, img)| img.bytes()).sum();
+            let all: usize = images.iter().filter(|(key, img)| !key.starts_with(EFFECT) || seen.insert(img.id())).map(|(_, img)| img.bytes()).sum();
             assert_eq!(images.bytes(), all);
         }
         images.clear();
