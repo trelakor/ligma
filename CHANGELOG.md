@@ -2,6 +2,37 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
+## 0.50.5 - 2026-12-21
+
+- Settings > Figma Flags lists every experiment (A/B test) figma-flags knows, including those Figma isn't running for your account. You can set these too.
+- An experiment that picks between versions has a menu of them, and one that takes any number or text has a field. Reset All, Export and Import cover them as well.
+- An experiment that goes with a flag has its own row, which names the flag. Changing either one changes both.
+- Experiments with nothing to set are at the end of the group, behind Show unavailable.
+
+## 0.50.4 - 2026-12-21
+
+- Settings > Figma Flags lists Figma's experiments (A/B tests) with no flag of their own in a group above the flags, with titles and descriptions from figma-flags.
+- A flag that switches an experiment too names it in its row, and filtering by the experiment's name finds the flag.
+- A question mark beside a title replaces the Guess and Likely tags. Hover it to see why the description isn't certain.
+- A flag named like one of JavaScript's built-in properties can't leave the list empty or stop your changes from applying.
+
+## 0.50.3 - 2026-12-21
+
+- Settings > Figma Flags overrides Figma's experiments (A/B tests) too. An account in an experiment got its feature whatever the flag said, so turning off `one_agent_ergonomics` and `uxp_ai_agent_in_quick_actions` left Figma's agent toolbar in place. Now it goes, and flags already turned off take effect once files reload.
+- Default shows what your account really gets, counting an experiment it's in.
+- Experiments with no flag of their own are listed too, tagged Experiment, by their names in Figma's code.
+
+## 0.50.2 - 2026-12-21
+
+- Settings > Figma Flags can export the flags you changed, or every flag's value, as a JSON file, and import one back. Import also takes a Ligma `settings.json`.
+- An imported flag is only marked changed where its value differs from Figma's own for your account, so importing every flag doesn't change them all.
+
+## 0.50.1 - 2026-12-21
+
+- What's New shows the main features of 0.50.0 as demos: changing a shortcut, keys another action already has, and switching a Figma flag.
+- Settings > Figma Flags is shorter, and says up front that flags are experimental: many won't change anything you can see, and some can break features or stop files from opening.
+- A flag whose description isn't certain is tagged Guess or Likely beside its title. Hover the tag to see why.
+
 ## 0.50.0 - 2026-12-21
 
 - Settings > Keyboard changes the shortcut of any Figma action, and of Ligma's own: new, close and switch tabs, show Home or a tab by its place, reload, pin, copy a tab's link, open it in the browser or a window of its own, close other tabs, and open settings. Click a shortcut to change it, its × to remove it, or + to add one, then press the keys. An action can have several.
