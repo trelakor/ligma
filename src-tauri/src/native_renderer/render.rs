@@ -4789,7 +4789,9 @@ impl Painter {
                 let fence = self.gpu.signal();
                 let renders = self.vello.as_ref().map_or(0, |vello| vello.renders);
                 let at = (ox, oy, px.to_bits());
-                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase, px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None, photos: None }, fence, at, renders, started, stats, rough: false, patch: Vec::new(), soft: Vec::new(), blurry: Vec::new(), seq: self.seq, came: self.arrivals });
+                // Drawn again at rest, in parts that fit finer
+                let blurry = if self.coarse.1 == (0, 0) { Vec::new() } else { vec![reach] };
+                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase, px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None, photos: None }, fence, at, renders, started, stats, rough: false, patch: Vec::new(), soft: Vec::new(), blurry, seq: self.seq, came: self.arrivals });
                 if let Some(last) = last {
                     self.settle(last);
                 }

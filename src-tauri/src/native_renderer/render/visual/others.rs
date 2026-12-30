@@ -1043,6 +1043,21 @@ fn costs() {
     assert_eq!(stage.refused(), 0);
 }
 
+/// Most of the view drawn again at once, with more photos than fit Vello's
+/// atlas as fine, is as fine again at rest
+#[test]
+fn as_fine_once_most_is_drawn_again() {
+    let test = "others::as_fine_once_most_is_drawn_again";
+    for (what, part) in [("on whole pixels", 0.0), ("between pixels", 0.4)] {
+        let look = Look::new(-10.0, -10.0, 1.07, (524, 524)).on_pixels().moved(part, part);
+        let _room = Set::to(&super::super::ATLAS_IN_TEST[0], 6 << 20);
+        let (_cards, stage) = photos(200, look);
+        let before = stage.still();
+        stage.soil(look, &[[0.0, 0.0, 524.0, 524.0]]);
+        check(test, &stage.still(), &format!("before {what}"), &before, &SQUARES);
+    }
+}
+
 /// Photos that come sharper while the view's still are drawn again where they
 /// are alone, not with all of the view, and it looks as if drawn whole
 #[test]
