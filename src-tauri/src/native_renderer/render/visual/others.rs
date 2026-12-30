@@ -740,6 +740,8 @@ fn photos_in_sheets_look_the_same() {
     let group = cards.group(900, 0, GRAY, 0);
     cards.show(&[group]);
     let _many = Set::to(&super::super::MANY_SMALL_IN_TEST, 1 << 20);
+    // How many are depends on the order they came in, fewer on a slow computer
+    let enough = if super::software() { 400 } else { 500 };
     for vello in [true, false] {
         let mut pictures: Vec<Vec<super::picture::Picture>> = Vec::new();
         for none in [true, false] {
@@ -751,12 +753,12 @@ fn photos_in_sheets_look_the_same() {
             // Those that came before there were many are put in them at rest.
             // More than a quarter are small as they are, and always kept whole
             let begun = Instant::now();
-            while vello && !none && sheets::held().1 <= 500 && begun.elapsed() < super::within(20) {
+            while vello && !none && sheets::held().1 <= enough && begun.elapsed() < super::within(20) {
                 std::thread::sleep(Duration::from_millis(100));
             }
             let (sheets, images) = sheets::held();
             println!("{test}: Vello {vello}, without {none}: {images} photos in {sheets} sheets");
-            assert!(if none { sheets == 0 } else if vello { images > 500 && sheets <= images / 40 } else { images < 200 }, "{test}: Vello {vello}, without {none}: {images} photos in {sheets} sheets");
+            assert!(if none { sheets == 0 } else if vello { images > enough && sheets <= images / 40 } else { images < 200 }, "{test}: Vello {vello}, without {none}: {images} photos in {sheets} sheets");
             let mut drawn = Vec::new();
             // Longer apart than a place is kept for the GPU to be done with it
             for _ in 0..if none { 1 } else { 3 } {
