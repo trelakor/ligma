@@ -758,6 +758,10 @@ fn photos_in_sheets_look_the_same() {
             while vello && !none && sheets::held().1 <= enough && begun.elapsed() < super::within(20) {
                 std::thread::sleep(Duration::from_millis(100));
             }
+            // As a slow computer has it before it's drawn them all
+            if !vello && !none {
+                stage.sleep();
+            }
             let (sheets, images) = sheets::held();
             println!("{test}: Vello {vello}, without {none}: {images} photos in {sheets} sheets");
             assert!(if none { sheets == 0 } else if vello { images > enough && sheets <= images / 40 + 2 } else { images < 200 }, "{test}: Vello {vello}, without {none}: {images} photos in {sheets} sheets");

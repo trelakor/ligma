@@ -10019,6 +10019,14 @@ impl Painter {
         self.floors.get(key).is_some_and(|(_, times)| *times >= FLOOR_TIMES)
     }
 
+    /// Whether Skia's to draw image `key`, which has it out of any sheet. Not
+    /// only those it had to be taken out for, or made smaller at rest, those
+    /// it drew before there were sheets went in one, for the next time to
+    /// take them out again
+    fn is_alone(&self, key: &str) -> bool {
+        self.vello.is_none() || self.alone.contains(key)
+    }
+
     /// Whether photos tile `key` was drawn without are still coming
     fn waits_for_photos(&self, key: &TileKey) -> bool {
         self.image_came_at.elapsed() < LEVELS_WAIT && self.tiles.get(key).is_some_and(|tile| !tile.stale && tile.lacks.iter().any(|key| self.coming(key).is_some()))
@@ -10981,7 +10989,8 @@ impl Painter {
                 continue;
             }
             self.shrunk.insert(key.clone(), Instant::now());
-            match level.then(|| halved(&mut self.gpu, &mut sheet, img, halvings, self.alone.contains(&key))).flatten() {
+            let alone = self.is_alone(&key);
+            match level.then(|| halved(&mut self.gpu, &mut sheet, img, halvings, alone)).flatten() {
                 Some(small) => {
                     from.push(img.image.clone());
                     (made, recorded) = (made + 1, recorded + 1);
@@ -11095,7 +11104,8 @@ impl Painter {
             if kept >> halvings > fits(width) && (kept >> halvings) as f64 > 4.0 / super::vello::ASKED * width {
                 halvings += 1;
             }
-            let Some(small) = halved(&mut self.gpu, &mut sheet, img, halvings, self.alone.contains(&**key)) else { continue };
+            let on_its_own = self.is_alone(key);
+            let Some(small) = halved(&mut self.gpu, &mut sheet, img, halvings, on_its_own) else { continue };
             from.push(img.image.clone());
             let alone = [key.to_string()];
             for key in if others.is_empty() { &alone[..] } else { others } {
