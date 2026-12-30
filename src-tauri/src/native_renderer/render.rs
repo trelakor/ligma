@@ -9848,7 +9848,7 @@ impl Painter {
         if self.moved.elapsed() >= PAN_STILL {
             // Not those yet to be begun, which ask for theirs once they are
             let levels = self.between.iter().chain(self.tiles.keys().filter(|key| key.px() == furthest));
-            areas.extend(levels.filter(|key| self.is_begun(key)).map(|key| (key.area(), key.px())));
+            areas.extend(levels.filter(|key| self.is_begun(key)).chain(self.begun_near()).map(|key| (key.area(), key.px())));
         }
         let mut unfinished = false;
         need.reserve(self.images.len());
@@ -9870,6 +9870,19 @@ impl Painter {
         if self.crowded {
             return self.finishing == Some(*key);
         }
+        self.is_short(key)
+    }
+
+    /// The tiles at the view's zoom that reach out of it, or are around it,
+    /// drawn but not yet with all their photos. Made smaller before that, as
+    /// they're out of view, each was had again for the next part of its tile
+    /// drawn, over and over
+    fn begun_near(&self) -> impl Iterator<Item = &TileKey> {
+        self.tiles.iter().filter(|(key, tile)| key.px() == self.zoom.0 && tile.used == self.frame && self.is_short(key)).map(|(key, _)| key)
+    }
+
+    /// Whether tile `key` is drawn without all its photos as fine as they'll be
+    fn is_short(&self, key: &TileKey) -> bool {
         // With nothing left to draw, one's as it stays, as there's no room
         self.is_drawing(key) || self.tiles.get(key).is_some_and(|tile| self.unfinished && (tile.draft && tile.lacked || self.is_finer_due(key, tile)) || tile.lacks.iter().any(|key| self.coming(key).is_some()))
     }
@@ -10416,7 +10429,8 @@ impl Painter {
         // for it, and all around them drawn again as each came
         let furthest = self.tiles.keys().map(TileKey::px).reduce(f32::min).unwrap_or(0.0);
         let levels = self.between.iter().filter(|_| self.moved.elapsed() >= PAN_STILL);
-        let levels: Vec<(Rect, f32, bool)> = levels.chain(self.tiles.keys().filter(|key| key.px() == furthest)).map(|key| (key.area(), key.px(), self.is_begun(key))).collect();
+        let levels = levels.chain(self.tiles.keys().filter(|key| key.px() == furthest)).map(|key| (key.area(), key.px(), self.is_begun(key)));
+        let levels: Vec<(Rect, f32, bool)> = levels.chain(self.begun_near().map(|key| (key.area(), key.px(), true))).collect();
         let mut coarse: HashMap<&str, (f64, bool)> = HashMap::default();
         for (drawn_px, uses) in self.vello_uses.values() {
             for (key, width, at) in uses.iter().filter(|(key, ..)| big.get(&**key) == Some(&0.0)) {
