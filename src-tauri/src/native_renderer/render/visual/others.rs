@@ -721,9 +721,10 @@ fn thousands_of_photos_are_kept_smaller() {
         check(test, few, what, many, &SQUARES);
     }
     assert!(held[1].0 * 3 < held[0].0 * 2 && held[1].1 == 0, "{test}: {held:?} KB, and photos had again");
-    // Each half as big, and no more kept for it than there's of it
+    // Each half as big, and no more kept for it than there's of it, but for
+    // the last sheets, which aren't full
     let (sheets, images) = held[1].2;
-    assert!(held[0].2 .1 == 0 && images >= 2000 && (sheets << 10) < images * 12, "{test}: {images} photos in {sheets} sheets of 1 MB");
+    assert!(held[0].2 .1 == 0 && images >= 2000 && (sheets.saturating_sub(2) << 10) < images * 12, "{test}: {images} photos in {sheets} sheets of 1 MB");
 }
 
 /// Photos that share textures look as they do in their own, drawn by Vello
