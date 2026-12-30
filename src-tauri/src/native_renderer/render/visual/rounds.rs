@@ -48,9 +48,10 @@ fn as_at_once(scene: &str) {
                 let rounds = drawn(0, after);
                 // Where a draw starts depends on how its tiles were
                 // grouped, and rounding with it: by a step of 255, and by one
-                // of 16 samples of an edge that falls right on it
+                // of 16 samples of an edge that falls right on it. By a few
+                // where glass reads what's already a step off
                 let steps = || rounds.rgba.chunks_exact(4).zip(whole.rgba.chunks_exact(4)).map(|(a, b)| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0));
-                let off = rounds.rgba.len() != whole.rgba.len() || steps().any(|step| step > 16) || steps().filter(|step| *step > 1).count() > 8;
+                let off = rounds.rgba.len() != whole.rgba.len() || steps().any(|step| step > 16) || steps().filter(|step| *step > 1).count() > 32;
                 if off {
                     fail(&format!("rounds::{scene}"), &[("rounds", &rounds), ("at once", &whole)], &format!("at {scale}, put down after {after}, it isn't what's drawn at once"));
                 }
