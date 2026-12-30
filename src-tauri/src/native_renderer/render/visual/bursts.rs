@@ -462,7 +462,11 @@ fn big_edits_undone_over_and_over() {
             .filter_map(|(name, early)| {
                 let of = |round: usize| held[round].iter().find(|(other, _)| other == name).map_or(0, |(_, count)| *count);
                 let late = (after - 3..after).map(of).min().unwrap();
-                let early = (after - 16..after - 12).map(of).max().unwrap().max(*early);
+                // Photos out of view are let go in some rounds and not in
+                // others, several in a row, so counts are held to the most
+                // there had been of each
+                let from = if name.starts_with("KB") { after - 16 } else { 0 };
+                let early = (from..after - 12).map(of).max().unwrap().max(*early);
                 (late > early + early / 20 + if name.starts_with("KB") { 4096 } else { 8 }).then(|| format!("{name}: {early} after {}, {late} after {after}", after - 12))
             })
             .collect()

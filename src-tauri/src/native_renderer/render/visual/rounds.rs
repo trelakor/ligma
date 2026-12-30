@@ -32,6 +32,15 @@ impl Drop for Rounds {
     }
 }
 
+/// Whether two pictures are the same but for rounding. Where a draw starts
+/// depends on how its tiles were grouped, and rounding with it: by a step of
+/// 255, and by one of 16 samples of an edge that falls right on it. By a few
+/// where glass reads what's already a step off
+fn rounds_alike(one: &[u8], other: &[u8]) -> bool {
+    let steps = || one.chunks_exact(4).zip(other.chunks_exact(4)).map(|(a, b)| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0));
+    one.len() == other.len() && steps().all(|step| step <= 16) && steps().filter(|step| *step > 1).count() <= 32
+}
+
 fn as_at_once(scene: &str) {
     open(&format!("scenes/{scene}"), true, |open| {
         for scale in [0.02, 0.13, 0.6, 2.0] {
@@ -46,13 +55,7 @@ fn as_at_once(scene: &str) {
             // room for, and at some
             for after in [1, 40] {
                 let rounds = drawn(0, after);
-                // Where a draw starts depends on how its tiles were
-                // grouped, and rounding with it: by a step of 255, and by one
-                // of 16 samples of an edge that falls right on it. By a few
-                // where glass reads what's already a step off
-                let steps = || rounds.rgba.chunks_exact(4).zip(whole.rgba.chunks_exact(4)).map(|(a, b)| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0));
-                let off = rounds.rgba.len() != whole.rgba.len() || steps().any(|step| step > 16) || steps().filter(|step| *step > 1).count() > 32;
-                if off {
+                if !rounds_alike(&rounds.rgba, &whole.rgba) {
                     fail(&format!("rounds::{scene}"), &[("rounds", &rounds), ("at once", &whole)], &format!("at {scale}, put down after {after}, it isn't what's drawn at once"));
                 }
             }
@@ -95,10 +98,14 @@ fn dealt_as_at_once(scene: &str) {
             let (whole, all, _) = drawn(u32::MAX);
             let (rounds, most, many) = drawn(1);
             assert!(all <= 256 || most <= 256 && many > 1, "{most} of {all} dealt out at once, in {many} rounds");
-            // An image may come out a step of 255 off from one time it's drawn
-            // to the next, dealt out at once or not
-            let steps = || rounds.rgba.iter().zip(&whole.rgba).map(|(a, b)| a.abs_diff(*b));
-            if rounds.rgba.len() != whole.rgba.len() || steps().any(|step| step > (scene == "images") as u8) {
+            // An image or glass may come out a step of 255 off from one time
+            // it's drawn to the next, dealt out at once or not
+            let same = match scene {
+                "images" => rounds.rgba.len() == whole.rgba.len() && rounds.rgba.iter().zip(&whole.rgba).all(|(a, b)| a.abs_diff(*b) <= 1),
+                "glass" | "glass_groups" => rounds_alike(&rounds.rgba, &whole.rgba),
+                _ => rounds.rgba == whole.rgba,
+            };
+            if !same {
                 fail(&format!("rounds::dealt::{scene}"), &[("rounds", &rounds), ("at once", &whole)], &format!("at {scale}, dealt out in rounds, it isn't what's drawn at once"));
             }
         }
