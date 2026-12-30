@@ -1678,13 +1678,22 @@ fn nothing_drawn_at_rest() {
             let drawn = || super::super::DRAWN_IN_TEST[0].load(Ordering::Relaxed) + super::super::TILES_DRAWN[0].load(Ordering::Relaxed);
             let kept = || stats().lock().unwrap().image_bytes >> 10;
             let before = (drawn(), kept());
-            // Past `NEEDED_FOR`
-            std::thread::sleep(Duration::from_millis(11_500));
+            // Past `NEEDED_FOR`. Where the processor draws, till none have
+            // been made smaller for as long, as it takes a while to get to
+            // them, and has them so in a few goes
+            let rested = Duration::from_millis(11_500);
+            let (began, mut last) = (Instant::now(), (Instant::now(), kept()));
+            while last.0.elapsed() < rested && began.elapsed() < 4 * rested {
+                std::thread::sleep(Duration::from_millis(100));
+                if super::software() && kept() != last.1 {
+                    last = (Instant::now(), kept());
+                }
+            }
             let after = (drawn(), kept());
             let least = stage.sleep() >> 10;
             println!("{test}: {name}: {} drawn at rest, images {} KB, then {} KB, {least} KB rested long", after.0 - before.0, before.1, after.1);
             assert!(after.0 == before.0, "{test}: {name}: {} views and tiles drawn at rest", after.0 - before.0);
-            assert!(after.1 <= least * 6 / 5, "{test}: {name}: {} KB of images 11 s after moving, where {least} KB are needed", after.1);
+            assert!(after.1 <= least * 6 / 5, "{test}: {name}: {} KB of images long after moving, where {least} KB are needed", after.1);
             check(test, &stage.still(), "once rested", &shown, &Allow { most: 1, some: 0, line: 0 });
             stage.add_images(&fixture);
             stage.forget();
