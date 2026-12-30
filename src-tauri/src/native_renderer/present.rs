@@ -343,7 +343,12 @@ impl Snapshot {
 static HOLD_FOR_PAGE: AtomicBool = AtomicBool::new(false);
 
 pub fn hold_for_page(on: bool) {
-    HOLD_FOR_PAGE.store(on, Ordering::Relaxed);
+    // In the logs as Ligma starts and when it's changed, as how soon frames
+    // show depends on it
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if HOLD_FOR_PAGE.swap(on, Ordering::Relaxed) != on || !SAID.swap(true, Ordering::Relaxed) {
+        super::mark(|| format!("Keep overlays in step is {}", if on { "on" } else { "off" }));
+    }
 }
 
 /// The present thread waits for the page to say it's drawn a frame, so
