@@ -818,8 +818,61 @@ fn photos_left_behind_go_on_the_move() {
     let back = stage.still();
     println!("{test}: {one} MB in one view, {least} to {most} MB moving, {after} MB 7 s after");
     check(test, &before, "back", &back, &SQUARES);
-    // Nearly half is copies as small as they're kept, which stay
-    assert!(least + 20 < one && after + 20 < one, "{test}: {least} MB of photos are kept moving and {after} MB 7 s after, {one} MB as it began");
+    // Most is copies as small as they're kept, which stay, and what one view
+    // takes, some of it only just drawn as it began
+    assert!(least <= 140 && after <= 140, "{test}: {least} MB of photos are kept moving and {after} MB 7 s after, {one} MB as it began");
+}
+
+/// Photos around the view go once the tiles there are drawn, where there's no
+/// room for them: they took several times what's in view, for as long as it
+/// rested. What's drawn with them stays as sharp as the view moves on to it,
+/// and few are had again for it
+#[test]
+fn photos_around_the_view_go_once_drawn() {
+    let test = "others::photos_around_the_view_go_once_drawn";
+    let _budget = super::memory::Budget::of(16 << 20);
+    let look = Look::new(400.0, 300.0, 6.0, (1600, 1000)).on_pixels();
+    let held = || super::super::stats().lock().unwrap().image_bytes >> 20;
+    let there = look.moved(150.0, 0.0).on_pixels();
+    let fresh = photos(3000, there).1.still();
+    let (_cards, mut stage) = photos(3000, look);
+    let (began, mut most) = (Instant::now(), 0);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let opened = std::thread::scope(|scope| {
+        let watch = scope.spawn(|| {
+            let mut most = 0;
+            while !done.load(Ordering::Relaxed) {
+                most = most.max(held());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            most
+        });
+        let opened = stage.still();
+        done.store(true, Ordering::Relaxed);
+        most = most.max(watch.join().unwrap());
+        opened
+    });
+    let took = began.elapsed();
+    // Sooner than any go for not having been in view for long
+    std::thread::sleep(Duration::from_millis(1500));
+    let rested = held();
+    DECODED.lock().unwrap().replace(Vec::new());
+    for step in 1..=150 {
+        stage.look(look.moved(step as f64, 0.0).on_pixels());
+        std::thread::sleep(Duration::from_millis(12));
+        most = most.max(held());
+    }
+    stage.look(there);
+    let shown = stage.still();
+    let decoded = DECODED.lock().unwrap().take().unwrap();
+    let mut widest: HashMap<&str, u32> = HashMap::default();
+    let again = decoded.iter().filter(|(key, side, ..)| widest.insert(key, (*side).max(widest.get(key.as_str()).copied().unwrap_or(0))).is_some_and(|had| had >= *side)).count();
+    println!("{test}: {rested} MB at rest {took:.1?} after opening, {most} MB at most, {} had moving on and {again} of them again", decoded.len());
+    // 840 MB at rest and 917 at most when those around it stayed
+    assert!(rested <= 350 && most <= 720 && again <= 10, "{test}: {rested} MB at rest, {most} MB at most, {again} had again");
+    check(test, &shown, "moved on to", &fresh, &SQUARES);
+    stage.look(look);
+    check(test, &stage.still(), "back", &opened, &SQUARES);
 }
 
 /// Nor are tiles drawn as fine as fits over and over where their photos are

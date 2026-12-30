@@ -2060,6 +2060,15 @@ const FIT_AGAIN: Duration = Duration::from_millis(30);
 /// Nor for less than this many times as long as the last look for them took,
 /// so it's a small part of the time however many images there are
 const FIT_SPARING: u32 = 10;
+/// Times an image out of view is had bigger soon after it was made smaller,
+/// past which it's kept as it is, see `floors`
+const FLOOR_TIMES: u32 = 3;
+/// How long after the view last moved photos stay for where it may go next
+const GOES_ON: Duration = Duration::from_secs(1);
+/// Times as wide as an image in view is asked for that it's kept at to draw
+/// as it did bigger: at 2 texels a pixel, as with 4 the mipmap level with
+/// half as many is drawn
+const DRAWS_SAME: f64 = 2.0 / 1.25 / super::vello::ASKED;
 /// Images let go are kept this many pixels on their longest side, so
 /// there's something to show where they're drawn till they come again
 const PLACEHOLDER: i32 = 256;
@@ -2859,8 +2868,10 @@ pub struct Painter {
     /// zoom then. A tile kept near the view, as those a zoom in draws first,
     /// can draw one a little bigger than the view needs, which past a
     /// halving is twice as big, so it's kept as it is while the zoom is, or
-    /// the two would take turns for good while the view's still
-    floors: HashMap<String, u32>,
+    /// the two would take turns for good while the view's still. One out of
+    /// view only once it's been `FLOOR_TIMES`, as each level further out has
+    /// it once: kept from the first on, those took several times the view's
+    floors: HashMap<String, (u32, u32)>,
     /// Images that couldn't be had, when, and how long till they're
     /// asked for again: a second, then twice as long each time, as one can
     /// fail only till the page is ready
@@ -3114,6 +3125,8 @@ pub struct Painter {
     rested: bool,
     /// Whether images were fitted again once what moving needed was past
     refitted: bool,
+    /// Images past the budget were gone over since the last tile was drawn
+    fitted_drawn: bool,
     /// Whether images were made as small as the view needs since it last
     /// moved, and since an image last came, which it's been since `came`
     fitted_still: bool,
@@ -3315,6 +3328,9 @@ pub struct Painter {
     /// drawn at since it last did that it bigger would have drawn otherwise,
     /// or infinity and none
     image_units: HashMap<String, HashMap<usize, (f32, f32)>>,
+    /// The same of what drew each image before it was made smaller, by how
+    /// big it was then: had again as big, it draws them no otherwise
+    drew_bigger: HashMap<String, Vec<(i32, HashMap<usize, (f32, f32)>)>>,
     /// Units drawn with images that have come sharper since, by the least
     /// and the most zoom drawn again for them: what's further out had them
     /// big enough, as did what's closer, before they were made smaller
@@ -3372,6 +3388,14 @@ const PHOTO_CAME: (f32, f32) = (f32::NEG_INFINITY, f32::INFINITY);
 const ANY_ZOOM: (f32, f32) = (0.0, f32::INFINITY);
 /// And what drew it as big as it takes: none
 const DREW_WHOLE: (f32, f32) = (f32::INFINITY, 0.0);
+
+/// Adds the zooms of `more` to those of `units`
+fn widen(units: &mut HashMap<usize, (f32, f32)>, more: &HashMap<usize, (f32, f32)>) {
+    for (&unit, (from, to)) in more {
+        let span = units.entry(unit).or_insert(DREW_WHOLE);
+        *span = (span.0.min(*from), span.1.max(*to));
+    }
+}
 
 /// Lets go of what `map` has of the units `gone`, each looked for where
 /// they're few, as going through it all for one took longer than the rest of
@@ -3532,6 +3556,7 @@ impl Painter {
             released: true,
             rested: false,
             refitted: true,
+            fitted_drawn: true,
             fitted_still: true,
             fit_next: false,
             came: Instant::now(),
@@ -3619,6 +3644,7 @@ impl Painter {
             for_next: Default::default(),
             waiting_areas: HashMap::default(),
             image_units: HashMap::default(),
+            drew_bigger: HashMap::default(),
             sharper_from: Default::default(),
             versions: Default::default(),
             sharpened: Default::default(),
@@ -3940,6 +3966,7 @@ impl Painter {
             if std::mem::take(&mut self.drew) {
                 self.drawn = Instant::now();
                 self.released = false;
+                self.fitted_drawn = false;
                 self.refitted = false;
                 self.freed = false;
                 // Images sized for where the view was go while it moves on,
@@ -3963,6 +3990,10 @@ impl Painter {
                 } else if next != Some(Duration::ZERO) && self.gather_due() {
                     self.gather();
                 }
+            } else if self.image_came_at > self.fitted && self.fit_due() {
+                // Nor do they pile up while what's drawn waits for them
+                self.fitted = Instant::now();
+                self.fit_images(true);
             } else if self.smaller_left() {
                 self.make_smaller_later();
             } else if next != Some(Duration::ZERO) && self.gather_due() {
@@ -3971,6 +4002,10 @@ impl Painter {
                 // What a tile's drawn with isn't given back before it's drawn,
                 // which can take a slow computer longer than any of these wait,
                 // and it'd be made again each time
+            } else if !self.fitted_drawn && !self.unfinished && self.images.bytes() > self.images_budget() {
+                // What only the last tiles drawn needed
+                self.fitted_drawn = true;
+                self.fit_images(true);
             } else if !self.released && self.drawn.elapsed() > IDLE {
                 // Layers and scratch from drawing tiles stay with the GPU
                 // driver for reuse until given back
@@ -6926,6 +6961,13 @@ impl Painter {
                 if zooming && index >= missing_count && in_view.is_some_and(|view| !Rect::intersects2(&at, &view)) {
                     continue;
                 }
+                // Nor those let go of out of view that only show outside what
+                // was drawn, as a large frame is encoded further than that.
+                // They're asked for once a tile they're in is drawn
+                let is_out = || placed.get(&image.0).is_some_and(|(first, more)| [first].into_iter().chain(more).all(|at| !Rect::intersects2(at, &reach)));
+                if index >= missing_count && self.unseen_gone.contains(&*image.0) && is_out() {
+                    continue;
+                }
                 match widest.get(&*image.0).filter(|wide| **wide > image.1) {
                     Some(&wide) => self.ask(&[(image.0.clone(), wide)], Some(at)),
                     None => self.ask(std::slice::from_ref(image), Some(at)),
@@ -8278,6 +8320,7 @@ impl Painter {
         self.sharpened.clear();
         self.versions.clear();
         self.image_units.clear();
+        self.drew_bigger.clear();
         self.vello_uses.clear();
         self.vello_cant.clear();
         self.chunked_cant = None;
@@ -8993,7 +9036,8 @@ impl Painter {
         if self.images.get(&key).is_some_and(|kept| kept.image.width() < img.image.width()) {
             self.grown.insert(key.clone(), Instant::now());
             if !for_effect && self.shrunk.get(&key).is_some_and(|at| at.elapsed() < NEEDED_FOR) {
-                self.floors.insert(key.clone(), self.zoom.0.to_bits());
+                let times = if self.vello_in_view.contains_key(&key) { FLOOR_TIMES } else { 1 };
+                self.floors.entry(key.clone()).or_insert((self.zoom.0.to_bits(), 0)).1 += times;
             }
         }
         let couldnt = self.failed.remove(&key).is_some();
@@ -9031,6 +9075,10 @@ impl Painter {
         let photo = !key.starts_with(EFFECT) && !self.images.contains_key(&key);
         let smaller = self.for_next.remove(&key) || sharper && (!upload || self.images.get(&key).is_some_and(|kept| kept.image.width() > img.image.width()));
         if smaller {
+            let had = self.images.get(&key).map_or(0, |kept| kept.image.width().max(kept.image.height()));
+            if had > img.image.width().max(img.image.height()) {
+                self.note_drew(&key, had);
+            }
             self.note_resized(&key);
         } else {
             let drawn = self.drawn_tiles.iter_mut().flat_map(|drawn| &mut drawn.tiles).map(|tile| (&mut tile.lacks, &mut tile.lacked));
@@ -9038,7 +9086,20 @@ impl Painter {
                 *lacked |= lacks.remove(&key);
             }
         }
-        let drew = if smaller { Default::default() } else { self.image_units.remove(&key).unwrap_or_default() };
+        let mut drew = if smaller { Default::default() } else { self.image_units.remove(&key).unwrap_or_default() };
+        if let Some(mut before) = self.drew_bigger.remove(&key) {
+            let side = img.image.width().max(img.image.height());
+            before.retain(|(had, units)| {
+                let stays = smaller || sharper && *had >= side;
+                if !stays {
+                    widen(&mut drew, units);
+                }
+                stays
+            });
+            if !before.is_empty() {
+                self.drew_bigger.insert(key.clone(), before);
+            }
+        }
         if sharper {
             self.image_units.insert(key.clone(), drew.keys().map(|&unit| (unit, DREW_WHOLE)).collect());
             for (unit, (from, to)) in drew {
@@ -9645,6 +9706,7 @@ impl Painter {
                     }
                     !units.is_empty()
                 });
+                self.drew_bigger.retain(|key, _| self.image_units.contains_key(key));
                 self.forget_unused(unused);
                 let gone: Vec<_> = self.rasters.keys().filter(|(slot, ..)| !kept(slot)).copied().collect();
                 for key in gone {
@@ -9882,7 +9944,18 @@ impl Painter {
         }
         let uses = || self.vello_uses.values().flat_map(|(drawn_px, uses)| uses.iter().map(move |(key, width, at)| (key, *width, *at, *drawn_px)));
         let mut areas: Vec<(Rect, f32)> = Vec::new();
+        // Those here that one yet to be begun draws too are kept as big as it
+        // takes, as where they reach over the edge of the one just drawn. Nor
+        // do any go that one waits for its turn to be drawn again with
+        let mut later: Vec<(Rect, f32, bool)> = Vec::new();
         if self.moved.elapsed() >= PAN_STILL {
+            if self.unfinished {
+                let waits = |key: &TileKey| match self.tiles.get(key) {
+                    None => Some(false),
+                    Some(tile) => (tile.stale || tile.draft || !tile.lacks.is_empty()).then_some(true),
+                };
+                later.extend(self.between.iter().filter_map(|key| Some((key.area(), key.px(), waits(key)?))));
+            }
             // Not those yet to be begun, which ask for theirs once they are
             let levels = self.between.iter().chain(self.tiles.keys().filter(|key| key.px() == furthest));
             areas.extend(levels.filter(|key| self.is_begun(key)).chain(self.begun_near()).map(|key| (key.area(), key.px())));
@@ -9892,10 +9965,11 @@ impl Painter {
         for (key, width, at, drawn_px) in uses() {
             let px = areas.iter().filter(|(area, _)| Rect::intersects2(&at, area)).map(|(_, px)| *px).reduce(f32::max);
             unfinished |= px.is_some();
-            let width = width * (px.unwrap_or(furthest) / drawn_px.max(1e-6)).min(1.0) as f64;
+            let (soon, waits) = later.iter().filter(|(area, ..)| Rect::intersects2(&at, area)).fold((furthest, false), |(most, any), (_, px, waits)| (most.max(*px), any || *waits));
+            let width = width * (px.unwrap_or(furthest).max(soon) / drawn_px.max(1e-6)).min(1.0) as f64;
             match need.get_mut(&**key) {
-                Some(entry) => *entry = (entry.0.max(width), entry.1 || px.is_some()),
-                None => _ = need.insert(key.clone(), (width, px.is_some())),
+                Some(entry) => *entry = (entry.0.max(width), entry.1 || waits || px.is_some()),
+                None => _ = need.insert(key.clone(), (width, waits || px.is_some())),
             }
         }
         unfinished
@@ -9904,8 +9978,8 @@ impl Painter {
     /// Whether tile `key` of the levels further out has been drawn, but not
     /// with all its photos yet
     fn is_begun(&self, key: &TileKey) -> bool {
-        if self.crowded {
-            return self.finishing == Some(*key);
+        if let Some(finishing) = self.finishing.filter(|_| self.crowded) {
+            return finishing == *key && (self.unfinished || self.is_short(key));
         }
         self.is_short(key)
     }
@@ -9918,10 +9992,31 @@ impl Painter {
         self.tiles.iter().filter(|(key, tile)| key.px() == self.zoom.0 && tile.used == self.frame && self.is_short(key)).map(|(key, _)| key)
     }
 
+    /// The tiles of the view's zoom in `fine`, around the view, that are still
+    /// to be drawn, or drawn again with photos to come, and those partly in
+    /// it, as an edit in the rest of one draws all it touches again. At rest
+    /// those not there yet are only drawn once the view moves on to them
+    fn due_near(&self, fine: Rect, seen: Option<Rect>) -> Vec<Rect> {
+        let px = self.zoom.0;
+        let at = |units: f32| (units * px / TILE as f32).floor() as i32;
+        let (across, down) = (at(fine.left)..=at(fine.right), at(fine.top)..=at(fine.bottom));
+        let around = down.flat_map(|y| across.clone().map(move |x| TileKey { px: px.to_bits(), x, y }));
+        let is_due = |key: &TileKey| match self.tiles.get(key) {
+            None => self.unfinished && self.moved.elapsed() < GOES_ON,
+            Some(tile) => tile.stale && self.unfinished || self.is_short(key),
+        };
+        around.filter(|key| seen.is_some_and(|seen| Rect::intersects2(&key.area(), &seen)) || is_due(key)).map(|key| key.area()).collect()
+    }
+
     /// Whether tile `key` is drawn without all its photos as fine as they'll be
     fn is_short(&self, key: &TileKey) -> bool {
         // With nothing left to draw, one's as it stays, as there's no room
         self.is_drawing(key) || self.tiles.get(key).is_some_and(|tile| self.unfinished && (tile.draft && tile.lacked || self.is_finer_due(key, tile)) || tile.lacks.iter().any(|key| self.coming(key).is_some()))
+    }
+
+    /// Whether image `key` stays as big as it is while the zoom does
+    fn is_floored(&self, key: &str) -> bool {
+        self.floors.get(key).is_some_and(|(_, times)| *times >= FLOOR_TIMES)
     }
 
     /// Whether photos tile `key` was drawn without are still coming
@@ -10063,10 +10158,19 @@ impl Painter {
                 }
             }
         }
+        // Past the budget, a photo out of view isn't needed by tiles around it
+        // once they're drawn, which take several times what's in the view.
+        // Those that reach further stay while the view may move on to where
+        // they do
+        let due = fine.filter(|_| budget > 0 && self.images.bytes() > budget).map(|fine| (fine, self.due_near(fine, seen)));
+        let goes_on = self.moved.elapsed() < GOES_ON;
+        let is_drawn = |at: &Rect| due.as_ref().is_some_and(|(fine, due)| !(goes_on && !skia_safe::Contains::contains(fine, *at)) && !due.iter().any(|area| Rect::intersects2(at, area)));
         // And what Vello drew them with. Out of the fine tiles' reach, the
         // nearest of the levels between it keeps at rest draw them, which
         // would have them bigger again at once if they were made smaller
-        let coarse_px = level_below(px);
+        // Past the budget at rest, only those of them still to be drawn need
+        // theirs, which `levels_draw` has
+        let coarse_px = if due.is_some() && self.moved.elapsed() >= PAN_STILL { 0.0 } else { level_below(px) };
         for (unit, (drawn_px, uses)) in &self.vello_uses {
             if !near_units.contains_key(unit) {
                 continue;
@@ -10074,7 +10178,7 @@ impl Painter {
             for (key, width, at) in uses {
                 // Each image where it is, as a frame of many is one unit
                 let shown = seen.is_none_or(|seen| Rect::intersects2(at, &seen));
-                let close = shown || fine.is_none_or(|fine| Rect::intersects2(at, &fine));
+                let close = shown || fine.is_none_or(|fine| Rect::intersects2(at, &fine)) && !is_drawn(at);
                 // At this zoom, whichever level last drew it
                 let entry = need.entry(key.clone()).or_insert(0.0);
                 *entry = entry.max(width * (px / drawn_px.max(1e-6)) as f64);
@@ -10174,7 +10278,7 @@ impl Painter {
         self.grown.retain(|_, at| at.elapsed() < NEEDED_FOR);
         self.shrunk.retain(|_, at| at.elapsed() < NEEDED_FOR);
         let zoom = self.zoom.0.to_bits();
-        self.floors.retain(|_, at| *at == zoom);
+        self.floors.retain(|_, (at, _)| *at == zoom);
         let lately = std::mem::take(&mut self.needed);
         let mut no_longer: Vec<String> = Vec::new();
         let needed = |key: &str| lately.get(key).map_or(0.0, |(width, _)| *width);
@@ -10287,7 +10391,7 @@ impl Painter {
             let asked = (width as f64 * super::vello::ASKED).max(need.get(key.as_str()).copied().unwrap_or(0.0)).max(needed(&key));
             let kept = img.image.width().max(img.image.height()) as f64;
             let fits = fitted(img.original, asked) as f64;
-            if kept > fits * 2.0 && self.asked.get(&key) != Some(&asked) && !self.floors.contains_key(&key) {
+            if kept > fits * 2.0 && self.asked.get(&key) != Some(&asked) && !self.is_floored(&key) {
                 total = total.saturating_sub((img.bytes() as f64 * (1.0 - (fits / kept).powi(2))) as usize);
                 halve.push((key, asked, false));
             }
@@ -10298,7 +10402,7 @@ impl Painter {
             let mut smaller: Vec<(usize, &String, f64)> = self
                 .images
                 .iter()
-                .filter(|(key, _)| !key.starts_with(EFFECT) && !in_view.contains(key.as_str()) && !fine_use.contains(key.as_str()) && !self.floors.contains_key(*key) && !going.contains(*key))
+                .filter(|(key, _)| !key.starts_with(EFFECT) && !in_view.contains(key.as_str()) && !fine_use.contains(key.as_str()) && !self.is_floored(*key) && !going.contains(*key))
                 .filter_map(|(key, img)| {
                     let width = coarse_need.get(key.as_str()).map(|(width, _)| *width).filter(|width| *width > 0.0)?.max(needed(key));
                     let kept = img.image.width().max(img.image.height()) as f64;
@@ -10322,7 +10426,7 @@ impl Painter {
             let mut smaller: Vec<(usize, &String, f64)> = self
                 .images
                 .iter()
-                .filter(|(key, _)| !key.starts_with(EFFECT) && !self.floors.contains_key(*key) && !going.contains(*key))
+                .filter(|(key, _)| !key.starts_with(EFFECT) && !self.is_floored(*key) && !going.contains(*key))
                 .filter_map(|(key, img)| {
                     let width = need.get(key.as_str()).filter(|width| **width > 0.0)?.max(needed(key));
                     let kept = img.image.width().max(img.image.height()) as f64;
@@ -10342,8 +10446,8 @@ impl Painter {
         // Past it still, those kept bigger than the view needs now, for the
         // view as it was moments ago, are had at what it needs now: first
         // those out of it, the biggest first, at what tiles around it or
-        // coarse tiles draw them at, then those in it kept at least twice as
-        // big as it shows them, as zooming out. Kept as big as each was
+        // coarse tiles draw them at, then those in it kept bigger than draws
+        // any differently, as zooming out. Kept as big as each was
         // needed lately, zooming in and out over many images kept each as
         // big as it showed close up, many times what any one view needs. Not
         // while zooming, as those made smaller as the view zooms out are had
@@ -10353,29 +10457,34 @@ impl Painter {
             let mut smaller: Vec<(bool, usize, &String, f64)> = self
                 .images
                 .iter()
-                .filter(|(key, img)| !key.starts_with(EFFECT) && !img.stale && !self.floors.contains_key(*key) && !going.contains(*key) && !yet_to_run_on.contains(*key))
+                .filter(|(key, img)| !key.starts_with(EFFECT) && !img.stale && !self.is_floored(*key) && !going.contains(*key) && !yet_to_run_on.contains(*key))
                 .filter_map(|(key, img)| {
                     let shown = in_view_now.contains(key.as_str());
                     let width = if shown || fine_use.contains(key.as_str()) { need_now.get(key.as_str()).copied() } else { coarse_need.get(key.as_str()).map(|(width, _)| *width) };
-                    let width = width.unwrap_or(0.0);
+                    let width = width.unwrap_or(0.0) * if shown { DRAWS_SAME } else { 1.0 };
                     let kept = img.image.width().max(img.image.height()) as f64;
                     let fits = fitted(img.original, width) as f64;
-                    (if shown || width == 0.0 { kept > fits * 2.0 } else { kept > fits }).then(|| (shown, (img.bytes() as f64 * (1.0 - (fits / kept).powi(2))) as usize, key, width))
+                    (if width == 0.0 { kept > fits * 2.0 } else { kept > fits }).then(|| (shown, (img.bytes() as f64 * (1.0 - (fits / kept).powi(2))) as usize, key, width))
                 })
                 .collect();
             smaller.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-            let mut now = Vec::new();
-            for (_, saving, key, width) in smaller {
+            let (mut now, mut unseen) = (Vec::new(), Vec::new());
+            for (shown, saving, key, width) in smaller {
                 if total <= budget * 3 / 4 {
                     break;
                 }
                 total = total.saturating_sub(saving);
+                if !shown {
+                    unseen.push(key.clone());
+                }
                 // On its way as small already
                 if self.asked.get(key) != Some(&width) {
                     now.push((key, width));
                 }
             }
             trace(|| format!("images past the budget: {} made as small as the view needs now", now.len()));
+            // Back for a tile out of view is no reason to keep more of them
+            self.unseen_gone.extend(unseen);
             let keys: crate::native_renderer::fast::HashSet<&String> = now.iter().map(|(key, _)| *key).collect();
             halve.retain(|(key, _, forced)| *forced || !keys.contains(key));
             halve.extend(now.into_iter().map(|(key, width)| (key.clone(), width, true)));
@@ -10493,7 +10602,7 @@ impl Painter {
             let img = &self.images[key];
             let shown = width > 0.0;
             let width = if shown {
-                if self.floors.contains_key(key) || awaited.contains(key) {
+                if self.is_floored(key) || awaited.contains(key) {
                     continue;
                 }
                 width
@@ -10620,6 +10729,7 @@ impl Painter {
         self.failed.retain(|key, _| !gone(key));
         self.waiting_areas.retain(|key, _| !gone(key));
         self.image_units.retain(|key, _| !gone(key));
+        self.drew_bigger.retain(|key, _| !gone(key));
         self.effect_nodes.retain(|key, _| !gone(key));
         self.effect_last.retain(|key, _| !gone(key));
         // Those had already come, or there'd be runs left to skip
@@ -10686,6 +10796,7 @@ impl Painter {
         let total = total - bytes + small.bytes();
         self.images.insert(key.to_string(), small);
         self.lessened.insert(key.to_string());
+        self.note_drew(key, w.max(h));
         self.note_resized(key);
         total
     }
@@ -10849,7 +10960,7 @@ impl Painter {
                 recorded += 1;
                 continue;
             };
-            if self.floors.contains_key(&key) || (!forced && self.grown.get(&key).is_some_and(|at| at.elapsed() < NEEDED_FOR)) {
+            if self.is_floored(&key) || (!forced && self.grown.get(&key).is_some_and(|at| at.elapsed() < NEEDED_FOR)) {
                 continue;
             }
             let Some(img) = self.images.get(&key) else { continue };
@@ -10918,7 +11029,7 @@ impl Painter {
         let mut from: Vec<Image> = Vec::new();
         let mut sheet = None;
         for (width, keys) in shared.into_values() {
-            if width <= 0.0 || keys.iter().any(|key| self.floors.contains_key(key)) {
+            if width <= 0.0 || keys.iter().any(|key| self.is_floored(key)) {
                 continue;
             }
             if started.elapsed() >= MAKE_SMALLER_A_PASS {
@@ -10991,6 +11102,7 @@ impl Painter {
                 self.images.change(key, |img| (img.image, img.cell) = (small.image.clone(), small.cell.clone()));
                 self.asked.remove(key);
                 self.lessened.insert(key.clone());
+                self.note_drew(key, kept as i32);
                 resized.push(key.clone());
             }
         }
@@ -11412,6 +11524,21 @@ impl Painter {
             self.soften_whole(&photos);
         }
         self.dirty = true;
+    }
+
+    /// Image `key`, `side` pixels on its longer side, is about to be made
+    /// smaller, see `drew_bigger`
+    fn note_drew(&mut self, key: &str, side: i32) {
+        let Some(units) = self.image_units.get_mut(key) else { return };
+        let drew: HashMap<usize, (f32, f32)> = units.iter_mut().filter(|(_, span)| **span != DREW_WHOLE).map(|(unit, span)| (*unit, std::mem::replace(span, DREW_WHOLE))).collect();
+        if drew.is_empty() {
+            return;
+        }
+        let before = noted(&mut self.drew_bigger, key, Vec::new);
+        match before.iter_mut().find(|(had, _)| *had == side) {
+            Some((_, units)) => widen(units, &drew),
+            None => before.push((side, drew)),
+        }
     }
 
     /// Image `key` was swapped for another size, which tiles that drew it stay
