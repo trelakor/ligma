@@ -344,8 +344,8 @@ fn photos_shown_stay_as_others_come() {
             wrong.push(format!("{name}: {} photos shown went again, in {} frames", back.iter().sum::<usize>(), back.len()));
         }
         // A few come between two frames where drawing takes long, and most
-        // where the processor draws
-        if shown_with.len() < if super::software() { 2 } else { 8 } {
+        // where the processor draws, which may show no more than a few frames
+        if shown_with.len() < if super::software() { if frames < 6 { 1 } else { 2 } } else { 8 } {
             wrong.push(format!("{name}: they came all at once, as {shown_with:?}"));
         }
         let shown = stage.still();

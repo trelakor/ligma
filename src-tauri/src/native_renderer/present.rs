@@ -819,13 +819,31 @@ fn cover_over(layers: &[Layer], behind: usize, content: Option<Rect>, view: &Vie
     // others, but at rest between pixels, with all of the view drawn from
     // there, which a tile would be moved to
     let rests = (px_x, px_y) != (0.0, 0.0) && ranked.iter().any(|&(_, i)| layers[i].kind == LayerKind::Whole && layers[i].px == drawn && at_phase(&layers[i]) && skia_safe::Contains::contains(&outer(&place(&layers[i]).0), shown));
-    let mut sharp: Vec<usize> = (0..ranked.len()).filter(|&at| ranked[at].1 < behind && layers[ranked[at].1].px == drawn && layers[ranked[at].1].photos.is_some() && matches!(layers[ranked[at].1].kind, LayerKind::Tile | LayerKind::Whole | LayerKind::Draft)).collect();
-    let photos = |at: usize| layers[ranked[at].1].photos;
-    if !rests && sharp.iter().any(|&at| photos(at) != photos(sharp[0])) {
-        sharp.sort_by(|&a, &b| photos(b).cmp(&photos(a)).then(ranked[a].0.total_cmp(&ranked[b].0)));
+    // How many each has, of those to be told apart by it
+    let had: Vec<Option<u64>> = ranked.iter().map(|&(_, i)| layers[i].photos.filter(|_| i < behind && matches!(layers[i].kind, LayerKind::Tile | LayerKind::Whole | LayerKind::Draft))).collect();
+    let with_photos = |at: &usize| had[*at].is_some();
+    let photos = |at: usize| had[at];
+    let of_view: Vec<usize> = (0..ranked.len()).filter(with_photos).filter(|&at| layers[ranked[at].1].px == drawn && (!rests || layers[ranked[at].1].kind == LayerKind::Whole && at_phase(&layers[ranked[at].1]))).collect();
+    // Nor do they go as the view zooms out: what was drawn closer up, a bit
+    // finer than the view, is shown till what's drawn at it has as many
+    let fewest = of_view.iter().map(|&at| photos(at)).min();
+    let mut sharp = of_view.clone();
+    sharp.extend((0..ranked.len()).filter(with_photos).filter(|&at| layers[ranked[at].1].px > drawn && layers[ranked[at].1].px <= drawn * 2.0 && fewest.is_some_and(|fewest| photos(at) > fewest)));
+    if sharp.iter().any(|&at| photos(at) != photos(sharp[0])) {
         let first = sharp.iter().map(|&at| ranked[at].0).fold(f32::MAX, f32::min);
+        sharp.sort_by(|&a, &b| photos(b).cmp(&photos(a)).then(ranked[a].0.total_cmp(&ranked[b].0)));
         sharp.into_iter().enumerate().for_each(|(nth, at)| ranked[at].0 = first + nth as f32 * 1e-4);
     }
+    // Nor one drawn at another zoom over those with more: a tile with photos
+    // it showed is a draft as the next comes, which otherwise goes behind
+    // the whole view as it was before the zoom changed
+    let most = of_view.iter().map(|&at| photos(at)).max();
+    let others: Vec<(usize, f32)> = (0..ranked.len())
+        .filter(with_photos)
+        .filter(|&at| layers[ranked[at].1].px != drawn && most.is_some_and(|most| photos(at) < most))
+        .filter_map(|at| Some((at, of_view.iter().filter(|&&sharp| photos(sharp) > photos(at)).map(|&sharp| ranked[sharp].0).reduce(f32::max)?)))
+        .collect();
+    others.into_iter().for_each(|(at, after)| ranked[at].0 = ranked[at].0.max(after + 1e-5));
     // Of those ranked the same, the one drawn last first: a tile out of date
     // since before the whole view was drawn would show it as it was before
     // whatever came since, an image that came showing and going again
@@ -2398,5 +2416,27 @@ mod tests {
         // Where it has all that's in view, it's the last frame's alone
         let inside = extended(&before, &latest, &view(10.0, 1.25), size);
         assert!(Arc::ptr_eq(&inside.0, &before) && inside.2.is_none());
+    }
+
+    /// Zoomed out, photos in what was drawn closer up show till what's drawn
+    /// at the view's zoom has as many, wherever between pixels it is
+    #[test]
+    fn photos_stay_zoomed_out_of() {
+        let device = Device::open().unwrap();
+        let layer = |px: f32, x: f64, drawn: u64, photos: u64| Layer { tex: Tex::new(&device.device, 1000, 900).unwrap(), x: x.floor() as i32, y: x.floor() as i32, phase: (x.fract() as f32, x.fract() as f32), px, counts: Default::default(), kind: LayerKind::Whole, drawn, dirt: Vec::new(), edits: None, photos: Some(photos) };
+        for x in [0.0, 0.25] {
+            let first = |zoom: f32, before: u64, now: u64| cover(&[layer(1.0, x, 2, now), layer(zoom, x * zoom as f64, 1, before)], None, &view(x, 1.0), (400, 300)).0[0].layer;
+            assert_eq!(first(1.5, 5, 3), 1, "at {x}");
+            assert_eq!(first(1.5, 5, 5), 0, "at {x}");
+            assert_eq!(first(1.5, 3, u64::MAX), 0, "at {x}");
+            // Not the blurrier, nor one much finer
+            assert_eq!(first(0.5, 5, 3), 0, "at {x}");
+            assert_eq!(first(4.0, 5, 3), 0, "at {x}");
+            // A tile a photo came to since, and the view as it was before
+            let tile = Layer { kind: LayerKind::Draft, ..layer(1.0, 0.0, 2, 5) };
+            for (zoom, before) in [(1.5, 3), (0.8, 3)] {
+                assert_eq!(cover(&[tile.clone(), layer(zoom, x * zoom as f64, 1, before)], None, &view(x, 1.0), (400, 300)).0[0].layer, 0, "at {x} from {zoom}");
+            }
+        }
     }
 }

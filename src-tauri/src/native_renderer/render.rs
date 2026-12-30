@@ -1640,6 +1640,12 @@ struct Whole {
 }
 
 impl Whole {
+    /// As `Layer::photos`. One that came along with others come sharper is in
+    /// `blurry`, not `soft`
+    fn photos(&self) -> u64 {
+        if self.soft.is_empty() && self.blurry.is_empty() { u64::MAX } else { self.came }
+    }
+
     /// It's of `at`, and has all of a view `width` by `height` in it, as a
     /// window's made bigger with its corner and zoom as they were
     fn covers(&self, at: (i32, i32, u32), width: i32, height: i32) -> bool {
@@ -8398,7 +8404,7 @@ impl Painter {
         // it's drawn again
         let whole_area = self.whole.as_ref().map(|whole| {
             let layer = &whole.layer;
-            (Rect::from_xywh(layer.x as f32 / layer.px, layer.y as f32 / layer.px, layer.tex.width as f32 / layer.px, layer.tex.height as f32 / layer.px), layer.drawn, layer.px, whole.rough, if whole.soft.is_empty() { u64::MAX } else { whole.came })
+            (Rect::from_xywh(layer.x as f32 / layer.px, layer.y as f32 / layer.px, layer.tex.width as f32 / layer.px, layer.tex.height as f32 / layer.px), layer.drawn, layer.px, whole.rough, whole.photos())
         });
         let older = |key: &TileKey, tile: &Tile| whole_area.is_some_and(|(area, drawn, ..)| tile.drawn < drawn && Rect::intersects2(&area, &key.area()));
         // One drawn before it at its zoom and wholly inside it is no newer
@@ -8445,7 +8451,7 @@ impl Painter {
                 false => stale.then(|| Layer { kind: LayerKind::Stale, ..whole.layer.clone() })?,
             };
             let texture = skia_safe::IRect::from_wh(layer.tex.width, layer.tex.height);
-            layer.photos = Some(if whole.soft.is_empty() { u64::MAX } else { whole.came });
+            layer.photos = Some(whole.photos());
             if whole.stale {
                 layer.dirt = vec![texture];
             } else {
@@ -8481,7 +8487,7 @@ impl Painter {
             layer.dirt.iter().for_each(|dirt| [dirt.left, dirt.top, dirt.right, dirt.bottom].hash(&mut hasher));
         }
         if let Some(whole) = &self.whole {
-            (whole.serial, whole.stale, whole.rough, whole.came, whole.soft.is_empty()).hash(&mut hasher);
+            (whole.serial, whole.stale, whole.rough, whole.photos()).hash(&mut hasher);
             whole.patch.iter().for_each(|area| rect(area).hash(&mut hasher));
         }
         let made_of = hasher.finish();
