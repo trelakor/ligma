@@ -2077,6 +2077,11 @@ const NEEDED_FOR: Duration = Duration::from_secs(10);
 /// again takes about 50 ms, a smaller copy shown meanwhile, and close up a
 /// few of those gone by took more than all that's in view
 const UNSEEN_FOR: Duration = Duration::from_secs(5);
+
+/// How long it is at most between looks for those, however long a look takes.
+/// One that took a slow computer a third of a second had none be let go of for
+/// the next minute
+const UNSEEN_LOOK_MOST: Duration = Duration::from_secs(2);
 const UNSEEN_LOOK: Duration = Duration::from_secs(1);
 /// About how big those out of view are kept, for that copy to be a fair one
 const UNSEEN_KEPT: f64 = 200.0;
@@ -3973,7 +3978,7 @@ impl Painter {
                 self.sleep();
             }
             // Nor while it goes on moving are those kept that it's left behind
-            if self.left_behind.1.elapsed() > UNSEEN_LOOK.max(self.left_behind_took * 200) && !self.smaller_left() && (!self.fitted_still || !self.left_behind.0.is_empty()) {
+            if self.left_behind.1.elapsed() > UNSEEN_LOOK.max((self.left_behind_took * 200).min(UNSEEN_LOOK_MOST)) && !self.smaller_left() && (!self.fitted_still || !self.left_behind.0.is_empty()) {
                 self.lessen_unseen();
             }
             // Images far bigger than the view shows them go once it's been
