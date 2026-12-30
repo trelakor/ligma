@@ -2660,7 +2660,9 @@ fn halved_share_memory() {
     super::super::super::committed::trim();
     let took = gpu.used().saturating_sub(before) >> 10;
     println!("memory::halved_share_memory: 400 images of 4 KiB take {took} KiB");
-    assert!(took < 400 * 24, "400 images of 4 KiB take {took} KiB");
+    // It reserves memory in bigger steps without a GPU
+    let each = if super::software() { 32 } else { 24 };
+    assert!(took < 400 * each, "400 images of 4 KiB take {took} KiB");
     // Each is the one it's from, an eighth as big
     let last = kept.pop().unwrap().make_raster_image(&mut gpu.context, None).unwrap();
     assert_eq!((last.width(), last.height()), (32, 32));
@@ -2741,17 +2743,22 @@ fn vello_lets_go_moving() {
 /// Memory this process has that the GPU uses, its own and the processor's,
 /// as D3D12 counts it, with what the driver keeps for itself
 pub(super) fn gpu_used() -> u64 {
+    gpu_used_of().iter().sum()
+}
+
+/// `gpu_used`'s own memory, and the processor's
+pub(super) fn gpu_used_of() -> [u64; 2] {
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.unwrap();
-    (0..)
-        .map_while(|at| unsafe { factory.EnumAdapters1(at) }.ok())
-        .filter_map(|adapter| adapter.cast::<IDXGIAdapter3>().ok())
-        .flat_map(|adapter| [DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL].map(|group| (adapter.clone(), group)))
-        .filter_map(|(adapter, group)| {
+    let adapters: Vec<_> = (0..).map_while(|at| unsafe { factory.EnumAdapters1(at) }.ok()).filter_map(|adapter| adapter.cast::<IDXGIAdapter3>().ok()).collect();
+    [DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL].map(|group| {
+        let used = |adapter: &IDXGIAdapter3| {
             let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
             unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut info) }.ok()?;
             Some(info.CurrentUsage)
-        })
-        .sum()
+        };
+        // Not all of them added up, as a card can be listed more than once
+        adapters.iter().filter_map(used).max().unwrap_or(0)
+    })
 }
 
 /// Moving goes on for hours without taking more and more of it

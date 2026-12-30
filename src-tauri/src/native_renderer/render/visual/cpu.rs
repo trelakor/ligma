@@ -7,7 +7,8 @@
 //!
 //! `LIGMA_VISUAL_SPANS=1` says which steps took the time too, and
 //! `LIGMA_VISUAL_PROFILE="native-render images"` which functions on those
-//! threads, both of which take some themselves
+//! threads, both of which take some themselves. `LIGMA_NATIVE_CENSUS=1` says
+//! what held the GPU's memory when most was
 
 use crate::native_renderer::fast::HashMap;
 use std::collections::BTreeMap;
@@ -16,9 +17,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use super::super::super::gpu_census;
 use super::super::super::present::SHOWN;
 use super::super::super::span::PASSES;
-use super::memory::{gpu_used, made, ALLOCATED};
+use super::memory::{gpu_used, gpu_used_of, made, ALLOCATED};
 use super::stage::{Stage, Till};
 use super::{check, near, open, view, Look, BARE};
 
@@ -395,7 +397,7 @@ fn taken(what: &str, stage: &mut Stage, lasts: Duration, act: impl FnOnce(&mut S
     let on = |name: &str| std::env::var_os(name).is_some();
     let (spans, only) = (on("LIGMA_VISUAL_SPANS"), std::env::var("LIGMA_VISUAL_PROFILE").ok());
     let rate = a_ms();
-    let (stop, used) = (AtomicBool::new(false), Mutex::new(vec![gpu_used()]));
+    let (stop, used, held) = (AtomicBool::new(false), Mutex::new(vec![gpu_used()]), Mutex::new(String::new()));
     SHOWN.lock().unwrap().replace(Vec::new());
     if spans {
         PASSES.lock().unwrap().replace(Vec::new());
@@ -408,7 +410,13 @@ fn taken(what: &str, stage: &mut Stage, lasts: Duration, act: impl FnOnce(&mut S
         let _ = std::thread::Builder::new().name("bench".into()).spawn_scoped(scope, || {
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(50));
-                used.lock().unwrap().push(gpu_used());
+                let now = gpu_used();
+                let most = used.lock().unwrap().iter().all(|used| *used < now);
+                used.lock().unwrap().push(now);
+                if most && gpu_census::on() {
+                    let [own, shared] = gpu_used_of().map(|bytes| bytes >> 20);
+                    *held.lock().unwrap() = format!("{own} MB of the GPU's own and {shared} MB of the processor's, of it {}", gpu_census::report());
+                }
             }
         });
         act(stage, began);
@@ -441,6 +449,7 @@ fn taken(what: &str, stage: &mut Stage, lasts: Duration, act: impl FnOnce(&mut S
     let first = used[0];
     used.sort_unstable();
     println!("{what}: {total:.0} ms of the processor in {took:.1} s, {:.1} a second, {} frames, {:.3} a frame, {} MB of the GPU at most, {} mostly, {first} at first (the bench's own {:.0})", total / took, shown.len(), total / shown.len().max(1) as f64, used[used.len() - 1], used[used.len() / 2], ms(own));
+    print!("{}", held.into_inner().unwrap());
     let mut by: Vec<_> = by.into_iter().map(|(name, took)| (ms(took), name)).filter(|(took, _)| *took >= 0.5).collect();
     by.sort_by(|a, b| b.0.total_cmp(&a.0));
     println!("  {}", by.iter().take(14).map(|(took, name)| format!("{} {:.1}", if name.is_empty() { "unnamed" } else { name }, took)).collect::<Vec<_>>().join(", "));
