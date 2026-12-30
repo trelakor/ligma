@@ -1196,6 +1196,55 @@ struct Composed {
     at: Option<(i32, i32)>,
 }
 
+/// Presents in a row that show frames go to the screen another way
+const LINE_SURE: u32 = 8;
+
+/// How many frames may wait to be shown. One, so each is of the view as it is
+/// when it's drawn, but while Windows shows them without composing them with
+/// the rest of the screen: each is then on its way for two refreshes, and
+/// with one at a time only every other refresh had a new one. It tells when
+/// frames were shown only while it composes them
+#[derive(Default)]
+struct Line {
+    two: bool,
+    /// Presents in a row it's been the other way for, and how many of them
+    /// waited for room
+    other: u32,
+    waited: u32,
+    changed: bool,
+}
+
+impl Line {
+    fn most(&self) -> u32 {
+        if self.two { 2 } else { 1 }
+    }
+
+    /// One's on screen besides
+    fn buffers(&self) -> u32 {
+        self.most() + 1
+    }
+
+    /// A frame was presented, `told` when one was shown, having `waited` for
+    /// room or not
+    fn presented(&mut self, told: bool, waited: bool) {
+        if told != self.two {
+            (self.other, self.waited) = (0, 0);
+            return;
+        }
+        self.other += 1;
+        self.waited += u32::from(waited);
+        if self.other < LINE_SURE {
+            return;
+        }
+        // With room each time, there's nothing to gain
+        if self.two || self.waited * 2 >= LINE_SURE {
+            self.two = !self.two;
+            self.changed = true;
+        }
+        (self.other, self.waited) = (0, 0);
+    }
+}
+
 pub struct Screen {
     context: DirectContext,
     layer: Composed,
@@ -1203,6 +1252,9 @@ pub struct Screen {
     /// Signaled when the swap chain takes another frame, so each frame is
     /// drawn as late as it can be, with the view as it is then
     waitable: HANDLE,
+    line: Line,
+    /// Whether the last frame waited for that
+    waited: bool,
     buffers: Vec<(Surface, BackendRenderTarget)>,
     size: (u32, u32),
     /// The render thread's textures as this context's images
@@ -1359,6 +1411,8 @@ impl Screen {
             layer,
             swap_chain,
             waitable,
+            line: Line::default(),
+            waited: false,
             buffers: Vec::new(),
             size: (width.max(1), height.max(1)),
             images: crate::native_renderer::fast::HashMap::default(),
@@ -1427,7 +1481,7 @@ impl Screen {
     fn wrap_buffers(&mut self) -> Result<(), String> {
         let (width, height) = self.size;
         self.buffers.clear();
-        for i in 0..2 {
+        for i in 0..self.line.buffers() {
             let resource = unsafe { self.swap_chain.GetBuffer(i) }.map_err(|error| format!("buffer: {error}"))?;
             let target = gpu::backend_render_targets::make_d3d(
                 (width as i32, height as i32),
@@ -1459,6 +1513,27 @@ impl Screen {
         }
     }
 
+    /// Lets as many frames wait in line as `Line` has it from now on
+    fn line_up(&mut self) {
+        self.line.changed = false;
+        let most = self.line.most();
+        super::render::trace(|| format!("present: up to {most} frames in line from now on"));
+        if let Ok(chain) = self.swap_chain.cast::<IDXGISwapChain2>() {
+            // One more makes room at once, one less takes none back
+            if unsafe { chain.SetMaximumFrameLatency(most) }.is_ok() && most == 1 {
+                unsafe { WaitForSingleObjectEx(self.waitable, 250, true) };
+            }
+        }
+        // Those to spare stay till it's next resized
+        if self.buffers.len() < self.line.buffers() as usize {
+            if let Err(error) = self.resize(self.size) {
+                log::warn!("native renderer: {error}");
+                self.lost |= removed(&self.queue);
+                self.size = (0, 0);
+            }
+        }
+    }
+
     fn resize(&mut self, (width, height): (u32, u32)) -> Result<(), String> {
         self.buffers.clear();
         self.wait_done();
@@ -1466,7 +1541,7 @@ impl Screen {
         self.context.free_gpu_resources();
         self.size = (width.max(1), height.max(1));
         unsafe {
-            self.swap_chain.ResizeBuffers(0, self.size.0, self.size.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0))
+            self.swap_chain.ResizeBuffers(self.line.buffers(), self.size.0, self.size.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0))
         }
         .map_err(|error| format!("resize: {error}"))?;
         self.wrap_buffers()
@@ -1558,10 +1633,16 @@ impl Screen {
                 let waiting = Instant::now();
                 unsafe { WaitForSingleObjectEx(self.waitable, 250, true) };
                 let waited = waiting.elapsed();
+                self.waited = waited > Duration::from_millis(1);
                 if waited > Duration::from_millis(20) {
                     super::render::trace(|| format!("present waited {:.1}ms for room in the swap chain", waited.as_secs_f64() * 1000.0));
                 }
                 room = true;
+            }
+            if self.line.changed {
+                self.line_up();
+                shown = None;
+                look = None;
             }
             if let Some(tab) = hub.closed.lock().unwrap().take() {
                 let of = |snapshot: &Arc<Snapshot>| snapshot.tab.as_ref() == Some(&tab);
@@ -2075,8 +2156,11 @@ impl Screen {
             super::span::begin();
         }
         let presented = super::render::since_epoch_ms();
+        let mut counted = windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS::default();
+        let told = unsafe { self.swap_chain.GetFrameStatistics(&mut counted) }.is_ok();
+        self.line.presented(told, self.waited);
         if super::render::tracing() {
-            self.trace_on_screen(seq, presented);
+            self.trace_on_screen(seq, presented, told.then_some(&counted));
         }
         // Textures of snapshots before, let go of
         self.let_go_of_images(snapshot);
@@ -2139,15 +2223,11 @@ impl Screen {
     /// chain counts them, to tell a frame shown a refresh late from one on
     /// time. Only the latest is known each time, which is each one while
     /// they're a refresh or more apart
-    fn trace_on_screen(&mut self, seq: u64, presented: f64) {
-        use windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS;
+    fn trace_on_screen(&mut self, seq: u64, presented: f64, stats: Option<&windows::Win32::Graphics::Dxgi::DXGI_FRAME_STATISTICS>) {
         use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
         let Ok(count) = (unsafe { self.swap_chain.GetLastPresentCount() }) else { return };
         self.on_screen.push_back((count, seq, presented));
-        let mut stats = DXGI_FRAME_STATISTICS::default();
-        if unsafe { self.swap_chain.GetFrameStatistics(&mut stats) }.is_err() {
-            return;
-        }
+        let Some(stats) = stats else { return };
         let (mut now, mut frequency) = (0i64, 0i64);
         let _ = unsafe { (QueryPerformanceCounter(&mut now), QueryPerformanceFrequency(&mut frequency)) };
         let shown = super::render::since_epoch_ms() - (now - stats.SyncQPCTime) as f64 * 1000.0 / frequency.max(1) as f64;
@@ -2308,6 +2388,26 @@ half4 main(half4 src, half4 dst) {
 
 #[cfg(test)]
 mod tests {
+    /// Frames Windows doesn't compose are two in line, and one again once it
+    /// does, but not for a few it says nothing of
+    #[test]
+    fn two_in_line_while_not_composed() {
+        let mut line = super::Line::default();
+        let mut present = |times: u32, told: bool, waited: bool| {
+            (0..times).for_each(|_| line.presented(told, waited));
+            (line.most(), line.buffers(), std::mem::take(&mut line.changed))
+        };
+        assert_eq!(present(100, true, true), (1, 2, false));
+        assert_eq!(present(5, false, true), (1, 2, false));
+        assert_eq!(present(1, true, true), (1, 2, false));
+        assert_eq!(present(100, false, false), (1, 2, false), "there's room already");
+        assert_eq!(present(16, false, true), (2, 3, true));
+        assert_eq!(present(100, false, true), (2, 3, false));
+        assert_eq!(present(5, true, false), (2, 3, false));
+        assert_eq!(present(1, false, false), (2, 3, false));
+        assert_eq!(present(8, true, false), (1, 2, true));
+    }
+
     use super::*;
 
     /// Each line of the pixel grid is a pixel wide from wherever the view is,
