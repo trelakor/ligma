@@ -136,8 +136,10 @@ fn edits_out_of_view_are_drawn_together() {
     stage.still();
     let all = count() - before;
     println!("{test}: {one} tiles for one, {during} during {EDITS}, {all} in all");
-    // Some may be drawn again as images come sharper
-    if one == 0 || during > EDITS / 2 || all > EDITS {
+    // Some may be drawn again as images come sharper, all of them where the
+    // processor draws, but not two for each edit
+    let most = if super::software() { EDITS * 3 / 2 } else { EDITS };
+    if one == 0 || during > EDITS / 2 || all > most {
         fail(test, &[], &format!("{one} tiles for one edit out of view, {during} while {EDITS} came and {all} for all of them"));
     }
     let far = look.zoomed(0.25);
