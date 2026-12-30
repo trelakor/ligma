@@ -139,6 +139,26 @@ fn images_come_late(scene: &str) {
     });
 }
 
+/// Images that come zoomed out from what was drawn without them, wherever
+/// each is seen, are in that too once it's zoomed back to
+fn images_come_zoomed_out(scene: &str) {
+    let look = super::scenes::first(scene);
+    let name = format!("scenes/{scene}");
+    let fresh = open(&name, true, |open| open.fresh(look));
+    super::close();
+    open(&name, true, |open| {
+        open.stage.images.hold(true);
+        let stage = open.start(look);
+        stage.still();
+        stage.look(look.zoomed(look.scale * 0.6));
+        stage.still();
+        stage.images.hold(false);
+        stage.still();
+        stage.look(look);
+        check(&format!("settings::images_come_zoomed_out::{scene}"), &stage.still(), "drawn with them", &fresh, &super::near(scene));
+    });
+}
+
 /// Zoomed in on, with only the small copies of its images there were for it
 /// far out till it's all drawn, then as sharp as drawn there from nothing,
 /// `off` of a pixel off the pixels
@@ -174,6 +194,33 @@ mod images_sharpen {
     #[test]
     fn interface_between_pixels() {
         super::images_sharpen("interface", 0.4);
+    }
+}
+
+mod images_come_zoomed_out {
+    #[test]
+    fn images() {
+        super::images_come_zoomed_out("images");
+    }
+    #[test]
+    fn masks() {
+        super::images_come_zoomed_out("masks");
+    }
+    #[test]
+    fn interface() {
+        super::images_come_zoomed_out("interface");
+    }
+    #[test]
+    fn pictures() {
+        super::images_come_zoomed_out("pictures");
+    }
+    #[test]
+    fn cut() {
+        super::images_come_zoomed_out("cut");
+    }
+    #[test]
+    fn silhouettes() {
+        super::images_come_zoomed_out("silhouettes");
     }
 }
 

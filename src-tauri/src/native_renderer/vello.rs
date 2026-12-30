@@ -1681,6 +1681,8 @@ pub struct Asked {
     /// Where images are drawn, in units, for those nearest the middle of
     /// the view to be had first, and those out of it to be let go
     pub places: Vec<(Name, Rect)>,
+    /// Those yet to come that Skia draws, which doesn't say where
+    pub anywhere: Vec<Name>,
 }
 
 /// A unit encoded once for every zoom from `2^level` up to twice that,
@@ -5105,14 +5107,13 @@ impl<'a> Encoder<'a> {
         let shows = if self.retained { self.shows } else { 1.0 };
         let node_scale = self.m.scale_x().hypot(self.m.skew_y()) * shows;
         let place = tree::image_place(paint, w, h);
+        // Each place it's seen, as a tile that shows any of them lacks it
+        self.place_asked(&key, place);
         let Some(img) = self.images.get(&*key) else {
             let asks = (tree::image_width(paint, w, h) * node_scale * ASKED as f32) as f64;
             match self.asked.missing.iter_mut().find(|(missing, _)| *missing == key) {
                 Some((_, wide)) => *wide = wide.max(asks),
-                None => {
-                    self.place_asked(&key, place);
-                    self.asked.missing.push((key, asks));
-                }
+                None => self.asked.missing.push((key, asks)),
             }
             return Picture::Nothing;
         };
@@ -5120,7 +5121,6 @@ impl<'a> Encoder<'a> {
         let (iw, ih) = (img.original.0 as f32, img.original.1 as f32);
         let shown = draw::image_scale(&to_node) * node_scale * iw;
         let kept = img.image.width() as f32;
-        self.place_asked(&key, place);
         let casts = self.cast.is_some() && !img.opaque;
         let asks = (shown * ASKED as f32).max(if casts { casting(img.original, shown as f64) as f32 } else { 0.0 });
         self.asked.used.push((key.clone(), asks as f64));
@@ -6610,6 +6610,7 @@ impl<'a> Encoder<'a> {
                         }
                     }
                     self.counts += counts;
+                    self.asked.anywhere.extend(asked.missing.iter().chain(&asked.sharper).map(|(key, _)| key.clone()));
                     self.asked.missing.append(&mut asked.missing);
                     self.asked.sharper.append(&mut asked.sharper);
                     // Skia samples between mipmap levels

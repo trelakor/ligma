@@ -6892,6 +6892,7 @@ impl Painter {
                     None => self.ask(std::slice::from_ref(image), Some(at)),
                 }
             }
+            self.lacking.extend(parts().flat_map(|asked| &asked.anywhere).filter(|key| !key.starts_with(EFFECT)).map(|key| (key.to_string(), bounds)));
             for key in images().map(name) {
                 if !key.starts_with(EFFECT) {
                     match placed.get(key) {
