@@ -62,6 +62,13 @@ pub(super) fn find(pack: &[u8], key: u128) -> Option<Vec<u8>> {
     Some(unpacked.get(at..at.checked_add(size)?)?.to_vec())
 }
 
+/// The keys of all in `pack`
+#[cfg(test)]
+pub fn keys(pack: &[u8]) -> Vec<u128> {
+    let count = u32::from_le_bytes(pack[..4].try_into().unwrap()) as usize;
+    pack[4..4 + count * ENTRY].chunks(ENTRY).map(|entry| u128::from_le_bytes(entry[..16].try_into().unwrap())).collect()
+}
+
 /// A pack of `programs` in blocks of at least `block` bytes, the same each time
 #[cfg(test)]
 pub fn pack(programs: &std::collections::BTreeMap<u128, Vec<u8>>, block: usize) -> Vec<u8> {

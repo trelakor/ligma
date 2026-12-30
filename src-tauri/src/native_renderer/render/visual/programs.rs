@@ -185,6 +185,20 @@ fn packs() {
     }
 }
 
+/// Adds those tests met that aren't there. Which Skia puts together also goes
+/// by when photos come and how long all takes, so a slow computer can meet ones
+/// no other has
+#[test]
+#[ignore = "makes what's in the app"]
+fn adds() {
+    let missing = PathBuf::from(std::env::var_os("LIGMA_PROGRAMS_MISSING").expect("where from"));
+    let all = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/src/native_renderer/programs/skia.pack")).unwrap();
+    for key in packed::keys(&all) {
+        std::fs::write(missing.join(format!("{key:032x}")), packed::find(&all, key).unwrap()).unwrap();
+    }
+    pack("skia", missing, 64 << 10);
+}
+
 fn pack(name: &str, from: PathBuf, block: usize) {
     let programs: std::collections::BTreeMap<u128, Vec<u8>> = std::fs::read_dir(from)
         .unwrap()
@@ -249,6 +263,9 @@ fn met() {
                             open.stage.forget();
                         }
                         open.start(to).still();
+                        if !vello {
+                            open.late(to);
+                        }
                     }
                     for from in scenes::around(to).into_iter().filter(|_| vello && IN_PARTS.contains(scene)) {
                         let stage = open.start(from);

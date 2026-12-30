@@ -159,6 +159,28 @@ impl Open {
         self.fresh.insert(key, drawn.clone());
         drawn
     }
+
+    /// Draws what's seen from `look` as a slow computer does: tiles first, as
+    /// it's long since the view came by then, or as soon as the whole view's
+    /// been, with its photos there already and as they come, and those after
+    /// all's drawn without them
+    fn late(&mut self, look: Look) {
+        for (late, forget) in [(1, false), (1, true), (2, true)] {
+            if forget {
+                // At another zoom, for nothing drawn at this one to be used
+                self.start(look.zoomed(look.scale * 3.0)).still();
+                self.stage.forget();
+            }
+            let _late = Set::to(&super::LATE_IN_TEST, late);
+            self.start(look).still();
+        }
+        let _late = Set::to(&super::LATE_IN_TEST, 1);
+        self.stage.forget();
+        self.stage.images.hold(true);
+        self.start(look).rest(stage::Till::Drawn);
+        self.stage.images.hold(false);
+        self.stage.still();
+    }
 }
 
 fn close() {
@@ -247,7 +269,7 @@ fn all_packed<T>(draws: impl FnOnce() -> T) -> T {
     drop(one);
     let missing = std::mem::take(&mut *MISSING.lock().unwrap());
     if software() {
-        assert!(missing.is_empty(), "{} of Skia's programs don't come with the app, which `npm run programs` has them do: {missing:?}", missing.len());
+        assert!(missing.is_empty(), "{} of Skia's programs don't come with the app, which `npm run programs -- --add` now has them do: {missing:?}", missing.len());
     }
     drawn
 }

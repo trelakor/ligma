@@ -1,15 +1,19 @@
 //! Where Skia draws all of it, as it does where Vello can't start, no
 //! further from how Vello does than it's been
 
-use super::{all_packed, data, no_further, open, picture::Picture, scenes, view};
+use super::{all_packed, data, no_further, open, picture::Picture, scenes, software, view};
 
 fn like_vello(scene: &str) {
     let views = scenes::TESTED.iter().find(|(name, _)| *name == scene).unwrap().1;
     all_packed(|| open(&format!("scenes/{scene}"), false, |open| {
-        for at in views {
+        for (nth, at) in views.iter().enumerate() {
             let name = format!("{scene}-{at}");
             let vello = Picture::read(&data().join(format!("approved/{name}.png"))).unwrap_or_else(|| panic!("no picture of {name} is approved yet"));
             no_further(&format!("skia::{scene}::{at}"), "skia", &name, &open.fresh(view(scene, at)), "Vello", &vello);
+            // `npm run programs` draws them all like this
+            if software() && nth == 0 {
+                open.late(view(scene, at));
+            }
         }
     }));
 }

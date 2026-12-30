@@ -1761,6 +1761,10 @@ fn dirt_in(dirt: &[Rect], layer: &Layer) -> Vec<skia_safe::IRect> {
 /// After a change, how long the whole view is kept up with every frame, as
 /// Figma does, rather than tile by tile
 const EDITING: Duration = Duration::from_millis(400);
+/// As where that's over before anything's drawn, on a slow computer, or if 2
+/// once the whole view's been drawn, which makes it 1
+#[cfg(test)]
+static LATE_IN_TEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The slots and bounds of the units `Painter::rebuild_units` last matched
 /// others with, and how many before and after them it left as they were
@@ -2555,7 +2559,7 @@ fn is_removed(error: &windows::core::Error) -> bool {
 }
 
 /// How long the renderer before may take to let go of a GPU that's removed
-const LETS_GO: Duration = Duration::from_secs(20);
+const LETS_GO: Duration = Duration::from_secs(if cfg!(test) { 120 } else { 20 });
 
 impl Device {
     pub fn open() -> Result<Self, String> {
@@ -4337,6 +4341,15 @@ impl Painter {
         // While something's changing, what changed is drawn into the whole
         // view at once, each frame, as Figma draws it, and tiles wait
         let editing = EDITING.saturating_sub(self.since_edit());
+        #[cfg(test)]
+        let editing = match LATE_IN_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => Duration::ZERO,
+            2 if self.whole.is_some() => {
+                LATE_IN_TEST.store(1, std::sync::atomic::Ordering::Relaxed);
+                Duration::ZERO
+            }
+            _ => editing,
+        };
         // While the zoom changes, Figma changes what it shows of some nodes
         // each frame, which isn't an edit to keep up with exactly
         let settle = SETTLE.saturating_sub(self.zoom.1.elapsed());

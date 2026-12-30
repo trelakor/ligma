@@ -357,6 +357,15 @@ pub fn made(what: &str, (key, program): (u128, Vec<u8>), bytes: usize, had: std:
     cpu <= most
 }
 
+/// Leaves program `key` of Skia's for `npm run programs -- --add` to put with
+/// those that come with the app, if it doesn't
+#[cfg(test)]
+fn leave_missing(key: u128, program: &[u8]) {
+    let Some(to) = std::env::var_os("LIGMA_PROGRAMS_MISSING").filter(|_| !program.is_empty() && super::packed::skia(key).is_none()) else { return };
+    let _ = std::fs::create_dir_all(&to);
+    let _ = std::fs::write(std::path::Path::new(&to).join(format!("{key:032x}")), program);
+}
+
 /// Program `key`, compiled since all are counted
 #[cfg(test)]
 pub fn made_before(key: u128) -> Option<Vec<u8>> {
@@ -420,7 +429,15 @@ unsafe fn cached_inner(
     let packed = packed.or_else(|| made_before(key));
     let packed = packed.and_then(|bytes| blob(&bytes));
     let from = packed.is_none() as usize;
-    if let Some(made) = packed.or_else(|| file.as_ref().and_then(|file| blob(&kept(file)?))) {
+    let from_disk = |file: &std::path::PathBuf| {
+        let bytes = kept(file)?;
+        #[cfg(test)]
+        if skias {
+            leave_missing(key, &bytes);
+        }
+        blob(&bytes)
+    };
+    if let Some(made) = packed.or_else(|| file.as_ref().and_then(from_disk)) {
         *code = made;
         if !errors.is_null() {
             *errors = std::ptr::null_mut();
@@ -439,6 +456,9 @@ unsafe fn cached_inner(
     let file = {
         let program = ID3DBlob::from_raw_borrowed(&*code).filter(|_| result.is_ok());
         let program = program.map_or(Vec::new(), |program| std::slice::from_raw_parts(program.GetBufferPointer() as *const u8, program.GetBufferSize()).to_vec());
+        if skias {
+            leave_missing(key, &program);
+        }
         Some(made(if skias { SKIAS } else { "an effect" }, (key, program), text.len(), had, SLOWEST)).filter(|quick| *quick).and(file)
     };
     if skias {

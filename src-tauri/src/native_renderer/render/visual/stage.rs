@@ -833,7 +833,7 @@ impl Stage {
         // The processor takes its time where it draws, and a recording of a
         // big file as long as LIGMA_VISUAL_STUCK says
         let stuck = std::env::var("LIGMA_VISUAL_STUCK").ok().and_then(|seconds| seconds.parse().ok()).unwrap_or_else(|| STUCK.load(Ordering::Relaxed));
-        let longest = Duration::from_secs(stuck * if super::software() { 2 } else { 1 }) * slower();
+        let longest = Duration::from_secs(stuck * if super::software() { 4 } else { 1 }) * slower();
         // There, with nothing new drawn, had or let go of, so one that's only
         // slow gets to the end, and one that draws the same over and over still
         // doesn't, however short that's become since another was stuck

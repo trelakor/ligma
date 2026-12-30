@@ -299,7 +299,9 @@ fn settles(test: &str, stage: &mut Stage, cards: &mut Cards, cases: &[(usize, f6
         had.iter().for_each(|(key, side, ..)| *times.entry((key, *side)).or_default() += 1);
         let most = times.values().copied().max().unwrap_or(0);
         println!("{test}: {name}: {} had, one {most} times as big, and {since} at rest", had.len());
-        if since > 0 || most > 3 {
+        // Each level drawn takes them all, and where the processor draws,
+        // others need the room before a level's done with one
+        if since > 0 || most > if super::software() { 5 } else { 3 } {
             fail(test, &[], &format!("{name}: {since} photos were had at rest, and one {most} times as big before that"));
         }
     }
@@ -740,7 +742,7 @@ fn photos_in_sheets_look_the_same() {
             // Those that came before there were many are put in them at rest.
             // More than a quarter are small as they are, and always kept whole
             let begun = Instant::now();
-            while vello && !none && sheets::held().1 <= 500 && begun.elapsed() < Duration::from_secs(20) {
+            while vello && !none && sheets::held().1 <= 500 && begun.elapsed() < super::within(20) {
                 std::thread::sleep(Duration::from_millis(100));
             }
             let (sheets, images) = sheets::held();
@@ -757,8 +759,11 @@ fn photos_in_sheets_look_the_same() {
             }
             pictures.push(drawn);
         }
+        // Slower, it's back far out while those seen close up are still as big
+        // as that took, of which Skia takes other texels
+        let near = if super::software() && !vello { Allow { most: 48, ..SQUARES } } else { SQUARES };
         for (index, drawn) in pictures[1].iter().enumerate() {
-            check(test, drawn, &format!("in textures of their own, Vello {vello}, look {}", index % 3), &pictures[0][index % 3], &SQUARES);
+            check(test, drawn, &format!("in textures of their own, Vello {vello}, look {}", index % 3), &pictures[0][index % 3], &near);
         }
     }
 }

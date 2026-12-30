@@ -33,6 +33,8 @@
 //   npm run test:renderer -- --no-run         only builds them
 //   npm run programs                          compiles the programs the app has
 //                                             ready anew
+//   npm run programs -- --add                 adds only those --software tests
+//                                             met that weren't there
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -55,6 +57,7 @@ const waits = flag("--waits");
 const steady = flag("--steady");
 const crowd = flag("--crowd");
 const programs = flag("--programs");
+const add = flag("--add");
 const build = !flag("--no-build");
 const onlyBuild = flag("--no-run");
 let jobs = Math.min(6, Math.max(3, Math.floor(os.cpus().length / 4)));
@@ -145,12 +148,19 @@ const env = { ...process.env };
 delete env.LIGMA_VISUAL_ACCEPT;
 delete env.LIGMA_VISUAL_SOFTWARE;
 if (accept) env.LIGMA_VISUAL_ACCEPT = "1";
-if (software) env.LIGMA_VISUAL_SOFTWARE = "1";
+const missing = path.join(out, "missing-programs");
+if (software) Object.assign(env, { LIGMA_VISUAL_SOFTWARE: "1", LIGMA_PROGRAMS_MISSING: missing });
 if (checks) Object.assign(env, { LIGMA_NATIVE_DEV: "1", LIGMA_NATIVE_D3D_DEBUG: process.env.LIGMA_NATIVE_D3D_DEBUG || "1" });
 
 // What's compiled can be another where there's no GPU, so it's both. Of the
 // scenes each process draws a share
 if (programs) {
+  if (add) {
+    if (!fs.existsSync(missing)) fail("no test met any that weren't there");
+    const { status } = spawnSync(exe, [`${PREFIX}programs::adds`, "--exact", "--ignored", "--nocapture"], { env: { ...env, LIGMA_PROGRAMS_MISSING: missing }, stdio: "inherit" });
+    if (status === 0) fs.rmSync(missing, { recursive: true });
+    process.exit(status ?? 1);
+  }
   const left = path.join(out, "programs");
   fs.rmSync(left, { recursive: true, force: true });
   fs.mkdirSync(left, { recursive: true });
