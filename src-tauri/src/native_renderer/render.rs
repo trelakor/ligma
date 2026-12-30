@@ -2871,7 +2871,8 @@ pub struct Painter {
     /// the two would take turns for good while the view's still. One out of
     /// view only once it's been `FLOOR_TIMES`, as each level further out has
     /// it once: kept from the first on, those took several times the view's
-    floors: HashMap<String, (u32, u32)>,
+    /// One that came as big as another zoom took is let go of, once
+    floors: HashMap<String, (u32, u32, bool)>,
     /// Images that couldn't be had, when, and how long till they're
     /// asked for again: a second, then twice as long each time, as one can
     /// fail only till the page is ready
@@ -9037,7 +9038,7 @@ impl Painter {
             self.grown.insert(key.clone(), Instant::now());
             if !for_effect && self.shrunk.get(&key).is_some_and(|at| at.elapsed() < NEEDED_FOR) {
                 let times = if self.vello_in_view.contains_key(&key) { FLOOR_TIMES } else { 1 };
-                self.floors.entry(key.clone()).or_insert((self.zoom.0.to_bits(), 0)).1 += times;
+                self.floors.entry(key.clone()).or_insert((self.zoom.0.to_bits(), 0, false)).1 += times;
             }
         }
         let couldnt = self.failed.remove(&key).is_some();
@@ -9938,7 +9939,10 @@ impl Painter {
     /// past the budget. By what's left to do, not for how long, as drawing
     /// and images can each take any time. Returns whether there are any such
     fn levels_draw(&self, need: &mut HashMap<Name, (f64, bool)>) -> bool {
-        let furthest = self.tiles.keys().map(TileKey::px).fold(f32::INFINITY, f32::min);
+        // Those being drawn for the first time aren't there yet, and are drawn
+        // again with the photos that came meanwhile
+        let drawing = || self.drawn_tiles.iter().flat_map(|drawn| &drawn.tiles).map(|tile| &tile.key);
+        let furthest = self.tiles.keys().chain(drawing()).map(TileKey::px).fold(f32::INFINITY, f32::min);
         if furthest.is_infinite() {
             return false;
         }
@@ -9958,7 +9962,7 @@ impl Painter {
             }
             // Not those yet to be begun, which ask for theirs once they are
             let levels = self.between.iter().chain(self.tiles.keys().filter(|key| key.px() == furthest));
-            areas.extend(levels.filter(|key| self.is_begun(key)).chain(self.begun_near()).map(|key| (key.area(), key.px())));
+            areas.extend(levels.filter(|key| self.is_begun(key)).chain(self.begun_near()).chain(drawing()).map(|key| (key.area(), key.px())));
         }
         let mut unfinished = false;
         need.reserve(self.images.len());
@@ -10002,7 +10006,7 @@ impl Painter {
         let (across, down) = (at(fine.left)..=at(fine.right), at(fine.top)..=at(fine.bottom));
         let around = down.flat_map(|y| across.clone().map(move |x| TileKey { px: px.to_bits(), x, y }));
         let is_due = |key: &TileKey| match self.tiles.get(key) {
-            None => self.unfinished && self.moved.elapsed() < GOES_ON,
+            None => self.unfinished && self.moved.elapsed() < GOES_ON || self.is_drawing(key),
             Some(tile) => tile.stale && self.unfinished || self.is_short(key),
         };
         around.filter(|key| seen.is_some_and(|seen| Rect::intersects2(&key.area(), &seen)) || is_due(key)).map(|key| key.area()).collect()
@@ -10016,7 +10020,7 @@ impl Painter {
 
     /// Whether image `key` stays as big as it is while the zoom does
     fn is_floored(&self, key: &str) -> bool {
-        self.floors.get(key).is_some_and(|(_, times)| *times >= FLOOR_TIMES)
+        self.floors.get(key).is_some_and(|(_, times, _)| *times >= FLOOR_TIMES)
     }
 
     /// Whether Skia's to draw image `key`, which has it out of any sheet. Not
@@ -10286,7 +10290,16 @@ impl Painter {
         self.grown.retain(|_, at| at.elapsed() < NEEDED_FOR);
         self.shrunk.retain(|_, at| at.elapsed() < NEEDED_FOR);
         let zoom = self.zoom.0.to_bits();
-        self.floors.retain(|_, (at, _)| *at == zoom);
+        self.floors.retain(|_, (at, ..)| *at == zoom);
+        // Those on their way as the view zoomed out came as big as was needed
+        // before, bigger than any tile at this zoom has them
+        let above = (level_up(px) / px.max(1e-6)) as f64;
+        for (key, (_, times, let_go)) in self.floors.iter_mut().filter(|(_, (_, times, let_go))| *times >= FLOOR_TIMES && !let_go) {
+            let (Some(img), Some(&width)) = (self.images.get(key), need.get(key.as_str()).filter(|width| **width > 0.0)) else { continue };
+            if img.image.width().max(img.image.height()) as u32 > fitted(img.original, width * above) {
+                (*times, *let_go) = (0, true);
+            }
+        }
         let lately = std::mem::take(&mut self.needed);
         let mut no_longer: Vec<String> = Vec::new();
         let needed = |key: &str| lately.get(key).map_or(0.0, |(width, _)| *width);
