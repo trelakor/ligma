@@ -10,7 +10,7 @@ use super::super::super::effects::HELD;
 use super::super::super::present::{COARSE_SHOWN, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
-use super::super::{ATLAS_IN_TEST, FINER_TIMES, FIT_LOOKS, HOLDS, MADE_SMALLER, MADE_SMALLER_AT_ONCE, NO_ROOM_IN_TEST, OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, VELLO_PACE, WORK};
+use super::super::{ATLAS_IN_TEST, FINER_AGAIN, FINER_TIMES, FIT_LOOKS, HOLDS, MADE_SMALLER, MADE_SMALLER_AT_ONCE, NO_ROOM_IN_TEST, OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, VELLO_PACE, WORK};
 use super::bursts::{Cards, ACROSS, APART, BLUE, GRAY, GREEN, RED, SQUARES};
 use super::editing::{boxed, set_geometry};
 use super::memory::gpu_used;
@@ -664,7 +664,9 @@ fn share(test: &str, many: usize, small: fn() -> (usize, usize)) {
     }
     let [(apart, _), (together, moved)] = held[..] else { unreachable!() };
     assert!(apart.0 > apart.1 * 3, "{test}: {apart:?} KB as they're left, too little to say");
-    assert!(moved > 0 && together.0 <= together.1 * 4 / 3 + (9 << 10), "{test}: {together:?} KB, {moved} moved");
+    // Eight sizes of them, each with a sheet that isn't full, and three more
+    // sheets than that are left as they are
+    assert!(moved > 0 && together.0 <= together.1 * 4 / 3 + (11 << 10), "{test}: {together:?} KB, {moved} moved");
 }
 
 /// Thousands of photos in view, each a few pixels wide, are kept smaller
@@ -678,7 +680,7 @@ fn thousands_of_photos_are_kept_smaller() {
     let mut cards = Cards::new();
     let group = cards.group(3000, 0, GRAY, 0);
     cards.show(&[group]);
-    let (mut held, mut pictures) = (Vec::new(), Vec::new());
+    let (mut held, mut pictures) = (Vec::<(usize, usize, (usize, usize))>::new(), Vec::new());
     for from in [usize::MAX, 16 << 20] {
         super::close();
         let _many = Set::to(&super::super::MANY_SMALL_IN_TEST, from);
@@ -695,6 +697,11 @@ fn thousands_of_photos_are_kept_smaller() {
         // For those that came before there were that many to be made smaller,
         // once they've not been needed bigger for a while
         std::thread::sleep(Duration::from_secs(if from == usize::MAX { 8 } else { 14 }));
+        // Longer where drawing's slow
+        let began = Instant::now();
+        while from != usize::MAX && small().0 * 3 >= held[0].0 * 2 && began.elapsed() < super::within(20) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         let again = DECODED.lock().unwrap().take().unwrap().len();
         let left = small();
         println!("{test}: many from {} MB, {} KB for {} KB of photos, then {} for {}, {again} had again", from >> 20, full.0, full.1, left.0, left.1);
@@ -810,7 +817,8 @@ fn photos_left_behind_go_on_the_move() {
 }
 
 /// Nor are tiles drawn as fine as fits over and over where their photos are
-/// let go of and had again for any other reason
+/// let go of and had again for any other reason, but every few seconds, for
+/// them not to stay coarser
 #[test]
 fn finer_only_so_many_times() {
     let test = "others::finer_only_so_many_times";
@@ -826,6 +834,7 @@ fn finer_only_so_many_times() {
     let begun = &super::super::FINER_BEGUN;
     let first = begun.swap(0, Ordering::Relaxed);
     let mut shown = Vec::new();
+    let began = Instant::now();
     for _ in 0..FINER_TIMES + 3 {
         stage.lessen();
         stage.come(f64::INFINITY);
@@ -835,7 +844,8 @@ fn finer_only_so_many_times() {
         shown.push(begun.load(Ordering::Relaxed));
     }
     println!("{test}: a tile begun {first} times opened, then {shown:?} as its photos came again and again");
-    if first == 0 || shown[0] == 0 || begun.load(Ordering::Relaxed) > FINER_TIMES {
+    let most = FINER_TIMES + began.elapsed().as_secs() as u32 / FINER_AGAIN.as_secs() as u32;
+    if first == 0 || shown[0] == 0 || !(FINER_TIMES + 1..=most).contains(&begun.load(Ordering::Relaxed)) {
         fail(test, &[], &format!("a tile was begun {first} times opened, then {shown:?}"));
     }
 }

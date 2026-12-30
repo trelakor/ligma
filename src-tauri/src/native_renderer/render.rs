@@ -955,6 +955,10 @@ fn past_atlas(why: &str) -> bool {
 /// nothing new to draw, as where its images were let go of meanwhile
 const FINER_TIMES: u32 = 3;
 
+/// How long after they last were they're begun again past that. Never again,
+/// a tile whose images took long to come was left coarser for good
+const FINER_AGAIN: Duration = Duration::from_secs(5);
+
 /// The most times any tile's were
 #[cfg(test)]
 static FINER_BEGUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2389,7 +2393,9 @@ struct Finer {
     /// How many times each tile's parts were begun since one last came bigger
     /// than that. Those let go of and had again are nothing new, and drawn
     /// again for them each time, a tile could have them let go of again
-    begun: IdMap<TileKey, u32>,
+    /// Past `FINER_TIMES` they're only begun every `FINER_AGAIN`, so when
+    /// that last was too
+    begun: IdMap<TileKey, (u32, Instant)>,
 }
 
 /// One of `DrawnTiles`, with what came since it was drawn
@@ -5345,7 +5351,7 @@ impl Painter {
         }
         self.view.as_ref()?;
         self.opening = None;
-        None
+        self.finer_later(here.iter())
     }
 
     /// Has Vello draw the first of `keys` Skia drew though Vello may be able
@@ -5391,7 +5397,7 @@ impl Painter {
 
     /// Whether parts of `tile` are to be drawn as fine as fits
     fn is_finer_due(&self, key: &TileKey, tile: &Tile) -> bool {
-        tile.vello && tile.coarse.finer_left() && (tile.coarse.finer.is_some() || self.finer.begun.get(key).is_none_or(|times| *times < FINER_TIMES))
+        tile.vello && tile.coarse.finer_left() && (tile.coarse.finer.is_some() || self.finer.begun.get(key).is_none_or(|(times, last)| *times < FINER_TIMES || last.elapsed() >= FINER_AGAIN))
     }
 
     /// Whether a part of tile `key` is to be next
@@ -5415,8 +5421,8 @@ impl Painter {
         }
         let mut coarse = self.tiles.get(&key)?.coarse.clone();
         if coarse.finer.is_none() {
-            let times = self.finer.begun.entry(key).or_default();
-            *times += 1;
+            let (times, last) = self.finer.begun.entry(key).or_insert((0, Instant::now()));
+            (*times, *last) = (*times + 1, Instant::now());
             #[cfg(test)]
             FINER_BEGUN.fetch_max(*times, std::sync::atomic::Ordering::Relaxed);
         }
@@ -5443,6 +5449,13 @@ impl Painter {
         self.tiles.get_mut(&key)?.coarse.finer = Some(Box::new((parts, still)));
         self.dirty = true;
         Some(Duration::ZERO)
+    }
+
+    /// How long till a part of any of `keys` can be drawn as fine as fits, if
+    /// any's left coarser till then
+    fn finer_later<'a>(&self, keys: impl Iterator<Item = &'a TileKey>) -> Option<Duration> {
+        let left = keys.filter(|key| self.tiles.get(key).is_some_and(|tile| tile.vello && !tile.stale && !tile.draft && tile.exact && tile.coarse.finer_left()));
+        left.filter_map(|key| self.finer.begun.get(key)).map(|(_, last)| FINER_AGAIN.saturating_sub(last.elapsed()).max(Duration::from_millis(1))).min()
     }
 
     /// The units over `area`, in the order they're drawn, each with which it
@@ -10461,6 +10474,12 @@ impl Painter {
                 *wide = wide.max(width * (finest / drawn_px.max(1e-6)).min(1.0) as f64);
             }
         }
+        // Those in view that a tile's still to be drawn finer with, where they
+        // came out coarser: made as small as that took, each was had again for
+        // it, till the tile was left coarser for good
+        let finer: Vec<Rect> = self.begun_near().map(TileKey::area).collect();
+        let uses = self.vello_uses.values().flat_map(|(_, uses)| uses).filter(|_| !finer.is_empty());
+        let awaited: super::fast::HashSet<&str> = uses.filter(|(key, _, at)| big.get(&**key).is_some_and(|width| *width > 0.0) && finer.iter().any(|area| Rect::intersects2(at, area))).map(|(key, ..)| &**key).collect();
         let mut since = std::mem::take(&mut self.left_behind.0);
         let mut kept_since = HashMap::default();
         let mut smaller = Vec::new();
@@ -10468,7 +10487,7 @@ impl Painter {
             let img = &self.images[key];
             let shown = width > 0.0;
             let width = if shown {
-                if self.floors.contains_key(key) {
+                if self.floors.contains_key(key) || awaited.contains(key) {
                     continue;
                 }
                 width
