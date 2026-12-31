@@ -5,7 +5,8 @@
 // towards where it is. As long as it glows, the cursor shows as well: out of
 // view, under a panel or on another page, its name stays on the canvas and
 // says where it is, as does its page in Figma's list of them. Following one
-// keeps the canvas on its cursor
+// keeps the canvas on its cursor, and has the user's own go along, for the
+// others in the file to see
 //
 // window.js tells it of calls with `start` and `end`, and of tasks with
 // `tasks`, and edit.js of the layers a long edit gets to with `working`. It's
@@ -603,6 +604,7 @@
     }
     track(now, passed);
     const at = view();
+    lead(canvas, now, at);
     for (const agent of agents.values()) {
       drawCursor(agent, clock, at);
       if (glows(agent) && !agent.calls.size) agent.gone = 0;
@@ -708,6 +710,7 @@
     } else {
       following = null;
       declined = !to;
+      release();
     }
     told();
     wake();
@@ -716,6 +719,7 @@
     if (!following || paused) return;
     paused = true;
     camera.aim = null;
+    release();
     told();
   };
   // Once none is left. It goes on with the next, unless the user went
@@ -723,6 +727,7 @@
   const unfollow = () => {
     declined = false;
     camera.aim = null;
+    release();
     if (!paused) return;
     paused = false;
     following = null;
@@ -848,6 +853,45 @@
       pause();
     }
   };
+  // The others in the file see the user's cursor where Figma last had the
+  // pointer over the canvas. While they follow one, that's at its cursor,
+  // unless they move the pointer there themselves. Figma looks only at
+  // pointermove for it, and as it doesn't bubble, panels don't notice
+  const pointed = { by: null, sent: 0, real: null, moved: -Infinity, held: false };
+  const pointTo = (canvas, x, y) => canvas.dispatchEvent(new PointerEvent("pointermove", { clientX: x, clientY: y, pointerId: 1, pointerType: "mouse", isPrimary: true, button: -1 }));
+  const lead = (canvas, now, at) => {
+    const agent = agents.get(following);
+    if (!agent?.at || paused || !at || !isHere(agent) || pointed.held || now - pointed.moved < 1000 || now - pointed.sent < 30) return;
+    const [x, y] = [(agent.at.x - at.x) * at.zoom, (agent.at.y - at.y) * at.zoom];
+    if (x < 0 || y < 0 || x > canvas.offsetWidth || y > canvas.offsetHeight) return;
+    // The canvas moving under it moves it too
+    const by = [agent.at.x, agent.at.y, at.x, at.y, at.zoom].join();
+    if (pointed.by === by) return;
+    const from = canvas.getBoundingClientRect();
+    Object.assign(pointed, { by, sent: now });
+    pointTo(canvas, from.left + x, from.top + y);
+  };
+  // Back to where the user's is
+  const release = () => {
+    if (!pointed.by) return;
+    pointed.by = null;
+    const canvas = figmaCanvas();
+    if (canvas && pointed.real && !pointed.held) pointTo(canvas, ...pointed.real);
+  };
+  window.addEventListener(
+    "pointermove",
+    (event) => {
+      if (!event.isTrusted) return;
+      pointed.held = event.buttons !== 0;
+      const place = [event.clientX, event.clientY];
+      // WebKit sends one as well when something moves under the pointer
+      if (event.target?.tagName !== "CANVAS" || place.join() === pointed.real?.join()) return;
+      Object.assign(pointed, { real: place, moved: performance.now(), by: pointed.by && "user" });
+    },
+    { capture: true, passive: true },
+  );
+  for (const type of ["pointerdown", "pointerup", "pointercancel"]) window.addEventListener(type, (event) => event.isTrusted && (pointed.held = event.buttons !== 0), { capture: true, passive: true });
+
   // The cursors keep up with the canvas as it's moved
   for (const type of ["wheel", "pointermove"]) window.addEventListener(type, () => resting && wake(), { capture: true, passive: true });
   // Moving the canvas oneself leaves it to them

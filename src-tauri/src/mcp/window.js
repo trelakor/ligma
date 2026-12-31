@@ -746,7 +746,7 @@
     const { following, shows } = canvas() ?? {};
     if (!shows && !following) return [];
     const made = button("follow", "ligma-task-button", following ? "Following" : "Follow", () => canvas().follow(!following));
-    made.title = following ? "Stop following on the canvas" : "Keep the canvas on their cursor";
+    made.title = following ? "Stop following on the canvas" : "Keep the canvas on their cursor. Others in the file see yours go along";
     made.setAttribute("aria-pressed", following);
     return [made];
   };
