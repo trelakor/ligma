@@ -393,8 +393,8 @@ impl Painter {
         let busy = busy.iter().any(|(_, is)| *is);
         GONE.store(self.vello.is_none(), Ordering::SeqCst);
         GPU_DONE.store(self.gpu.passed(), Ordering::Relaxed);
-        // All of the view drawn and up to date
-        let whole = self.view.as_ref().is_some_and(|view| view.canvas() == self.gpu.size && !cover(&self.layers(false), self.content, view, self.gpu.size).1);
+        // All of the view drawn and up to date, which in outline mode is nothing
+        let whole = self.view.as_ref().is_some_and(|view| view.canvas() == self.gpu.size && (view.outline().is_some() || !cover(&self.layers(false), self.content, view, self.gpu.size).1));
         let mut rests = std::mem::take(&mut self.rests);
         rests.retain_mut(|rest| {
             let done = match rest.till {

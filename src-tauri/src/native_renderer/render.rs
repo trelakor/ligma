@@ -4079,7 +4079,11 @@ impl Painter {
                 Some(Duration::ZERO)
             } else {
                 self.filling = true;
-                let next = if self.is_outlined() { None } else { self.fill() };
+                // Vello starts meanwhile, to draw the scene as outline mode's left
+                let next = match self.is_outlined() {
+                    true => (!self.vello_ready() && self.vello_starting.is_some()).then_some(Duration::from_millis(16)),
+                    false => self.fill(),
+                };
                 self.filling = false;
                 next
             };
