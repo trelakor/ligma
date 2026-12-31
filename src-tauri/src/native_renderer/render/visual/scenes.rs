@@ -90,6 +90,7 @@ scenes! {
     glass_dark [x1 x2 close small tiny text]
     glass_checker [x1 x2 close small tiny text]
     glass_layers [x1 x2 far small]
+    glass_letters [x1 close]
     fading [x1 x2 far small]
     photos [x1 x2 small]
     silhouettes [x1 x2 far]

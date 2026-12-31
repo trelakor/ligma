@@ -532,6 +532,19 @@ const SCENES = {
   glass_dark: () => litGlass(solid(0.11, 0.11, 0.12)),
   glass_checker: () => litGlass(solid(1, 1, 1, 1, { visible: false })),
 
+  // Letters as deep and as spread out as glass gets, big, bending the edge of
+  // what's beside them far into them, over a hidden background
+  async glass_letters() {
+    figma.currentPage.backgrounds = solid(1, 1, 1, 1, { visible: false });
+    const deep = { type: "GLASS", visible: true, lightIntensity: 1, lightAngle: 122, refraction: 1, depth: 100, dispersion: 1, radius: 0, splay: 1 };
+    const all = frame(figma.currentPage, 0, 0, 430, 430);
+    rect(all, 343, -10, 300, 700, solid(1));
+    rect(all, 400, -10, 300, 700, gradient("LINEAR", RAINBOW, turned(60)));
+    rect(all, -10, 60, 140, 200, solid(0.9, 0.1, 0.4));
+    text(all, -250, -110, "Aa", 480, { style: "Black", fills: solid(1, 1, 1, 0.1), effects: [deep] });
+    figma.group([all], figma.currentPage);
+  },
+
   // Noise and texture made in Figma's own effects panel, which gives each a
   // seed of its own, where plugins can't. capture.py makes them on a page of
   // their own, and they're copied, which keeps the seed, and made bigger

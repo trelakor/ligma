@@ -17,6 +17,10 @@ const SOFTER: u8 = 32;
 /// view's pixels as far as it's blurred
 const MOST_BLURRED: f64 = 12.0;
 
+/// How far what's seen through deep glass may be from changing evenly over 16
+/// pixels, of 255
+const EVEN: usize = 10;
+
 /// The middle of `picture`, twice as big, taken from between its pixels
 fn closer(picture: &Picture) -> Picture {
     let (w, h) = (picture.width, picture.height);
@@ -291,4 +295,42 @@ fn deep_glass_drawn_once() {
         }
     });
     assert!(most.0 <= 2, "{test}: {} views drawn again with {} rows of room", most.0, most.1);
+}
+
+/// Deep glass that only just reaches what's beside it shows the edge of that
+/// so much bigger that any step in how high the glass is shows in it, as
+/// smooth as that's drawn. In half floats it was in steps, which came out as
+/// blocks
+#[test]
+fn deep_letters_bend_smoothly() {
+    let test = "close::deep_letters_bend_smoothly";
+    open("scenes/glass_letters", true, |open| {
+        let fixture = open.fixture.clone();
+        let stage = open.tab();
+        // Down the edge seen through the last letter's stem
+        stage.send(&fixture.frames[0], |header| {
+            Look::new(335.0, 190.0, 9.37, (300, 900)).put(header);
+            header["grid"] = false.into();
+        });
+        let shown = stage.still();
+        // How far each color is from midway between those above and below it,
+        // but for the page's own squares
+        let mut uneven = [0u32; 256];
+        for x in 0..shown.width {
+            for y in 8..shown.height - 8 {
+                let [above, here, below] = [y - 8, y, y + 8].map(|y| shown.at(x, y));
+                if [above, here, below].iter().all(|c| c[2] > 160) {
+                    let off = (0..3).map(|i| (above[i] as i32 + below[i] as i32 - 2 * here[i] as i32).unsigned_abs() / 2).max().unwrap();
+                    uneven[off as usize] += 1;
+                }
+            }
+        }
+        let most = uneven.iter().rposition(|n| *n > 0).unwrap_or(0);
+        let edge: u32 = uneven.iter().sum();
+        println!("{test}: at most {most} of 255 uneven, over {edge} pixels, {:?}", &uneven[..40]);
+        assert!(edge > 20_000, "{test}: the edge isn't where it was, {edge} pixels");
+        if most > EVEN {
+            fail(test, &[("shown", &shown)], &format!("what's seen through it is in steps, {most} of 255 off even, where {EVEN} is the most"));
+        }
+    });
 }

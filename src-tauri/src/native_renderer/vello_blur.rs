@@ -25,7 +25,8 @@ struct Blur {
     clamp: vec4<f32>,
     // Noise's and grain's octaves, for the seed of their own
     octave_set: u32,
-    pad: u32,
+    // Whether it's how high a shape of glass is, kept as `split` does
+    height: u32,
     level: u32,
     // 1 to a box, 2 to a flat one, which takes none of what's outside it away
     clamped: u32,
@@ -149,6 +150,18 @@ fn load(rect: vec4<i32>, p: vec2<i32>) -> vec4<f32> {
     return textureLoad(src, rect.xy + p, 0);
 }
 
+// How high a shape of glass is, as what half a float holds of it and in blue
+// the rest. Glass goes by how steep it is, over as little as a hundredth of
+// it, where half a float alone made steps of what's seen through it up close
+fn split(height: f32) -> vec4<f32> {
+    let held = unpack2x16float(pack2x16float(vec2(height, 0.0))).x;
+    return vec4(0.0, 0.0, height - held, held);
+}
+
+fn whole(c: vec4<f32>) -> f32 {
+    return c.a + c.b;
+}
+
 // Vello's slot, unpremultiplied, averaged in blocks of its level and
 // premultiplied
 @compute @workgroup_size(16, 16)
@@ -165,7 +178,11 @@ fn down(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups: 
             sum += vec4(c.rgb * c.a, c.a);
         }
     }
-    textureStore(work_out, a.blur.work.xy + a.p, sum / f32(size * size));
+    sum /= f32(size * size);
+    if a.blur.height != 0u {
+        sum = split(sum.a);
+    }
+    textureStore(work_out, a.blur.work.xy + a.p, sum);
 }
 
 // Weighted as Figma's blurs are, less evenly from the middle to `reach`
@@ -189,6 +206,22 @@ fn tent(p: vec2<i32>, rect: vec4<i32>, step: vec2<i32>, reach: f32, exact: u32) 
         weights += 2.0 * (near + far);
     }
     return sum / weights;
+}
+
+// `tent` of how high a shape of glass is, from its pixels alone, as the GPU
+// takes what's between two only as near as a 256th
+fn tent_of_height(p: vec2<i32>, rect: vec4<i32>, step: vec2<i32>, reach: f32) -> vec4<f32> {
+    if reach < 1.2 {
+        return split(whole(tent(p, rect, step, reach, 0u)));
+    }
+    var sum = whole(load(rect, p));
+    var weights = 1.0;
+    for (var i = 1; f32(i) < reach; i += 1) {
+        let w = 1.0 - f32(i) / reach;
+        sum += (whole(load(rect, p + step * i)) + whole(load(rect, p - step * i))) * w;
+        weights += 2.0 * w;
+    }
+    return split(sum / weights);
 }
 
 // `at`, in pixels, as one of the 256 places between two that a texture's read
@@ -215,6 +248,10 @@ fn horizontal(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) gr
     if !a.ok || any(a.p >= a.blur.work.zw) {
         return;
     }
+    if a.blur.height != 0u {
+        textureStore(work_out, a.blur.work.xy + a.p, tent_of_height(a.p, a.blur.work, vec2(1, 0), a.blur.reach.x));
+        return;
+    }
     textureStore(work_out, a.blur.work.xy + a.p, tent(a.p, a.blur.work, vec2(1, 0), a.blur.reach.x, a.blur.noise));
 }
 
@@ -222,6 +259,10 @@ fn horizontal(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) gr
 fn vertical(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let a = at(wid, groups, lid);
     if !a.ok || any(a.p >= a.blur.work.zw) {
+        return;
+    }
+    if a.blur.height != 0u {
+        textureStore(work_out, a.blur.work.xy + a.p, tent_of_height(a.p, a.blur.work, vec2(0, 1), a.blur.reach.y));
         return;
     }
     textureStore(work_out, a.blur.work.xy + a.p, tent(a.p, a.blur.work, vec2(0, 1), a.blur.reach.y, a.blur.noise));
@@ -707,7 +748,7 @@ fn along(low: f32, high: f32, x: f32) -> f32 {
 
 // How high a shape of glass is at `p`, in the pixels of `out`
 fn height(g: Glass, p: vec2<f32>) -> f32 {
-    return blurred(g.height, g.height_level, high(g, p)).a;
+    return whole(blurred(g.height, g.height_level, high(g, p)));
 }
 
 // Whether what `bend` was last asked for is past a box of glass's edge
@@ -1500,7 +1541,7 @@ impl Blurrer {
             work_size = (work_size.0.max(wide(&works[first..])), work_size.1.max(shelf.1 + shelf.2));
             filtered_width = filtered_width.max(wide(&works[..first]));
             let index = infos.len() / INFO_BYTES;
-            for ((slot, reach, level), work) in parts.iter().zip(&works) {
+            for (part, ((slot, reach, level), work)) in parts.iter().zip(&works).enumerate() {
                 let scale = (1u32 << level) as f32;
                 let own = index == infos.len() / INFO_BYTES;
                 let slot = if own { &job.slot } else { slot };
@@ -1521,7 +1562,8 @@ impl Blurrer {
                     sets.len() - 1
                 }));
                 infos.extend((set as u32).to_le_bytes());
-                infos.extend(0u32.to_le_bytes());
+                // Glass's first part past its own is how high its shape is
+                infos.extend(((glass && part == 1) as u32).to_le_bytes());
                 infos.extend(level.to_le_bytes());
                 let clamped = clamp.map_or(0u32, |[x0, y0, x1, y1]| if x1 > x0 && y1 > y0 { 1 } else { 2 });
                 infos.extend(clamped.to_le_bytes());
