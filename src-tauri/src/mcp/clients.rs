@@ -544,12 +544,15 @@ fn set_json(path: &Path, format: Format, command: Option<&String>, old: &[&str])
             return Err(format!("\"{key}\" in {} isn't an object, so it was left as it is", path.display()));
         }
         let servers = servers.as_object_mut().unwrap();
-        // In the old entry's place, if there is one
-        let place = servers.keys().position(|name| old.contains(&name.as_str()));
-        match place.filter(|_| !servers.contains_key(NAME)) {
-            Some(index) => servers.shift_insert(index, NAME.into(), entry(format, command)),
-            None => servers.insert(NAME.into(), entry(format, command)),
-        };
+        // One that starts it already stays, with what the user added to it
+        if !servers.get(NAME).is_some_and(|there| is_latest(format, &there.to_string(), command)) {
+            // In the old entry's place, if there is one
+            let place = servers.keys().position(|name| old.contains(&name.as_str()));
+            match place.filter(|_| !servers.contains_key(NAME)) {
+                Some(index) => servers.shift_insert(index, NAME.into(), entry(format, command)),
+                None => servers.insert(NAME.into(), entry(format, command)),
+            };
+        }
         for name in old {
             servers.shift_remove(*name);
         }
@@ -616,12 +619,14 @@ fn toml_entry(command: &str) -> String {
 
 fn set_toml(text: &str, command: Option<&String>, old: &[&str]) -> String {
     let mut text = text.to_string();
-    for name in old.iter().chain([&NAME]) {
+    // As in `set_json`
+    let there = command.is_some_and(|command| toml_section(&text, NAME).is_some_and(|(start, end)| is_latest(Format::Toml, &text[start..end], command)));
+    for name in old.iter().chain(Some(&NAME).filter(|_| !there)) {
         if let Some((start, end)) = toml_section(&text, name) {
             text.replace_range(start..end, "");
         }
     }
-    if let Some(command) = command {
+    if let Some(command) = command.filter(|_| !there) {
         let trimmed = text.trim_end().len();
         text.truncate(trimmed);
         if !text.is_empty() {
@@ -738,6 +743,25 @@ mod tests {
         assert!(migrates(&format!(r#","{NAME}":{}"#, entry(Format::McpServers, EXE))));
         assert!(!migrates(&format!(r#","{NAME}":{{"url":"http://localhost"}}"#)));
         assert!(!with_file("i.json", "{}", |path| super::migrates(Format::McpServers, path, EXE)).unwrap());
+    }
+
+    #[test]
+    fn migrating_keeps_what_was_added_to_ligmas_own() {
+        let ours = json!({ "command": EXE, "args": ["mcp"], "env": { "A": "1" }, "timeout": 5 });
+        let config = format!(r#"{{"mcpServers":{{"figwright":{FIGWRIGHT},"{NAME}":{ours}}}}}"#);
+        with_file("j.json", &config, |path| {
+            assert!(super::migrates(Format::McpServers, path, EXE).unwrap());
+            let text = set_json(path, Format::McpServers, Some(&exe()), &["figwright"]).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), json!({ "mcpServers": { NAME: ours } }));
+        });
+
+        let figwright = "[mcp_servers.figwright]\ncommand = \"npx\"\nargs = [\"-y\", \"@figwright/mcp@0.8.1\"]\n\n";
+        let ours = format!("{}startup_timeout_sec = 5\n\n[mcp_servers.{NAME}.env]\nA = \"1\"\n", toml_entry(EXE));
+        let config = format!("{figwright}{ours}");
+        assert!(with_file("k.toml", &config, |path| super::migrates(Format::Toml, path, EXE)).unwrap());
+        assert_eq!(set_toml(&config, Some(&exe()), &["figwright"]), ours);
+        // Another command's is replaced
+        assert_eq!(set_toml(&config, Some(&"/new".to_string()), &["figwright"]), toml_entry("/new"));
     }
 
     #[test]
