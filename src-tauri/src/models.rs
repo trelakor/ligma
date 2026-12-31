@@ -453,16 +453,20 @@ mod download {
                     offered.push((self.name, None));
                     let app = app.clone();
                     std::thread::spawn(move || {
-                        let held = lock();
+                        // Until it's downloaded, as another job would have it
+                        // wait, or not start at all
+                        let _held = lock();
                         // Another job may have got it meanwhile
                         let wanted = self.installed(&folder) || self.ask(&app, &folder, true);
-                        drop(held);
-                        let mut offered = OFFERED.lock().unwrap();
-                        offered.retain(|(offered, _)| *offered != self.name);
+                        {
+                            let mut offered = OFFERED.lock().unwrap();
+                            offered.retain(|(offered, _)| *offered != self.name);
+                            if !wanted {
+                                offered.push((self.name, Some(Instant::now())));
+                            }
+                        }
                         if wanted {
-                            self.install(&app);
-                        } else {
-                            offered.push((self.name, Some(Instant::now())));
+                            self.get(&app);
                         }
                     });
                 }
@@ -477,17 +481,23 @@ mod download {
                 let Ok(_held) = LOCK.try_lock() else {
                     return;
                 };
-                let result = folder(&app).map_err(Some).and_then(|folder| {
-                    if self.installed(&folder) {
-                        return Ok(());
-                    }
-                    self.download(&app, &folder, false)
-                });
-                if let Err(Some(error)) = result {
-                    log::warn!("{}: {error}", self.model);
-                    self.download_failed(&app, &error);
-                }
+                self.get(&app);
             });
+        }
+
+        /// Downloads it if it isn't there, for one who holds the lock, and
+        /// says so if that fails
+        fn get(&self, app: &AppHandle) {
+            let result = folder(app).map_err(Some).and_then(|folder| {
+                if self.installed(&folder) {
+                    return Ok(());
+                }
+                self.download(app, &folder, false)
+            });
+            if let Err(Some(error)) = result {
+                log::warn!("{}: {error}", self.model);
+                self.download_failed(app, &error);
+            }
         }
 
         pub fn cancel(&self) {
