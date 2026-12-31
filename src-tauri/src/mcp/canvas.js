@@ -613,6 +613,8 @@
         if (clock - agent.gone > 600) {
           agent.cursor.remove();
           agents.delete(agent.name);
+          // Others may still be at work, but the user's cursor went with it
+          if (following === agent.name) release();
         }
       } else {
         agent.gone = 0;
