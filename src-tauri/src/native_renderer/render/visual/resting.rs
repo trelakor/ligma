@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::super::pace::{self, HELD_TO};
-use super::super::{EXACT_DRAWN, FITS, FITS_ALWAYS, NO_SLICE, SEEMS_SLOW, SLICES, TILE};
+use super::super::{EXACT_DRAWN, FITS, FITS_ALWAYS, NO_SLICE, PAN_STILL, SEEMS_SLOW, SLICES, TILE};
 use super::bursts::{Cards, ACROSS, APART, GRAY};
 use super::open;
 use super::picture::Picture;
@@ -280,19 +280,33 @@ fn stops_for_a_pan() {
     }
     let begun = drawn();
     assert!(begun[1] > before[1], "nothing's drawn at rest");
+    let mut looked = Instant::now();
     stage.look(look.moved(0.3, 0.1));
     stage.now();
-    let stopped = drawn();
-    for step in 1..20 {
+    let mut stopped = drawn();
+    // A slow computer can hold this up for as long as a pan takes to end, and
+    // it's then right to draw: only looks that came sooner are of a pan
+    let (mut panned, mut held_up, mut steps) = (0, 0, 0);
+    while panned < 19 && steps < 200 {
         std::thread::sleep(Duration::from_millis(16));
-        stage.look(look.moved(0.3 + step as f64 * 0.2, 0.1));
+        steps += 1;
+        let next = Instant::now();
+        stage.look(look.moved(0.3 + (steps % 20) as f64 * 0.2, 0.1));
         stage.now();
+        let now = drawn();
+        if looked.elapsed() < PAN_STILL {
+            assert_eq!(now, stopped, "drawn while it pans");
+            panned += 1;
+        } else {
+            held_up += 1;
+        }
+        (looked, stopped) = (next, now);
     }
-    let after = drawn();
+    stage.look(look.moved(4.1, 0.1));
     let shown = stage.still();
     NO_SLICE.store(false, Ordering::Relaxed);
-    println!("slices: {} before the pan, {} in it", begun[1] - before[1], after[1] - stopped[1]);
-    assert_eq!(after, stopped, "drawn while it pans");
+    println!("slices: {} before the pan, none in {panned} looks of it, {held_up} held up", begun[1] - before[1]);
+    assert!(panned >= 19, "only {panned} looks of {steps} came as fast as a pan's");
     assert_eq!(soft(&shown, look.moved(4.1, 0.1)).0, 0);
 }
 
