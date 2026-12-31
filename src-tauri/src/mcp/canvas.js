@@ -979,7 +979,12 @@
       on = canvas;
       always = follows;
       clearTimeout(loading);
-      if (!on) return clear();
+      if (!on) {
+        clear();
+        if (following === null) return;
+        following = null;
+        return told();
+      }
       if (cards.length && !figmaCanvas()) {
         loading = setTimeout(() => api.tasks({ cards, canvas, follow: follows }), 1000);
         return;
