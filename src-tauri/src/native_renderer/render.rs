@@ -423,6 +423,13 @@ impl Requests {
         came + self.fetching.lock().unwrap().values().sum::<usize>() + super::vello::leaving()
     }
 
+    /// Whether sharper copies of any in view wait
+    fn waits_in_view(&self) -> bool {
+        let view = *self.view.lock().unwrap();
+        let in_view = |request: &Request| request.at.zip(view).is_some_and(|(at, view)| Rect::intersects2(&at, &view));
+        self.queue.lock().unwrap().waiting.iter().any(|request| request.sharper.is_some() && in_view(request))
+    }
+
     /// Bytes of the sharper copies that wait or are on their way
     fn sharper(&self) -> usize {
         let waiting = self.queue.lock().unwrap().waiting.iter().filter_map(|request| request.sharper).sum::<usize>();
@@ -3400,6 +3407,8 @@ pub struct Painter {
     /// Whether the view's moved since room was made for what waited, see
     /// `make_room`
     room_due: bool,
+    /// Whether any of what waited for the view to stop still does
+    waited: bool,
     /// Whether it kept images past the budget for levels yet to be drawn,
     /// which go once those are
     kept_for_levels: bool,
@@ -3741,6 +3750,7 @@ impl Painter {
             images_back: 0,
             fitted_to: 0,
             room_due: false,
+            waited: false,
             kept_for_levels: false,
             halve_later: Vec::new(),
             gathering: Default::default(),
@@ -9140,7 +9150,11 @@ impl Painter {
         let ran_on_bigger = || self.effect_images.values().any(|on| on.images.iter().any(|(image, width)| *image == key && smaller_than(*width)));
         let back = self.lessened.contains(&key) && !ran_on_bigger() && self.lessened.remove(&key);
         let had_room = upload && self.unseen_gone.remove(&key);
-        if back && upload && !had_room && !for_effect && !key.starts_with(EFFECT) && self.images_back < IMAGES_BACK_MOST {
+        // Nor those the levels further out have a tile at a time while the view
+        // rests: as a file opened they made it half as much again, and all in
+        // it was kept for as long as the view then moved
+        let for_view = self.moves() || self.vello_in_view.contains_key(&key);
+        if back && for_view && upload && !had_room && !for_effect && !key.starts_with(EFFECT) && self.images_back < IMAGES_BACK_MOST {
             let (used, budget) = self.gpu.used_and_budget();
             let free = budget.saturating_sub(used) as usize;
             self.images_back = (self.images_back + img.bytes() * 4).min(IMAGES_BACK_MOST).min(free / 4);
@@ -9923,7 +9937,8 @@ impl Painter {
 
     /// Says what there's room for of sharper copies, and once the view's
     /// stopped, lets go of what it's left behind for those that waited: had
-    /// first, they were there at once with it
+    /// first, they were there at once with it. Once those are all had there's
+    /// no such limit, as the levels further out have theirs a tile at a time
     fn make_room(&mut self) {
         let moves = self.moves();
         super::vello::free_sparingly(moves);
@@ -9941,9 +9956,13 @@ impl Painter {
             }
         }
         self.room_due |= moves;
-        let most = self.images_most() + if moves { 0 } else { ROOM_AT_REST };
-        let room = most.saturating_sub(self.images.bytes());
-        self.requests.set_room(if moves { room } else { room.max(ROOM_AT_REST) }, moves, self.zooms());
+        self.waited = moves || self.waited && self.requests.waits_in_view();
+        let room = match (moves, self.waited) {
+            (true, _) => self.images_most().saturating_sub(self.images.bytes()),
+            (false, true) => (self.images_most() + ROOM_AT_REST).saturating_sub(self.images.bytes()).max(ROOM_AT_REST),
+            (false, false) => usize::MAX,
+        };
+        self.requests.set_room(room, moves, self.zooms());
     }
 
     /// Whether the view zooms. A pass can take a slow computer longer than
