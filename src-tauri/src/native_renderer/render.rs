@@ -337,13 +337,30 @@ const LOOKED_UP: usize = 400;
 /// pass, which can take a slow computer seconds
 const ROOM_STANDS: Duration = Duration::from_secs(10);
 
+/// What sharper copies may take past the images' room while the view's still,
+/// and at least, as what the view needs can be past it: what's on its way, and
+/// what those that came took the place of till it's freed. As the view stopped,
+/// all that had waited came in one pass, and with what they were sharper than
+/// still there, photos took 100 MB and more past their room
+const ROOM_AT_REST: usize = 32 << 20;
+/// How soon one that waits for that looks again, as nothing says when what's
+/// let go of is freed
+const ROOM_LOOK: Duration = Duration::from_millis(10);
+
 /// See `Requests::set_room`
 #[derive(Clone, Copy)]
 struct Room {
     bytes: usize,
-    zooms: bool,
+    moves: bool,
+    /// Whether those in view wait for it too
+    all: bool,
     at: Instant,
 }
+
+/// Tests: the most images took with the view still, with those on their way and
+/// those yet to be freed
+#[cfg(test)]
+static MOST_AT_REST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// About how many bytes one as big as `fits` takes, with its levels
 fn image_takes((width, height): (u32, u32), fits: u32) -> usize {
@@ -381,31 +398,42 @@ impl Requests {
         })
     }
 
-    /// While the view moves, has sharper copies wait once those on their way
-    /// and those not taken in yet fill `room`, in bytes, as most came once
-    /// what shows them had left the view, all at once. Those in view only
-    /// wait where it `zooms`, as they're asked for at each size on the way
-    pub fn set_room(&self, room: Option<usize>, zooms: bool) {
-        *self.room.lock().unwrap() = room.map(|bytes| Room { bytes, zooms, at: Instant::now() });
-        if room != Some(0) && self.full.swap(false, std::sync::atomic::Ordering::Relaxed) {
+    /// Has sharper copies wait once those on their way, those not taken in yet
+    /// and what's yet to be freed fill `room`, in bytes, where the view moves,
+    /// as most came once what shows them had left it, all at once. Those in
+    /// view only wait where it `zooms`, as they're asked for at each size on
+    /// the way, or is still, for less, see `ROOM_AT_REST`
+    pub fn set_room(&self, bytes: usize, moves: bool, zooms: bool) {
+        *self.room.lock().unwrap() = Some(Room { bytes, moves, all: zooms || !moves, at: Instant::now() });
+        if bytes > 0 && self.full.swap(false, std::sync::atomic::Ordering::Relaxed) {
             // Locked so it's not missed between a look and a wait for it
             let _queue = self.queue.lock().unwrap();
             self.added.notify_all();
         }
     }
 
-    /// Whether what there's room for is limited
-    fn has_room(&self) -> bool {
-        self.room.lock().unwrap().is_some()
+    /// Whether what there's room for is that of a view that moves
+    fn moves(&self) -> bool {
+        self.room.lock().unwrap().is_some_and(|room| room.moves)
+    }
+
+    /// Bytes on their way, not taken in yet and yet to be freed
+    fn under_way(&self) -> usize {
+        let came = self.came.lock().unwrap().values().map(|&(original, fits)| image_takes(original, fits)).sum::<usize>();
+        came + self.fetching.lock().unwrap().values().sum::<usize>() + super::vello::leaving()
+    }
+
+    /// Bytes of the sharper copies that wait or are on their way
+    fn sharper(&self) -> usize {
+        let waiting = self.queue.lock().unwrap().waiting.iter().filter_map(|request| request.sharper).sum::<usize>();
+        waiting + self.under_way()
     }
 
     /// Whether there's no room for more, and if so whether for those in view
     /// neither
     fn is_full(&self) -> Option<bool> {
         let room = self.room.lock().unwrap().filter(|room| room.at.elapsed() < ROOM_STANDS)?;
-        let came = || self.came.lock().unwrap().values().map(|&(original, fits)| image_takes(original, fits)).sum::<usize>();
-        let coming = || self.fetching.lock().unwrap().values().sum::<usize>();
-        (room.bytes == 0 || came() + coming() >= room.bytes).then_some(room.zooms)
+        (room.bytes == 0 || self.under_way() >= room.bytes).then_some(room.all)
     }
 
     pub fn send(&self, request: Request) {
@@ -467,8 +495,6 @@ impl Requests {
     pub fn take(&self, timeout: Duration) -> Option<Request> {
         let view = *self.view.lock().unwrap();
         let mut queue = self.queue.lock().unwrap();
-        // Told once there's room, but never waited for longer than this
-        let timeout = if self.is_full().is_some() { timeout.min(ROOM_STANDS) } else { timeout };
         // In steps of a tenth of the view, so of those about as near, the
         // widest
         let key = |request: &Request| ((rank(request.at, view) * 10.0).floor() as i64, std::cmp::Reverse(request.width.max(0.0) as i64));
@@ -481,11 +507,11 @@ impl Requests {
             if fetching.len() >= self.at_once() {
                 return None;
             }
-            let mut first = None;
+            let (mut first, mut waits) = (None, false);
             for (i, request) in queue.waiting.iter().enumerate() {
                 let in_view = || request.at.zip(view).is_some_and(|(at, view)| Rect::intersects2(&at, &view));
-                if request.sharper.is_some() && full.is_some_and(|zooms| zooms || !in_view()) {
-                    self.full.store(true, std::sync::atomic::Ordering::Relaxed);
+                if request.sharper.is_some() && full.is_some_and(|all| all || !in_view()) {
+                    waits = true;
                     continue;
                 }
                 let key = key(request);
@@ -495,10 +521,18 @@ impl Requests {
                     first = Some((key, i));
                 }
             }
+            self.full.store(waits, std::sync::atomic::Ordering::Relaxed);
             first.map(|(_, i)| i)
         };
         let mut found = first(&queue);
         if found.is_none() && !self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            // Told once there's room while the view moves, but never waited
+            // for longer than this
+            let timeout = match self.full.load(std::sync::atomic::Ordering::Relaxed) {
+                true if self.moves() => timeout.min(ROOM_STANDS),
+                true => timeout.min(ROOM_LOOK),
+                false => timeout,
+            };
             queue = self.added.wait_timeout(queue, timeout).unwrap().0;
             found = first(&queue);
         }
@@ -3363,6 +3397,9 @@ pub struct Painter {
     images_back: usize,
     /// Bytes of images as they were last fitted to it
     fitted_to: usize,
+    /// Whether the view's moved since room was made for what waited, see
+    /// `make_room`
+    room_due: bool,
     /// Whether it kept images past the budget for levels yet to be drawn,
     /// which go once those are
     kept_for_levels: bool,
@@ -3703,6 +3740,7 @@ impl Painter {
             unseen_gone: Default::default(),
             images_back: 0,
             fitted_to: 0,
+            room_due: false,
             kept_for_levels: false,
             halve_later: Vec::new(),
             gathering: Default::default(),
@@ -3861,7 +3899,7 @@ impl Painter {
             }
             let wait = if self.later_due() { wait.min(Duration::from_millis(1)) } else { wait };
             // Photos that waited while the view moved come once it's stopped
-            let wait = if self.requests.has_room() { wait.min(SETTLE) } else { wait };
+            let wait = if self.requests.moves() { wait.min(SETTLE) } else { wait };
             let first = if wait.is_zero() {
                 match messages.try_recv() {
                     Ok(message) => Some(message),
@@ -4036,7 +4074,7 @@ impl Painter {
                 self.settle_unchecked();
             }
             self.publish();
-            self.requests.set_room(self.moves().then(|| self.images_most().saturating_sub(self.images.bytes())), self.zooms());
+            self.make_room();
             if std::mem::take(&mut self.drew) {
                 self.drawn = Instant::now();
                 self.released = false;
@@ -9881,6 +9919,31 @@ impl Painter {
     /// Whether images take more than they may as the view zooms
     fn past_most(&self) -> bool {
         self.zooms() && self.images.bytes() > self.images_most()
+    }
+
+    /// Says what there's room for of sharper copies, and once the view's
+    /// stopped, lets go of what it's left behind for those that waited: had
+    /// first, they were there at once with it
+    fn make_room(&mut self) {
+        let moves = self.moves();
+        super::vello::free_sparingly(moves);
+        #[cfg(test)]
+        if !moves {
+            MOST_AT_REST.fetch_max(self.images.bytes() + self.requests.under_way(), std::sync::atomic::Ordering::Relaxed);
+        }
+        if !moves && std::mem::take(&mut self.room_due) {
+            let (budget, coming) = (self.images_budget(), self.requests.sharper());
+            if coming > 0 && self.images.bytes() + coming > budget {
+                // Down to three quarters of what it's told
+                self.fit_images_within((budget.saturating_sub(coming) / 3 * 4).clamp(1, budget), true, true);
+                self.fitted_to = self.images.bytes();
+                self.fitted = Instant::now();
+            }
+        }
+        self.room_due |= moves;
+        let most = self.images_most() + if moves { 0 } else { ROOM_AT_REST };
+        let room = most.saturating_sub(self.images.bytes());
+        self.requests.set_room(if moves { room } else { room.max(ROOM_AT_REST) }, moves, self.zooms());
     }
 
     /// Whether the view zooms. A pass can take a slow computer longer than

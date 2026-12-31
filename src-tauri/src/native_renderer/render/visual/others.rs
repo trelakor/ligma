@@ -10,7 +10,7 @@ use super::super::super::effects::HELD;
 use super::super::super::present::{COARSE_SHOWN, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
-use super::super::{ATLAS_IN_TEST, FINER_AGAIN, FINER_TIMES, FIT_LOOKS, HOLDS, MADE_SMALLER, MADE_SMALLER_AT_ONCE, NO_ROOM_IN_TEST, OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, VELLO_PACE, WORK};
+use super::super::{ATLAS_IN_TEST, FINER_AGAIN, FINER_TIMES, FIT_LOOKS, HOLDS, MADE_SMALLER, MADE_SMALLER_AT_ONCE, MOST_AT_REST, NO_ROOM_IN_TEST, OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, VELLO_PACE, WORK};
 use super::bursts::{Cards, ACROSS, APART, BLUE, GRAY, GREEN, RED, SQUARES};
 use super::editing::{boxed, set_geometry};
 use super::memory::gpu_used;
@@ -462,6 +462,42 @@ fn photos_zoomed_in_on_stay_in_their_room() {
     // Up to 64 more as they come back, see `IMAGES_BACK_MOST`, and the last to
     // fit. With no limit 237 were
     assert!(most <= 100, "{test}: {most} MB of photos at once, with room for 32");
+}
+
+/// Nor as it stops: what a quick move left behind goes before the sharper
+/// ones that waited for it to stop come, a few at a time over what they take
+/// the place of
+#[test]
+fn photos_that_waited_for_the_view_stay_in_their_room() {
+    let test = "others::photos_that_waited_for_the_view_stay_in_their_room";
+    super::close();
+    let mut cards = Cards::new();
+    cards.whole = true;
+    let group = cards.group(400, 0, GRAY, 0);
+    cards.show(&[group]);
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    let _budget = super::memory::Budget::of(128 << 20);
+    let size = (1600, 1000);
+    let look = |(x, y): (f64, f64), scale: f64| Look::new(x - size.0 as f64 / scale / 2.0, y - size.1 as f64 / scale / 2.0, scale, size);
+    let places = [(120.0, 100.0), (480.0, 100.0), (120.0, 400.0), (480.0, 400.0)];
+    stage.tab("photos").send(&cards.page.whole(), |header| look(places[0], 1.0).put(header));
+    stage.still();
+    MOST_AT_REST.store(0, Ordering::Relaxed);
+    for (from, to) in places.iter().zip(&places[1..]) {
+        // Out, over and in on what's elsewhere
+        for step in 1..=40 {
+            let part = step as f64 / 40.0;
+            let at = (from.0 + (to.0 - from.0) * part, from.1 + (to.1 - from.1) * part);
+            stage.look(look(at, 8.0 - 6.0 * (part * std::f64::consts::PI).sin()));
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        std::thread::sleep(Duration::from_millis(600));
+    }
+    stage.still();
+    let most = MOST_AT_REST.load(Ordering::Relaxed) >> 20;
+    println!("{test}: {most} MB of photos at once as the view stopped, with room for 192");
+    // All that waited came at once, over what was left behind
+    assert!(most <= 215, "{test}: {most} MB of photos at once, with room for 192");
 }
 
 /// Nor where the levels take longer to be drawn

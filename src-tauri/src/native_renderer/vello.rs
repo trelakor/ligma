@@ -172,6 +172,16 @@ enum Whose {
     Cell(Arc<super::sheets::Cell>),
 }
 
+impl Whose {
+    /// Bytes gone with it, none for a place in a sheet, which stays
+    fn bytes(&self) -> usize {
+        match self {
+            Whose::Alone(backend, _) => backend.width() as usize * backend.height() as usize * 4 * 4 / 3,
+            Whose::Cell(_) => 0,
+        }
+    }
+}
+
 /// Barriers on Skia's queue, from command allocators each used again once
 /// the GPU's past the fence value it was last sent with
 struct Barriers {
@@ -962,7 +972,9 @@ impl Vello {
         }
         if let Some(old) = self.pictures.remove(&at) {
             self.renderer.override_image(&old.data, None);
-            let_go_aside(old.texture);
+            // Each of its levels has it, so it's gone with the last
+            let last = !self.pictures.values().any(|held| held.id == old.id);
+            let_go_aside(old.texture, if last { old.kept.bytes() } else { 0 });
         }
         if let Some(cell) = &img.cell {
             if level >= cell.levels {
@@ -1037,7 +1049,7 @@ impl Vello {
                     self.renderer.override_image(&part.data, Some(base(wgpu::Origin3d { x: x + part.rect[0], y: y + part.rect[1], z: 0 })));
                 }
                 (held.from, held.kept) = ((0, (x, y)), Whose::Cell(cell.clone()));
-                let_go_aside(std::mem::replace(&mut held.texture, texture));
+                let_go_aside(std::mem::replace(&mut held.texture, texture), 0);
             }
             return;
         }
@@ -1055,7 +1067,7 @@ impl Vello {
                 self.renderer.override_image(&part.data, Some(base(wgpu::Origin3d { x: part.rect[0], y: part.rect[1], z: 0 })));
             }
             held.kept = Whose::Alone(backend.clone(), info.resource.clone());
-            let_go_aside(std::mem::replace(&mut held.texture, texture));
+            let_go_aside(std::mem::replace(&mut held.texture, texture), 0);
         }
     }
 
@@ -1168,7 +1180,7 @@ impl Vello {
             parts.retain(|part| {
                 let kept = part.view + PART_VIEWS >= views;
                 if let Some(gone) = (!kept).then(|| renderer.override_image(&part.data, None)).flatten() {
-                    let_go_aside(gone.texture);
+                    let_go_aside(gone.texture, 0);
                 }
                 kept
             });
@@ -1241,10 +1253,12 @@ impl Vello {
         self.kept_pictures = std::time::Instant::now();
         let gone: Vec<(Name, u32)> =
             self.pictures.iter().filter(|((key, _), picture)| images.get(&**key).is_none_or(|img| img.id() != picture.id)).map(|(key, _)| key.clone()).collect();
+        let mut counted = crate::native_renderer::fast::HashSet::default();
         for key in gone {
             if let Some(picture) = self.pictures.remove(&key) {
                 self.renderer.override_image(&picture.data, None);
-                let_go_aside(picture.texture);
+                let bytes = if counted.insert(picture.id) { picture.kept.bytes() } else { 0 };
+                let_go_aside(picture.texture, bytes);
             }
         }
         self.drop_sheets();
@@ -6666,23 +6680,45 @@ fn wrap_picture(device: &wgpu::Device, resource: ID3D12Resource, (width, height)
 /// Lets go of `texture` on a thread of its own, one after another, as this may
 /// be all that's left of a photo by now, and the driver takes up to a
 /// millisecond to free one, dozens at a time as photos past their room go. As
-/// long again passes before the next, for others the driver has wait meanwhile
-fn let_go_aside(texture: wgpu::Texture) {
-    fn let_go(texture: wgpu::Texture) {
+/// long again passes before the next, for others the driver has wait meanwhile,
+/// but for a view that's still, whose sharper photos wait for it.
+/// `bytes` are gone with it, see `leaving`
+fn let_go_aside(texture: wgpu::Texture, bytes: usize) {
+    fn let_go((texture, bytes): (wgpu::Texture, usize)) {
         let began = std::time::Instant::now();
         drop(texture);
-        std::thread::sleep(began.elapsed().min(std::time::Duration::from_millis(5)));
+        LEAVING.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+        if SPARINGLY.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(began.elapsed().min(std::time::Duration::from_millis(5)));
+        }
         #[cfg(test)]
         LET_GO_ASIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    static GONE: std::sync::OnceLock<Option<std::sync::mpsc::Sender<wgpu::Texture>>> = std::sync::OnceLock::new();
+    static GONE: std::sync::OnceLock<Option<std::sync::mpsc::Sender<(wgpu::Texture, usize)>>> = std::sync::OnceLock::new();
     let gone = GONE.get_or_init(|| {
-        let (gone, textures) = std::sync::mpsc::channel::<wgpu::Texture>();
+        let (gone, textures) = std::sync::mpsc::channel::<(wgpu::Texture, usize)>();
         std::thread::Builder::new().name("ligma textures".into()).spawn(move || textures.into_iter().for_each(let_go)).ok().map(|_| gone)
     });
     if let Some(gone) = gone {
-        let _ = gone.send(texture);
+        LEAVING.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        if gone.send((texture, bytes)).is_err() {
+            LEAVING.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
     }
+}
+
+static SPARINGLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether photos are freed with time between them, see `let_go_aside`
+pub fn free_sparingly(sparingly: bool) {
+    SPARINGLY.store(sparingly, std::sync::atomic::Ordering::Relaxed);
+}
+
+static LEAVING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Bytes of photos let go of that are yet to be freed
+pub fn leaving() -> usize {
+    LEAVING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// In tests, how many were
