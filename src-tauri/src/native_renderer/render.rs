@@ -13377,11 +13377,13 @@ impl Painter {
                 }
             }
         }
-        // The coarse level has room of its own
+        // The coarse level has room of its own, and more on the biggest
+        // screens, or one the view needs would go to be drawn again for good
         let mut kept: Vec<(u64, TileKey)> = self.tiles.iter().filter(|(key, _)| key.px == coarse).map(|(key, tile)| (tile.used, *key)).collect();
-        if kept.len() > COARSE_TILES {
+        let most = COARSE_TILES.max(kept.iter().filter(|(used, _)| *used == frame).count());
+        if kept.len() > most {
             kept.sort_unstable_by_key(|(used, _)| std::cmp::Reverse(*used));
-            for (_, key) in kept.split_off(COARSE_TILES) {
+            for (_, key) in kept.split_off(most) {
                 if let Some(tile) = self.tiles.remove(&key) {
                     self.drop_tile(tile);
                 }
