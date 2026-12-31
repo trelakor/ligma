@@ -259,6 +259,14 @@ pub struct Header {
     /// Outline mode's background, 0xRRGGBB, or -1
     #[serde(default = "no_outline")]
     pub outline: f64,
+    /// Where its outlines are: 0 among what's drawn over the canvas, 1 there
+    /// but for `outlines.rs` to draw, 2 those of the whole page had before,
+    /// 3 those of the last frame that had its own
+    #[serde(default)]
+    pub outlines: u32,
+    /// Its outlines alone, of a view not to be shown, for the frames after
+    #[serde(default)]
+    pub whole: Option<Whole>,
     /// Figma's canvas in the tab, in CSS pixels
     pub cx: f64,
     pub cy: f64,
@@ -279,6 +287,18 @@ pub struct Header {
     /// `pageLog` in page_hook.js
     #[serde(default)]
     pub page: Option<serde_json::Value>,
+}
+
+/// A view Figma drew all of the page's outlines in, or a part of them, as
+/// `ox`, `oy` and `scale` of `Header`
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Whole {
+    pub ox: f64,
+    pub oy: f64,
+    pub scale: f64,
+    /// Which part it is, of how many
+    pub nth: u32,
+    pub of: u32,
 }
 
 /// A part of the scene Figma draws apart, for it to move without the scene

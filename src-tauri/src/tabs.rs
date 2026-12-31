@@ -1224,7 +1224,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         if crate::native_renderer::leaves_worker_idle() {
             scripts = scripts.page_script(crate::native_renderer::IDLE_WORKER_JS);
         }
-        scripts = scripts.page_script(crate::native_renderer::PAGE_HOOK_JS);
+        scripts = scripts.page_script(crate::native_renderer::PAGE_HOOK_JS).page_script(crate::native_renderer::OUTLINES_JS);
         if crate::native_renderer::lets_go_of_image_files() {
             scripts = scripts.page_script(crate::native_renderer::IMAGE_FILES_JS);
         }

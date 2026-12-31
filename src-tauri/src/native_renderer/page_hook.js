@@ -918,7 +918,9 @@ onmessage = async (event) => {
   // What Figma drew the canvas from last, which is another for another page
   let canvasRoot = null;
   function send(f, edited) {
-    watchView(f);
+    // A frame of the whole page's outlines isn't shown
+    const unseen = hook.outlines?.gathering();
+    if (!unseen) watchView(f);
     const whole = rect ?? measure() ?? [0, 0, innerWidth, innerHeight];
     const [cx, cy, cw, ch] = inWindow(whole);
     const dpr = f.devicePixelRatio ?? devicePixelRatio;
@@ -929,8 +931,8 @@ onmessage = async (event) => {
     try {
       settings = window.__ligmaNative?.settings?.() ?? null;
       const { scale = 1, offset } = f.canvasToPixels ?? {};
-      guides = window.__ligmaNative?.guides?.([-(offset?.x ?? 0) / scale, -(offset?.y ?? 0) / scale, (whole[2] * dpr) / scale, (whole[3] * dpr) / scale], edited || f.canvasRootNodeId !== canvasRoot, f.updateMode === 0);
-      canvasRoot = f.canvasRootNodeId;
+      if (!unseen) guides = window.__ligmaNative?.guides?.([-(offset?.x ?? 0) / scale, -(offset?.y ?? 0) / scale, (whole[2] * dpr) / scale, (whole[3] * dpr) / scale], edited || f.canvasRootNodeId !== canvasRoot, f.updateMode === 0);
+      if (!unseen) canvasRoot = f.canvasRootNodeId;
     } catch {}
     // While a frame's dragged or an auto layout's items slide, Figma draws
     // the scene in parts, so they move without it being sent again, and the
@@ -945,6 +947,12 @@ onmessage = async (event) => {
           masks: Array.from(layer.maskAlphaRootIds ?? []),
         }))
       : undefined;
+    const view = {
+      // From the corner of the canvas's part in the window
+      ox: (f.canvasToPixels?.offset?.x ?? 0) - (cx - whole[0]) * dpr,
+      oy: (f.canvasToPixels?.offset?.y ?? 0) - (cy - whole[1]) * dpr,
+      scale: f.canvasToPixels?.scale ?? 1,
+    };
     const header = headed(
       JSON.stringify({
         session,
@@ -953,10 +961,7 @@ onmessage = async (event) => {
         root: layers ? staticLayer.treeRootId : f.canvasRootNodeId,
         layers,
         released: Array.from(f.releasedNodeIds ?? []),
-        // From the corner of the canvas's part in the window
-        ox: (f.canvasToPixels?.offset?.x ?? 0) - (cx - whole[0]) * dpr,
-        oy: (f.canvasToPixels?.offset?.y ?? 0) - (cy - whole[1]) * dpr,
-        scale: f.canvasToPixels?.scale ?? 1,
+        ...(hook.outlines?.header(view) ?? view),
         dpr,
         bg: [color.red ?? 0, color.green ?? 0, color.blue ?? 0, color.alpha ?? 0],
         checker: f.checkerboardStyle ?? 0,
@@ -978,8 +983,10 @@ onmessage = async (event) => {
     // which for a whole scene held the page up for tens of milliseconds
     const chunks = [header, ...forestParts(f.renderTreeForest), ui];
     hook.sent++;
+    hook.outlines?.sent(f, edited, ui.length);
     if (ring(chunks)) {
       lost.frames = 0;
+      if (unseen) return;
       // Handed over by now, whatever comes of this
       try {
         sentFrame(seq, viewOf(f, whole, dpr));
@@ -1069,7 +1076,8 @@ onmessage = async (event) => {
     // during that: comment pins are placed next in the same frame, and told
     // any later they'd be a frame behind
     app.onFrame = function () {
-      const result = ownFrame.apply(this, arguments);
+      const run = () => ownFrame.apply(this, arguments);
+      const result = hook.outlines ? hook.outlines.frame(run) : run();
       lead();
       return result;
     };

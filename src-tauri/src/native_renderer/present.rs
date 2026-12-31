@@ -44,6 +44,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::Threading::WaitForSingleObjectEx;
 
 use super::draw::Counts;
+use super::outlines::Shown;
 use super::overlay::Overlay;
 use super::render::View;
 use super::stats;
@@ -513,8 +514,8 @@ impl Hub {
     }
 
     /// Frame `seq` of the render tree: its view, what Figma draws over the
-    /// canvas in it, whether it `edits` the scene, and how long it took
-    pub fn frame_view(&self, seq: u64, view: View, overlay: Overlay, edits: bool, made: Option<Made>) {
+    /// canvas in it, and in outline mode the outlines, whether it `edits` the scene, and how long it took
+    pub fn frame_view(&self, seq: u64, view: View, overlay: Overlay, outlines: Option<Shown>, edits: bool, made: Option<Made>) {
         let mut frames = self.frames.lock().unwrap();
         // Lost track: those before go
         if frames.back().is_some_and(|last| last.seq >= seq) {
@@ -523,7 +524,7 @@ impl Hub {
             self.page_says.store(false, Ordering::Relaxed);
         }
         let nth = self.came.fetch_add(1, Ordering::Relaxed) + 1;
-        frames.push_back(FrameView { nth, seq, view: view.clone(), overlay, edits, made, came: Instant::now() });
+        frames.push_back(FrameView { nth, seq, view: view.clone(), overlay, outlines, edits, made, came: Instant::now() });
         while frames.len() > 256 {
             frames.pop_front();
         }
@@ -548,7 +549,7 @@ impl Hub {
     fn pick(&self, seq: u64, timed: u64) -> Result<Picked, Option<Duration>> {
         let mut frames = self.frames.lock().unwrap();
         if frames.is_empty() {
-            return self.view.lock().unwrap().clone().map(|view| Picked { view, overlay: None, nth: timed, seq, oldest: None, wait: None, gate: None }).ok_or(None);
+            return self.view.lock().unwrap().clone().map(|view| Picked { view, overlay: None, outlines: None, nth: timed, seq, oldest: None, wait: None, gate: None }).ok_or(None);
         }
         let mut take = None;
         let mut wait = None;
@@ -563,7 +564,8 @@ impl Hub {
             // what's drawn moves with the view either way
             let waited = frame.came.elapsed();
             let still = Some(&frame.view) == latest.as_ref() && (i == 0 || frames[i - 1].view == frame.view);
-            if frame.edits && still && frame.seq > seq && waited < EDIT_HOLD {
+            // Outline mode shows nothing of the scene
+            if frame.edits && frame.view.outline().is_none() && still && frame.seq > seq && waited < EDIT_HOLD {
                 wait = Some(EDIT_HOLD - waited);
                 break;
             }
@@ -583,7 +585,7 @@ impl Hub {
         let oldest = frames.iter().take(take + 1).filter(|frame| frame.nth > timed).find_map(|frame| frame.made);
         frames.drain(..take);
         let frame = frames.front().ok_or(wait)?;
-        Ok(Picked { view: frame.view.clone(), overlay: frame.overlay.clone(), nth: frame.nth, seq: frame.seq, oldest, wait, gate })
+        Ok(Picked { view: frame.view.clone(), overlay: frame.overlay.clone(), outlines: frame.outlines.clone(), nth: frame.nth, seq: frame.seq, oldest, wait, gate })
     }
 
     /// Waits till the page has drawn frame `seq`, or `until`
@@ -625,12 +627,16 @@ pub struct Canvas {
     pub at: (i32, i32),
 }
 
+/// What's over the scene, by its ids
+type Over = (Option<u32>, Option<u64>);
+
 struct FrameView {
     /// See `Hub::came`
     nth: u64,
     seq: u64,
     view: View,
     overlay: Overlay,
+    outlines: Option<Shown>,
     edits: bool,
     made: Option<Made>,
     came: Instant,
@@ -639,6 +645,7 @@ struct FrameView {
 struct Picked {
     view: View,
     overlay: Overlay,
+    outlines: Option<Shown>,
     nth: u64,
     seq: u64,
     oldest: Option<Made>,
@@ -1288,6 +1295,8 @@ pub struct Screen {
     /// Handed each frame the window shows, for tests
     #[cfg(test)]
     pub tap: Option<Tap>,
+    /// Draws outline mode's outlines, once it's been on
+    outlines: Option<super::outlines::Pass>,
     /// The last let go of
     _spares: super::spares::Kept,
 }
@@ -1433,6 +1442,7 @@ impl Screen {
             cleaned: Instant::now(),
             #[cfg(test)]
             tap: None,
+            outlines: None,
             _spares: spares,
         };
         screen.wrap_buffers()?;
@@ -1606,7 +1616,7 @@ impl Screen {
         // shown the moment one's back till it's drawn again, not nothing
         let mut left: Vec<(Arc<Snapshot>, View, Instant)> = Vec::new();
         // What's shown: the snapshot, the view, what's over it and the size
-        let mut shown: Option<(u64, View, Option<u32>, (u32, u32))> = None;
+        let mut shown: Option<(u64, View, Over, (u32, u32))> = None;
         let mut seen = 0;
         // Whether the swap chain has room for a frame already waited for
         let mut room = false;
@@ -1614,7 +1624,7 @@ impl Screen {
         let mut held: Option<Instant> = None;
         // What the last frame shown whole looked like, and what was shown
         // as of it, see `Look`
-        let mut look: Option<(Look, (u64, View, Option<u32>, (u32, u32)))> = None;
+        let mut look: Option<(Look, (u64, View, Over, (u32, u32)))> = None;
         while !hub.stop.load(Ordering::Relaxed) {
             // Asked each time, as with nothing new to show no frame would fail,
             // and what's shown may be gone from the screen
@@ -1691,7 +1701,7 @@ impl Screen {
             }
             drop(taking);
             let picked = current.as_ref().ok_or(None).and_then(|snapshot| hub.pick(snapshot.changes, self.timed).map(|picked| (snapshot.clone(), picked)));
-            let (snapshot, Picked { view, overlay, nth, seq, oldest, wait, gate }) = match picked {
+            let (snapshot, Picked { view, overlay, outlines, nth, seq, oldest, wait, gate }) = match picked {
                 Ok(picked) => picked,
                 Err(wait) => {
                     // The render thread pokes once there's more, and the GPU
@@ -1742,10 +1752,10 @@ impl Screen {
                 // As it was last seen, out of date or not
                 let (pieces, ..) = cover_over(&kept.layers, kept.layers.len(), kept.content, &kept_view, self.size);
                 let _ = self.place(placed(&hub, &kept_view));
-                self.frame(&kept, &pieces, &kept_view, None, kept.changes, None);
+                self.frame(&kept, &pieces, &kept_view, (None, None), kept.changes, None);
                 self.tab_drawn();
                 room = false;
-                shown = Some((kept.serial, kept_view.clone(), None, self.size));
+                shown = Some((kept.serial, kept_view.clone(), Over::default(), self.size));
                 look = None;
                 complete = Some(kept);
                 complete_view = Some(kept_view);
@@ -1762,7 +1772,8 @@ impl Screen {
                 shown = None;
                 look = None;
             }
-            let now = (snapshot.serial, view.clone(), overlay.as_ref().map(|drawn| drawn.unique_id()), self.size);
+            let over: Over = (overlay.as_ref().map(|drawn| drawn.unique_id()), outlines.as_ref().map(Shown::id));
+            let now = (snapshot.serial, view.clone(), over, self.size);
             if shown.as_ref() == Some(&now) {
                 // Nothing to show that isn't on screen already, so it's
                 // not waiting for anything
@@ -1770,6 +1781,27 @@ impl Screen {
                 self.let_go_of_read();
                 drop(snapshot);
                 seen = hub.wait(seen, self.longest(wait));
+                continue;
+            }
+            // Nothing of the scene shows in outline mode, so nothing of it's
+            // waited for
+            if view.outline().is_some() {
+                hub.shown_seq.store(seq, Ordering::Relaxed);
+                self.frame(&snapshot, &[], &view, (overlay.as_ref(), outlines.as_ref()), seq, gate.map(|gate| (&*hub, gate)));
+                (room, held, look, shown) = (false, None, None, Some(now));
+                // Nothing's drawn any more, so nor is it kept here
+                if snapshot.layers.is_empty() {
+                    (complete, current_clean) = (None, None);
+                }
+                let mut whole_tab = hub.whole_tab.lock().unwrap();
+                if *whole_tab != snapshot.tab {
+                    whole_tab.clone_from(&snapshot.tab);
+                    drop(whole_tab);
+                    if self.place(placed(&hub, &view)) {
+                        shown = None;
+                    }
+                    self.tab_drawn();
+                }
                 continue;
             }
             // Each frame is of one snapshot, all of one moment of the page,
@@ -1879,7 +1911,7 @@ impl Screen {
             if hole.is_some() && !again {
                 path = 3;
             }
-            let then = (source.serial, view.clone(), overlay.as_ref().map(|drawn| drawn.unique_id()), self.size);
+            let then = (source.serial, view.clone(), over, self.size);
             if shown.as_ref() == Some(&then) {
                 // As on screen already, till what's new to the view's
                 // waited for long enough
@@ -1917,7 +1949,7 @@ impl Screen {
             drop(choosing);
             #[cfg(test)]
             WHOLE_BY.lock().unwrap().iter_mut().for_each(|shown| shown.push((seq, whole_by, super::render::TILES_DRAWN[0].load(Ordering::Relaxed))));
-            self.frame(&source, &pieces, &view, overlay.as_ref(), seq, gate.map(|gate| (&*hub, gate)));
+            self.frame(&source, &pieces, &view, (overlay.as_ref(), None), seq, gate.map(|gate| (&*hub, gate)));
             complete_view = Some(view.clone());
             room = false;
             look = looks.map(|looks| (looks, then.clone()));
@@ -2028,10 +2060,30 @@ impl Screen {
         read.then(|| Canvas { rgba, size, at: ((view.cx * view.dpr).round() as i32, (view.cy * view.dpr).round() as i32) })
     }
 
+    /// Draws outline mode's outlines on its background in the swap chain's
+    /// buffer `index`, ahead of what goes over them. False if it couldn't,
+    /// when Figma's are drawn from then on
+    fn outline(&mut self, index: u32, shown: &Shown, background: Color4f, view: &View) -> bool {
+        if super::outlines::failed() {
+            return false;
+        }
+        let mut draw = || -> Result<(), String> {
+            if self.outlines.is_none() {
+                let mut device: Option<ID3D12Device> = None;
+                unsafe { self.queue.GetDevice(&mut device) }.map_err(|error| error.to_string())?;
+                self.outlines = Some(super::outlines::Pass::new(&device.ok_or("no device")?)?);
+            }
+            let target = unsafe { self.swap_chain.GetBuffer(index) }.map_err(|error| error.to_string())?;
+            let pass = self.outlines.as_mut().ok_or("no pass")?;
+            pass.draw(&self.queue, &target, [background.r, background.g, background.b, background.a], shown, view, self.size, (&self.fence, self.frames + 1))
+        };
+        draw().map_err(|error| super::outlines::fail(&error)).is_ok()
+    }
+
     /// Shows `pieces` of `snapshot` at `view`, and what Figma draws over it
     /// in frame `seq`, presented once the page has drawn the frame `gate` is
     /// for, as the GPU draws it meanwhile
-    fn frame(&mut self, snapshot: &Snapshot, pieces: &[Piece], view: &View, overlay: Option<&Picture>, seq: u64, gate: Option<(&Hub, (u64, Instant))>) {
+    fn frame(&mut self, snapshot: &Snapshot, pieces: &[Piece], view: &View, (overlay, outlines): (Option<&Picture>, Option<&Shown>), seq: u64, gate: Option<(&Hub, (u64, Instant))>) {
         let framing = super::span::span("frame");
         let start = Instant::now();
         self.drew = start;
@@ -2044,10 +2096,11 @@ impl Screen {
             images[piece.layer] = self.image(&snapshot.layers[piece.layer].tex);
         }
         let size = self.size;
+        let painting = super::span::span("paint");
+        let outlined = outlines.zip(view.outline()).is_some_and(|(shown, background)| self.outline(index as u32, shown, background, view));
         let (surface, _) = &mut self.buffers[index];
         let canvas = surface.canvas();
-        let painting = super::span::span("paint");
-        let counts = self.patterns.paint(canvas, snapshot, &images, pieces, view, size);
+        let counts = if outlined { Counts::default() } else { self.patterns.paint(canvas, snapshot, &images, pieces, view, size) };
         if let Some(overlay) = overlay {
             let (sx, sy) = view.stretch(size);
             canvas.save();
@@ -2459,7 +2512,7 @@ mod tests {
         let hub = Hub::new();
         let mut timed = 0;
         let mut times = |seq: u64| {
-            hub.frame_view(seq, view(seq as f64, 1.0), None, false, Some(Made { at: seq as f64, figma: 1.0 }));
+            hub.frame_view(seq, view(seq as f64, 1.0), None, None, false, Some(Made { at: seq as f64, figma: 1.0 }));
             let picked = hub.pick(seq, timed).ok().unwrap();
             timed = picked.nth;
             // Picked again with nothing new, it isn't timed again

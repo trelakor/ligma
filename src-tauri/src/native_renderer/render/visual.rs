@@ -27,6 +27,7 @@ mod memory;
 mod moving;
 mod opening;
 mod others;
+mod outlined;
 mod overlays;
 mod page;
 mod picture;

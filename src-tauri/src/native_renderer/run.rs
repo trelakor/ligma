@@ -477,6 +477,7 @@ fn take_frames(ctx: Arc<Ctx>) {
         ahead: u64,
         /// Its own, as each tab's frames refer back to the ones before
         overlay: Option<super::overlay::Decoder>,
+        outlines: super::outlines::Kept,
     }
     let new = || Tab { overlay: super::overlay::Decoder::new(), ..Default::default() };
     let give_up = |why: &str| {
@@ -615,7 +616,7 @@ fn take_frames(ctx: Arc<Ctx>) {
             state.next = Some(seq + 1);
             state.gap = None;
             let shown = seq <= state.ahead;
-            pass_on(&ctx, &mut state.overlay, frame, state.since, shown);
+            pass_on(&ctx, &mut state.overlay, &mut state.outlines, frame, state.since, shown);
         }
         waits = state.next.is_none() || !state.pending.is_empty();
         if let Some((key, width)) = state.overlay.as_mut().and_then(super::overlay::Decoder::wanted) {
@@ -691,15 +692,42 @@ fn answer_sample(ctx: &Ctx, body: &[u8]) {
 /// Hands `frame`, the next in order, to the render and present threads,
 /// the present thread unless it's `shown` already (see `show_ahead`).
 /// Frames sent before `since`, in ms since 1970, aren't timed
-fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, mut frame: super::tree::Frame, since: f64, shown: bool) {
+fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, outlines: &mut super::outlines::Kept, mut frame: super::tree::Frame, since: f64, shown: bool) {
     if !ctx.tree.swap(true, Ordering::Relaxed) {
         super::mark(|| "drawing Figma's render tree".into());
         ctx.tabs.tell();
     }
     // Read even where it's shown already, as the next may refer back to it
-    let drawn = overlay.as_mut().and_then(|overlay| overlay.decode(frame.ui(), frame.place(), frame.header.guides.as_deref()));
-    if !shown {
-        show(ctx, drawn, &frame, since);
+    let guides = frame.header.guides.as_deref();
+    let (drawn, outlined) = match overlay.as_mut() {
+        Some(overlay) if frame.header.outlines == 1 || frame.header.whole.is_some() => {
+            let whole = frame.header.whole.as_ref();
+            let place = whole.map_or_else(|| frame.place(), |whole| super::overlay::Place { scale: whole.scale, origin: (whole.ox, whole.oy), ..frame.place() });
+            let (drawn, set) = overlay.decode_outlined(frame.ui(), place, guides);
+            match (set, whole) {
+                (Some(set), None) => outlines.own(set, place),
+                (Some(set), Some(whole)) => outlines.part(set, place, whole),
+                (None, _) => super::outlines::fail("they couldn't be read"),
+            }
+            (drawn, outlines.shown(place, whole.is_none()))
+        }
+        Some(overlay) => (overlay.decode(frame.ui(), frame.place(), guides), match frame.header.outlines {
+            2 | 3 => outlines.shown(frame.place(), frame.header.outlines == 3),
+            _ => None,
+        }),
+        None => (None, None),
+    };
+    if frame.header.outline < 0.0 {
+        *outlines = Default::default();
+    }
+    if super::outlines::failed() && frame.header.outlines > 0 {
+        if let Some(webview) = current(ctx) {
+            let _ = webview.eval("window.__ligmaHook?.outlines?.off()");
+        }
+    }
+    // Outlines alone are for the frames after, and not of a view to show
+    if !shown && frame.header.whole.is_none() {
+        show(ctx, drawn, outlined, &frame, since);
     }
     frame.hold = ctx.requests.hold(&frame);
     let _ = ctx.messages.send(Msg::Frame(Box::new(frame)));
@@ -709,13 +737,13 @@ fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, mut frame: 
 /// as drawn so far, while a frame before it hasn't come: its scene waits
 /// for that one, or for the whole scene again
 fn show_ahead(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: &super::tree::Frame) {
-    if ctx.tree.load(Ordering::Relaxed) {
+    if ctx.tree.load(Ordering::Relaxed) && frame.header.whole.is_none() {
         let drawn = overlay.as_mut().and_then(|overlay| overlay.decode_ahead(frame.ui(), frame.place(), frame.header.guides.as_deref()));
-        show(ctx, drawn, frame, f64::INFINITY);
+        show(ctx, drawn, None, frame, f64::INFINITY);
     }
 }
 
-fn show(ctx: &Ctx, drawn: super::overlay::Overlay, frame: &super::tree::Frame, since: f64) {
+fn show(ctx: &Ctx, drawn: super::overlay::Overlay, outlines: Option<super::outlines::Shown>, frame: &super::tree::Frame, since: f64) {
     let view = frame.view();
     follow_canvas(ctx, &view);
     // Figma's part: from the input it answers, or from the start of the
@@ -733,7 +761,7 @@ fn show(ctx: &Ctx, drawn: super::overlay::Overlay, frame: &super::tree::Frame, s
         };
         super::present::Made { at: frame.header.at, figma: figma.max(0.0) as f32 }
     }).filter(|_| frame.header.at >= since);
-    ctx.hub.frame_view(frame.header.seq, view, drawn, frame.edits(), made);
+    ctx.hub.frame_view(frame.header.seq, view, drawn, outlines, frame.edits(), made);
     super::render::trace(|| format!("frame {} came {:.1}ms after Figma sent it ox={:.2} oy={:.2} sent={:.2} page={}", frame.header.seq, super::render::since_epoch_ms() - frame.header.at, frame.header.ox, frame.header.oy, frame.header.at, frame.header.page.as_ref().map_or_else(String::new, |page| page.to_string())));
 }
 
@@ -749,6 +777,7 @@ const REPLAY_SETTLE: Duration = Duration::from_millis(2000);
 /// the drag started, as Figma sending it again would
 fn replay_frames(ctx: Arc<Ctx>, replay: super::replay::Replay) {
     let mut overlay = super::overlay::Decoder::new();
+    let mut outlines = super::outlines::Kept::default();
     let framing = || ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
     // Once the tab hands frames over
     let tab = loop {
@@ -783,7 +812,7 @@ fn replay_frames(ctx: Arc<Ctx>, replay: super::replay::Replay) {
             frame.header.seq = seq;
             frame.header.at = super::render::since_epoch_ms();
             frame.tab.clone_from(&tab);
-            pass_on(&ctx, &mut overlay, frame, since, false);
+            pass_on(&ctx, &mut overlay, &mut outlines, frame, since, false);
         }
         true
     };

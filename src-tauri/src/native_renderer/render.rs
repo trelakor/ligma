@@ -2117,6 +2117,9 @@ const FRAMES_A_PASS_MOST: Duration = Duration::from_millis(250);
 /// many bytes. Then those needed longest ago go, never any in view, down
 /// to three quarters of it, so it's seldom
 const IMAGES_BUDGET: usize = 128 << 20;
+/// How long what's drawn of a scene is kept once outline mode's on, for when
+/// it's only looked at a moment
+const OUTLINED_KEPT: Duration = Duration::from_secs(5);
 /// And past that at most, four times what came back after it was let go since the
 /// view last rested, in a quarter of the GPU memory that's free. Going round
 /// a file, what any one view needs is well past the budget, so each let go of
@@ -3294,6 +3297,9 @@ pub struct Painter {
     closed: Vec<Arc<str>>,
     /// One closed since what only those had was let go of
     closed_since: bool,
+    /// Since when the view's been in outline mode, and whether what's drawn is
+    /// still held
+    outlined: Option<(Instant, bool)>,
     /// Whether the tab's tree is kept as another's drawn, till it's unparked
     park: bool,
     /// Units drawn small at powers of two, on pages of their own, for the
@@ -3703,6 +3709,7 @@ impl Painter {
             tab: None,
             whole_sum: None,
             parked: Vec::new(),
+            outlined: None,
             closed: Vec::new(),
             closed_since: false,
             park: true,
@@ -4053,7 +4060,7 @@ impl Painter {
                 Some(Duration::ZERO)
             } else {
                 self.filling = true;
-                let next = self.fill();
+                let next = if self.is_outlined() { None } else { self.fill() };
                 self.filling = false;
                 next
             };
@@ -4219,6 +4226,27 @@ impl Painter {
             #[cfg(test)]
             self.rested(next);
         }
+    }
+
+    /// Whether the view's in outline mode, which shows nothing of the scene, so
+    /// nothing of it's drawn. What's drawn and its images are let go of once
+    /// it's been for `OUTLINED_KEPT`, and had again as it's left, as with a tab
+    /// that's drawn anew
+    fn is_outlined(&mut self) -> bool {
+        if self.view.as_ref().is_none_or(|view| view.outline().is_none()) {
+            self.outlined = None;
+            return false;
+        }
+        let (since, held) = *self.outlined.get_or_insert((Instant::now(), true));
+        if held && since.elapsed() >= OUTLINED_KEPT {
+            self.outlined = Some((since, false));
+            trace(|| "nothing of the scene's kept in outline mode".into());
+            self.forget_drawn();
+            self.let_go_of_images();
+            *self.hub.clean.lock().unwrap() = None;
+            self.publish();
+        }
+        true
     }
 
     /// Nothing's left to draw or let go of soon, so it's only woken by what
@@ -8488,6 +8516,11 @@ impl Painter {
         if !self.parked.is_empty() {
             return self.trim();
         }
+        self.let_go_of_images();
+    }
+
+    /// Lets go of all images, and all that's kept to draw with
+    fn let_go_of_images(&mut self) {
         let keys: Vec<String> = self.images.keys().cloned().collect();
         self.forget_images(&keys);
         self.images.clear();

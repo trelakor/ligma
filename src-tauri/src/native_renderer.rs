@@ -71,6 +71,8 @@ mod images;
 #[cfg(windows)]
 mod monitor;
 #[cfg(windows)]
+mod outlines;
+#[cfg(windows)]
 mod overlay;
 #[cfg(windows)]
 mod overlay_icons;
@@ -243,6 +245,10 @@ pub const PAGE_HOOK_JS: &str = concat!(
     include_str!("native_renderer/page_hook.js"),
     "\n})();\n",
 );
+
+/// And after that, how it goes about outline mode
+#[cfg(windows)]
+pub const OUTLINES_JS: &str = include_str!("native_renderer/outlines.js");
 
 /// And after that, where it `lets_go_of_image_files`
 #[cfg(windows)]

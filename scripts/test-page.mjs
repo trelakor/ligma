@@ -1,5 +1,5 @@
 // What Ligma's canvas renderer runs in Figma's page, page_hook.js, page.js,
-// stats_panel.js, image_files.js and idle_worker.js, against stand-ins for the
+// stats_panel.js, image_files.js, idle_worker.js and outlines.js, against stand-ins for the
 // page, in node alone:
 //
 //   npm run test:page
@@ -9,7 +9,7 @@
 // all of a wide frame's layers at once, or work while nothing's traced or the
 // tab's hidden. Then what each frame Figma sends costs its page, by what's
 // going on, is counted. Takes another page_hook.js, page.js,
-// stats_panel.js, modules.rs, image_files.js and idle_worker.js to run
+// stats_panel.js, modules.rs, image_files.js, idle_worker.js and outlines.js to run
 // instead, to compare with
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -31,6 +31,7 @@ const statsCode = read(process.argv[4] ?? path.join(from, "stats_panel.js"));
 const modulesCode = read(process.argv[5] ?? path.join(from, "../modules.rs")).match(/const PAGE_JS: &str = r##"([\s\S]*?)"##;/)[1];
 const filesCode = read(process.argv[6] ?? path.join(from, "image_files.js"));
 const idleCode = read(process.argv[7] ?? path.join(from, "idle_worker.js"));
+const outlinesCode = read(process.argv[8] ?? path.join(from, "outlines.js"));
 
 const page = globalThis;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1981,6 +1982,148 @@ await check("image files are left alone where Figma's engine isn't as expected",
     is([!!imageFiles.off, imageFiles.letGo, value(held.get("h1")).length, reads.length], [true, 0, 20000, 0], what);
     ok(length(held.get("h1")) >= 20000, what);
   }
+});
+// Figma's outline mode, which it draws `each` bytes of a frame, as its canvas
+// view has it, and the message it shows as it's switched
+const outline = { on: false, each: 0, told: new Set(), messages: 0, counted: 0 };
+class Setting {
+  handle = 5;
+  getCopy() {
+    return outline.on;
+  }
+  subscribeFromJs(run) {
+    outline.told.add(run);
+  }
+}
+modules[2].view.canvasViewState = () => ({ activeCanvasRetinaMode: preference(false), showFrameGridsViewOnly: preference(false), showOutlines: new Setting() });
+outline.told.add(() => page.quiet || outline.messages++);
+const act = function (action) {
+  // reportUnregisteredTrigger
+  if (action !== "toggle-outlines") throw new Error(action);
+  page._fullscreen_.logFullscreenActionToDatadogRum(action);
+  outline.on = !outline.on;
+  outline.drawn = false;
+  for (const run of outline.told) run();
+};
+page._fullscreen_.logFullscreenActionToDatadogRum = () => outline.counted++;
+modules[4] = { a: act };
+sources[4] = '{source:"cpp"},x.reportUnregisteredTrigger(e),x.triggerAction(e)';
+// By its source, as it's looked for by that
+page.quiet = false;
+modules[5] = { a: (0, eval)("(function c(e){quiet=!0;try{e()}finally{quiet=!1}})") };
+sources[5] = 'type:"settings_changed" fileLoadTime';
+const outlined = (() => {
+  const { getViewportInfo, updateViewportInfo, logFullscreenActionToDatadogRum } = page._fullscreen_;
+  // Another of Figma's app, which the hook hasn't followed yet
+  const app = { getViewportInfo, updateViewportInfo, logFullscreenActionToDatadogRum };
+  const figma = page.figma;
+  const box = { x: -10000, y: -5000, width: 20000, height: 10000 };
+  const viewport = {
+    zoom: 1,
+    center: { x: 0, y: 0 },
+    get bounds() {
+      const [width, height] = [1600 / this.zoom, 1000 / this.zoom];
+      return { x: this.center.x - width / 2, y: this.center.y - height / 2, width, height };
+    },
+  };
+  let at = "";
+  // Figma's own part of a page's frame: it sends one only as something's new
+  const draw = (more = {}) => {
+    const now = JSON.stringify([viewport.zoom, viewport.center, outline.on]);
+    if (now === at && !more.renderTreeForest) return;
+    at = now;
+    const { zoom, center } = viewport;
+    info = { ...info, offsetX: center.x, offsetY: center.y, zoomScale: zoom };
+    send(frame({ canvasToPixels: { scale: zoom, offset: { x: 800 - center.x * zoom, y: 500 - center.y * zoom } }, uiCommands: new Uint8Array(1800 + (outline.on ? outline.each : 0)), ...more }));
+  };
+  let more = {};
+  app.onFrame = () => draw(more);
+  return {
+    viewport,
+    start() {
+      Object.assign(figma, { viewport, currentPage: { ...figma.currentPage, children: [{ absoluteBoundingBox: box, absoluteRenderBounds: box }] } });
+      (0, eval)(outlinesCode);
+      page._fullscreen_ = app;
+      Object.assign(hook, { toWorker: false, pushTo: "/secret/" });
+      send(frame());
+      taken();
+    },
+    // A frame of the page's, and what was sent in it
+    frame(changes = {}) {
+      more = changes;
+      parts = [];
+      app.onFrame();
+      more = {};
+      const sent = [];
+      take();
+      for (const { flags, bytes } of parts.splice(0)) if (!(flags & 6)) sent.push(JSON.parse(Buffer.from(bytes.subarray(4, 4 + new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true))).toString()));
+      return sent.map(({ outlines, whole, scale, ox, ui }) => ({ outlines, whole, scale, ox, ui }));
+    },
+    user: () => new Setting().getCopy(),
+    toggle: () => act("toggle-outlines"),
+  };
+})();
+await check("outlines come with each frame while there are few of them", async () => {
+  outlined.start();
+  outlined.frame();
+  is([outlined.user(), outline.on, hook.outlines.gathering()], [false, false, false], "outline mode");
+  outlined.toggle();
+  outline.each = 100_000;
+  for (let i = 0; i < 5; i++) {
+    outlined.viewport.center = { x: i, y: 0 };
+    is(outlined.frame().map(({ outlines, whole, ui }) => [outlines, !!whole, ui]), [[1, false, 101_800]], "a frame");
+  }
+  is([outline.messages, outline.counted], [1, 1], "messages, and actions counted");
+});
+await check("once they take long the whole page's are had, in a frame at the view before, and none after", async () => {
+  outline.each = 600_000;
+  outlined.viewport.center = { x: 100, y: 0 };
+  is(outlined.frame().map(({ outlines }) => outlines), [1], "the first with many");
+  await wait(1300);
+  const [whole, after] = outlined.frame();
+  ok(whole?.whole, "not gone over once nothing's touched for a second");
+  is([whole.scale, whole.ox, whole.whole.nth, whole.whole.of], [1, 700, 0, 1], "it's at the view before");
+  ok(Math.abs(whole.whole.scale - 0.076) < 1e-6, `all of the page at ${whole.whole.scale}`);
+  is([after.outlines, after.ui, after.scale, outlined.viewport.zoom, outlined.viewport.center], [2, 1800, 1, 1, { x: 100, y: 0 }], "the frame after");
+  is([outline.on, outlined.user(), outline.messages, outline.counted], [false, true, 1, 1], "Figma's setting, as its interface has it, messages and actions counted");
+  outlined.viewport.center = { x: 150, y: 0 };
+  is(outlined.frame().map(({ outlines, ui }) => [outlines, ui]), [[2, 1800]], "one that moves");
+});
+const outlinesOf = (frames) => frames.map(({ outlines }) => outlines);
+await check("at rest, a view zoomed in further than the page's were had at is drawn once with Figma's own", async () => {
+  await wait(300);
+  is([outlinesOf(outlined.frame()), outlinesOf(outlined.frame())], [[1], [2]], "frames");
+  await wait(300);
+  is([outline.on, outlined.frame().length], [false, 0], "and never again");
+});
+await check("Figma has outline mode on as it hears of the pointer or a key, and off again for its frame", async () => {
+  for (const type of ["pointermove", "pointerdown", "pointerup", "keydown"]) {
+    tell(type, { buttons: type === "pointerdown" ? 1 : 0, timeStamp: performance.now(), target: page.document.body });
+    is(outline.on, true, type);
+    is([outlined.frame().length, outline.on, outlined.user()], [0, false, true], `after ${type}`);
+  }
+});
+await check("a change is drawn with Figma's own from the next frame, and the page's gone over again once nothing's touched", async () => {
+  is(outlinesOf(outlined.frame({ renderTreeForest: [new Uint8Array(40)] })), [2], "the frame of the change");
+  is([outline.on, outlinesOf(outlined.frame()), outlinesOf(outlined.frame()), outlined.frame().length], [true, [1], [3], 0], "those after");
+  outlined.viewport.center = { x: 160, y: 0 };
+  is([outlinesOf(outlined.frame()), outlinesOf(outlined.frame())], [[1], [3]], "as the view moves");
+  await wait(1300);
+  const [own] = outlined.frame();
+  const [whole] = outlined.frame();
+  ok(own?.whole || whole?.whole, "not gone over again");
+});
+await check("switched off by the user while Figma has it off, it's off, said once", async () => {
+  await wait(1300);
+  outlined.frame();
+  await wait(1300);
+  outlined.frame();
+  is([outline.on, outlined.user()], [false, true], "before");
+  const before = outline.messages;
+  outlined.toggle();
+  await wait(5);
+  is([outline.on, outlined.user(), outline.messages - before], [false, false, 1], "after");
+  is(outlined.frame().every(({ outlines }) => outlines === 0), true, "frames");
 });
 await check("nothing went wrong", async () => is([hook.error, uncaught], [null, []], "the hook's error, and the page's"));
 

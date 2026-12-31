@@ -30,6 +30,7 @@ use skia_safe::{
 };
 
 use super::adjust::Adjust;
+use super::outlines::Set;
 use super::rt::{Raw, Schema, Value};
 use super::tree::{Align, Grid, Guides, Kind};
 
@@ -109,6 +110,14 @@ pub struct Place {
     pub dpr: f64,
 }
 
+impl Place {
+    /// The part of the canvas that's shown
+    pub fn shown(&self) -> Rect {
+        let (x, y) = (-self.origin.0 / self.scale, -self.origin.1 / self.scale);
+        Rect::from_ltrb(x as f32, y as f32, (x + self.size.0 / self.scale) as f32, (y + self.size.1 / self.scale) as f32)
+    }
+}
+
 /// Frames in a row whose overlay can't be read, and for how long, before
 /// Figma's renderer is left to draw the tab. The schema of a Figma build
 /// comes a little after its first frames
@@ -152,6 +161,9 @@ pub struct Decoder {
     /// The last frame's commands and its overlay: Figma sends the same again
     /// in frames where only what's under it changed, which is shown as is
     last: Option<Last>,
+    /// Takes outline mode's strokes of the frame being read, for `outlines`
+    /// to draw instead
+    outlines: Option<Set>,
 }
 
 #[derive(Clone)]
@@ -193,6 +205,7 @@ impl Decoder {
             failing: None,
             wrong: String::new(),
             last: None,
+            outlines: None,
         })
     }
 
@@ -260,6 +273,17 @@ impl Decoder {
         let guided = items.iter().any(|item| item.guides);
         self.last = Some(Last { bytes: bytes.to_vec(), place, guided, drawn: drawn.clone() });
         Some(drawn)
+    }
+
+    /// `decode`, of a frame of outline mode with its outlines, which come
+    /// apart
+    pub fn decode_outlined(&mut self, bytes: &[u8], place: Place, guides: Option<&[Guides]>) -> (Overlay, Option<Set>) {
+        self.last = None;
+        self.outlines = Some(Set::at(&place));
+        let drawn = self.decode(bytes, place, guides);
+        // As big as they are, and never the same again
+        self.last = None;
+        (drawn, self.outlines.take().filter(|_| self.failures == 0))
     }
 
     /// The image the last frame needs that isn't here, once, and how wide in
@@ -352,6 +376,8 @@ impl Decoder {
         let mut grids = std::mem::take(&mut self.grids);
         let mut cropped = self.cropped.take();
         let mut state = State { zoom: 1.0, offset: (0.0, 0.0) };
+        // Outline mode's are what comes once the canvas is cleared for them
+        let (mut outlining, mut points) = (false, Vec::new());
         // Dev: each command, the view it's drawn in and where it lands, a
         // frame every 3 s, while ligma-overlay-dump is in the temp folder
         static DUMPED: Mutex<Option<Instant>> = Mutex::new(None);
@@ -372,6 +398,13 @@ impl Decoder {
                 return Err(format!("unknown command {t} at byte {}", raw.at()));
             };
             let name = self.names[t as usize].clone();
+            if let (Some(set), Some(message)) = (self.outlines.as_mut(), message) {
+                if outlining && &*name == "STROKE" {
+                    set.stroke(&mut raw, message, &mut points)?;
+                    continue;
+                }
+                outlining = &*name == "CLEAR" || outlining && &*name != "FLUSH";
+            }
             // Each on its own, so where it lands is known
             let mut recorder = PictureRecorder::new();
             let canvas = recorder.begin_recording(Rect::from_xywh(-1e5, -1e5, 2e5, 2e5), true);
