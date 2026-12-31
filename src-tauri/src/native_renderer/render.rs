@@ -342,7 +342,7 @@ const ROOM_STANDS: Duration = Duration::from_secs(10);
 /// what those that came took the place of till it's freed. As the view stopped,
 /// all that had waited came in one pass, and with what they were sharper than
 /// still there, photos took 100 MB and more past their room
-const ROOM_AT_REST: usize = 32 << 20;
+const ROOM_AT_REST: usize = 16 << 20;
 /// How soon one that waits for that looks again, as nothing says when what's
 /// let go of is freed
 const ROOM_LOOK: Duration = Duration::from_millis(10);
@@ -1192,10 +1192,15 @@ const BATCHES: [(i32, i32); 5] = [(4, 1), (2, 2), (3, 1), (2, 1), (1, 2)];
 const BATCH_IMAGES: u64 = 3 << 20;
 /// Units the tiles Vello draws at once draw at most, past the first's
 const BATCH_UNITS: usize = 1000;
-/// Tiles kept drawn by Vello, 1 MB each, past those the view needs
+/// Tiles kept drawn by Vello, 1 MB each, past those the view needs, with those
+/// it's just moved off, which go once it's rested a while
 const VELLO_TILES: usize = 64;
-/// Of those, left for tiles the view's just moved off, which levels to zoom to
-/// don't take: with none, a pan back and forth drew them all again each time
+/// While it's zoomed, when those of the zooms passed are seldom shown again
+const ZOOMED_TILES: usize = 32;
+/// Those of the view, the furthest level and levels to zoom to once it's still
+const RESTING_TILES: usize = 48;
+/// Left for tiles the view's just moved off, however big the screen. With none,
+/// a pan back and forth drew them all again each time
 const PANNED_TILES: usize = 16;
 /// Tiles with nothing in them kept, all of which share a texture
 const BLANK_TILES: usize = 512;
@@ -1360,11 +1365,8 @@ struct Recorded {
 
 const TILE: i32 = 512;
 
-/// Textures kept to use again
-const SPARE: usize = 12;
-
-/// Free tiles' textures kept to use again past the GPU budget
-const SPARE_PRESSED: usize = 4;
+/// Textures kept to use again, past the GPU budget too
+const SPARE: usize = 4;
 
 /// Has Windows take back what the heap keeps of the memory let go of, which
 /// it otherwise holds on to for good: blocks of up to a megabyte, and pools
@@ -2112,14 +2114,17 @@ const FRAMES_FOR_DRAWING: u32 = 8;
 /// And no longer than this, as nothing new is on screen meanwhile
 const FRAMES_A_PASS_MOST: Duration = Duration::from_millis(250);
 
-/// Images are kept as big as they were ever needed, which drawn with
-/// mipmaps shows the same as a smaller copy, till together they pass this
-/// many bytes. Then those needed longest ago go, never any in view, down
-/// to three quarters of it, so it's seldom
-const IMAGES_BUDGET: usize = 128 << 20;
 /// How long what's drawn of a scene is kept once outline mode's on, for when
 /// it's only looked at a moment
 const OUTLINED_KEPT: Duration = Duration::from_secs(5);
+
+/// Images are kept as big as they were ever needed, which drawn with
+/// mipmaps shows the same as a smaller copy, till together they pass this
+/// many bytes. Then those needed longest ago go, never any in view, down
+/// to three quarters of it, so it's seldom. Of those out of view, going round
+/// a file, a quarter as many are as good as 128 MB: as many come again, and
+/// what's in view is sharp as soon
+const IMAGES_BUDGET: usize = 32 << 20;
 /// And past that at most, four times what came back after it was let go since the
 /// view last rested, in a quarter of the GPU memory that's free. Going round
 /// a file, what any one view needs is well past the budget, so each let go of
@@ -2189,7 +2194,7 @@ const PLACEHOLDER: i32 = 256;
 /// Bytes of those kept of images nothing near the view draws, once it's
 /// been at rest for long, and twice that till then, as the furthest level's
 /// tiles draw them again after an edit
-const PLACEHOLDERS: usize = 32 << 20;
+const PLACEHOLDERS: usize = 16 << 20;
 /// Less of them in tests, whose files have few images
 #[cfg(test)]
 static PLACEHOLDERS_IN_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(PLACEHOLDERS);
@@ -2206,6 +2211,10 @@ fn placeholders() -> usize {
 /// fetched, decoded and uploaded again and what draws them drawn again,
 /// blurrier then sharper
 const NEEDED_FOR: Duration = Duration::from_secs(10);
+/// How long what custom effects drew is kept once it's come. Nothing says a
+/// tile needs it till it's drawn with it, and let go of before, it was asked
+/// for again, came and went a few times a tile
+const EFFECT_NEW: Duration = Duration::from_secs(1);
 /// How long one is kept bigger than anything in the view takes, moving or not, and how often it's looked for those that are. Bigger
 /// again takes about 50 ms, a smaller copy shown meanwhile, and close up a
 /// few of those gone by took more than all that's in view
@@ -2255,7 +2264,7 @@ struct Config {
     /// Tiles are drawn this many times bigger each way and scaled down,
     /// so shapes that share an edge show no seam
     supersample: i32,
-    /// Tiles kept, 1 MB each
+    /// Tiles in the view and around it drawn at most, 1 MB each
     max_tiles: usize,
     /// Skia's own GPU cache: images, path masks, scratch layers. Smaller,
     /// the layers effects take over the whole view are made again each
@@ -2428,10 +2437,16 @@ const SETTLE: Duration = Duration::from_millis(120);
 /// How long the view may come after the canvas's new size
 const RESIZED: Duration = Duration::from_millis(200);
 
+/// Tiles around the view drawn at most, for a pan to find
+const AROUND_TILES: usize = 10;
+/// Tiles of the view's zoom kept, with those it's moved off, or more on the
+/// biggest screens
+const FINE_TILES: usize = 26;
+
 /// Tiles of the coarse level kept, 1 MB each. Drawn at a half to a quarter
 /// of the view's pixels, they stand in wherever a pan reaches before its
 /// tiles are drawn, so it never shows nothing
-const COARSE_TILES: usize = 16;
+const COARSE_TILES: usize = 8;
 
 /// Tiles of the levels further out kept, 1 MB each (see `Painter::pyramid`)
 const PYRAMID_TILES: usize = 96;
@@ -2976,6 +2991,9 @@ pub struct Painter {
     /// smaller again for `NEEDED_FOR`, or what asks for it and what makes
     /// it smaller could take turns
     grown: HashMap<String, Instant>,
+    /// When what each of the custom effects drew last came, kept for
+    /// `EFFECT_NEW` whatever's near the view, see there
+    effects_just_came: HashMap<String, Instant>,
     /// When each image was last made smaller
     shrunk: HashMap<String, Instant>,
     /// Images had bigger again soon after they were made smaller, and the
@@ -3620,6 +3638,7 @@ impl Painter {
             wanted: HashMap::default(),
             needed: HashMap::default(),
             grown: HashMap::default(),
+            effects_just_came: HashMap::default(),
             shrunk: HashMap::default(),
             floors: HashMap::default(),
             failed: HashMap::default(),
@@ -4487,12 +4506,11 @@ impl Painter {
         let moving = self.moved.elapsed() < Duration::from_millis(150);
         let (ax, ay) = if moving { ((self.velocity.0 * LOOKAHEAD * px as f64) as i32, (self.velocity.1 * LOOKAHEAD * px as f64) as i32) } else { (0, 0) };
         if (ax, ay) != (0, 0) {
-            let ahead: Vec<TileKey> = Self::tiles_over(ox.saturating_add(ax), oy.saturating_add(ay), width, height, pxb, 0).into_iter().filter(|key| !in_view.contains(key) && !around.contains(key)).collect();
-            around.extend(ahead);
+            let ahead: Vec<TileKey> = Self::tiles_over(ox.saturating_add(ax), oy.saturating_add(ay), width, height, pxb, 0).into_iter().filter(|key| !in_view.contains(key)).collect();
+            around.retain(|key| !ahead.contains(key));
+            around.splice(..0, ahead);
         }
-        if in_view.len() + around.len() > self.config.max_tiles {
-            around.truncate(self.config.max_tiles.saturating_sub(in_view.len()));
-        }
+        around.truncate(self.config.max_tiles.saturating_sub(in_view.len()).min(AROUND_TILES));
         // The coarse level over the view, and around it and ahead
         let cp = coarse(px);
         let cpb = cp.to_bits();
@@ -4503,8 +4521,9 @@ impl Painter {
         let mut coarse_around: Vec<TileKey> = Self::tiles_over(cx, cy, cw, ch, cpb, 1).into_iter().filter(|key| !coarse_view.contains(key)).collect();
         if (ax, ay) != (0, 0) {
             let (cax, cay) = ((ax as f32 * scale) as i32, (ay as f32 * scale) as i32);
-            let ahead: Vec<TileKey> = Self::tiles_over(cx.saturating_add(cax), cy.saturating_add(cay), cw, ch, cpb, 0).into_iter().filter(|key| !coarse_view.contains(key) && !coarse_around.contains(key)).collect();
-            coarse_around.extend(ahead);
+            let ahead: Vec<TileKey> = Self::tiles_over(cx.saturating_add(cax), cy.saturating_add(cay), cw, ch, cpb, 0).into_iter().filter(|key| !coarse_view.contains(key)).collect();
+            coarse_around.retain(|key| !ahead.contains(key));
+            coarse_around.splice(..0, ahead);
         }
         coarse_around.truncate(COARSE_TILES.saturating_sub(coarse_view.len()));
         let center = ((ox + width / 2) as f32 / px, (oy + height / 2) as f32 / px);
@@ -5291,7 +5310,7 @@ impl Painter {
         // out to it, but what the one before covers. Zooming out then finds
         // a level at most an octave off wherever it goes, not the furthest,
         // many further. They take the room tiles around the view and of
-        // places left took, the nearest first, as many as `VELLO_TILES` has
+        // places left took, the nearest first, as many as `RESTING_TILES` has
         self.levels_begun |= self.image_came_at.elapsed() >= IMAGES_QUIET;
         let coming = !zooming && !self.levels_begun;
         let mut left_out = false;
@@ -5303,7 +5322,7 @@ impl Painter {
             let mut next = level_below(px);
             // Those with nothing in them take none
             let drawn = |keys: &[TileKey]| keys.iter().filter(|key| !self.is_blank(key)).count();
-            let room = VELLO_TILES.saturating_sub(drawn(&here) + drawn(&far) + PANNED_TILES);
+            let room = RESTING_TILES.saturating_sub(drawn(&here) + drawn(&far));
             // First the level a zoom in draws first, over as much of the view
             // around its centre as half the room holds, nearest the centre
             // first, so it starts sharp rather than from what's at rest
@@ -5393,7 +5412,8 @@ impl Painter {
         let keep: Vec<TileKey> = here.iter().chain(&far).copied().collect();
         let spare: Vec<TileKey> = ahead.iter().chain(resting).copied().collect();
         // The biggest screens take most of `VELLO_TILES` for the view alone
-        self.most_tiles = VELLO_TILES.max(keep.iter().filter(|key| !self.is_blank(key)).count() + PANNED_TILES);
+        let (most, passed) = if zooming { (ZOOMED_TILES, PANNED_TILES / 2) } else { (VELLO_TILES, PANNED_TILES) };
+        self.most_tiles = most.max(keep.iter().filter(|key| !self.is_blank(key)).count() + passed);
         missing.retain(|key| !self.put_blank(*key));
         // Tiles frames show stay till what's drawn for the view covers them,
         // so what's ahead waits while there's no room, rather than drawn to
@@ -8528,6 +8548,7 @@ impl Painter {
         self.alone.clear();
         self.needed.clear();
         self.grown.clear();
+        self.effects_just_came.clear();
         self.shrunk.clear();
         self.effect_images.clear();
         self.kept.lock().unwrap().outdate(|_| false);
@@ -9171,7 +9192,10 @@ impl Painter {
             finer.begun.clear();
         }
         self.levels_begun &= !self.vello_in_view.contains_key(&key);
-        self.effects_came |= key.starts_with(EFFECT);
+        if key.starts_with(EFFECT) {
+            self.effects_came = true;
+            self.effects_just_came.insert(key.clone(), Instant::now());
+        }
         // Had bigger for an effect to run on, not by the view, which needs it
         // no bigger once that's run
         let for_effect = self.effects_waiting.iter().any(|(.., on)| on.contains(&key));
@@ -10059,7 +10083,7 @@ impl Painter {
         // once, rather than each making a texture again, a millisecond each
         let mut kept = 0;
         self.spare.retain(|tex| {
-            let tile = Arc::strong_count(tex) == 1 && (tex.width, tex.height) == (TILE, TILE) && kept < SPARE_PRESSED;
+            let tile = Arc::strong_count(tex) == 1 && (tex.width, tex.height) == (TILE, TILE) && kept < SPARE;
             kept += usize::from(tile);
             tile || Arc::strong_count(tex) > 1
         });
@@ -10496,6 +10520,7 @@ impl Painter {
         }
         self.needed.retain(|_, (_, at)| at.elapsed() < NEEDED_FOR);
         self.grown.retain(|_, at| at.elapsed() < NEEDED_FOR);
+        self.effects_just_came.retain(|_, at| at.elapsed() < EFFECT_NEW);
         self.shrunk.retain(|_, at| at.elapsed() < NEEDED_FOR);
         let zoom = self.zoom.0.to_bits();
         self.floors.retain(|_, (at, ..)| *at == zoom);
@@ -10516,8 +10541,10 @@ impl Painter {
         let mut going: crate::native_renderer::fast::HashSet<String> = Default::default();
         if total > budget {
             // Those not in view, needed longest ago (or never) first, and of
-            // those the biggest
-            let can_go = |key: &String, img: &Img| !yet_to_run_on.contains(key) && !in_view.contains(key.as_str()) && !coarse_need.get(key.as_str()).is_some_and(|(_, unfinished)| *unfinished) && !((soon || budget == 0 || key.starts_with(EFFECT)) && need.contains_key(key.as_str())) && (budget == 0 || needed(key) == 0.0) && img.image.width().max(img.image.height()) > PLACEHOLDER;
+            // those the biggest. What custom effects drew as soon as it's no
+            // longer near, however lately it was needed: it's kept in memory
+            // too, and comes back in no time
+            let can_go = |key: &String, img: &Img| !yet_to_run_on.contains(key) && !(budget > 0 && self.effects_just_came.contains_key(key)) && !in_view.contains(key.as_str()) && !coarse_need.get(key.as_str()).is_some_and(|(_, unfinished)| *unfinished) && !((soon || budget == 0 || key.starts_with(EFFECT)) && need.contains_key(key.as_str())) && (budget == 0 || needed(key) == 0.0 || key.starts_with(EFFECT)) && img.image.width().max(img.image.height()) > PLACEHOLDER;
             // What custom effects drew is kept under more than one key: a
             // texture kept under keys still in use stays as it is, and one
             // let go is let go under each, or making it smaller under one
@@ -10572,7 +10599,7 @@ impl Painter {
         let zooming = !SETTLE.saturating_sub(self.zoom.1.elapsed()).is_zero();
         let most = budget.max(seen_most());
         if zooming && budget > 0 && total > most {
-            let near = |key: &String| need_now.contains_key(key.as_str()) || waited.contains(key) || seen_at.get(key).is_some_and(|at| at.elapsed() < JUST_SEEN);
+            let near = |key: &String| need_now.contains_key(key.as_str()) || waited.contains(key) || self.effects_just_came.contains_key(key) || seen_at.get(key).is_some_and(|at| at.elapsed() < JUST_SEEN);
             // What custom effects drew only with all it's kept under, as below
             let in_use: crate::native_renderer::fast::HashSet<u32> = self.images.iter().filter(|(key, _)| key.starts_with(EFFECT) && near(key)).map(|(_, img)| img.id()).collect();
             let mut once = crate::native_renderer::fast::HashSet::default();
@@ -13365,8 +13392,9 @@ impl Painter {
             self.cleaned = Instant::now();
             self.gpu.context.perform_deferred_cleanup(Duration::from_secs(5), None);
         }
-        let max = self.config.max_tiles;
         let fine = self.tiles.keys().filter(|key| !own(key)).count();
+        let shown = self.tiles.iter().filter(|(key, tile)| !own(key) && tile.used == frame).count();
+        let max = FINE_TILES.max(shown + PANNED_TILES);
         if fine <= max {
             self.pyramid = pyramid;
             return;

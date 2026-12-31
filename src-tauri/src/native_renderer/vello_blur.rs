@@ -1430,7 +1430,7 @@ pub fn past_reach(reach: f32) -> f32 {
 
 /// Rows of the work textures blurs take before the next are blurred in a
 /// batch of their own, which bounds their memory however many a view has
-const WORK_ROWS: u32 = 1024;
+const WORK_ROWS: u32 = 512;
 
 impl Blurrer {
     /// Bytes its own textures take
