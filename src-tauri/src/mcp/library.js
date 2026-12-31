@@ -145,16 +145,29 @@
 
   // --- Undoing ---
 
+  // A snapshot by its parts, each of which is put back, or not, on its own
+  const partsOf = ({ values, ...rest }) => new Map([...Object.entries(rest), ...Object.entries(values ?? {}).map(([mode, value]) => [`values ${mode}`, value])]);
+
+  // Returns the parts Figma wouldn't take
   const restore = async (figma, one, before, now) => {
-    if (before.fontName) await loadFonts(figma, [before.fontName, one.fontName]);
-    for (const field of fieldsOf(one)) if (!exact(before[field], now[field])) one[field] = before[field];
-    for (const [mode, value] of Object.entries(before.values ?? {})) if (!exact(value, now.values[mode])) one.setValueForMode(mode, value);
-    if (!before.modes) return;
-    for (const { modeId, name } of now.modes) {
+    const failed = [];
+    const put = (part, change) => {
+      try {
+        change();
+      } catch {
+        failed.push(part);
+      }
+    };
+    // Those set below throw without them
+    if (before.fontName) await loadFonts(figma, [before.fontName, one.fontName]).catch(() => {});
+    for (const field of fieldsOf(one)) if (!exact(before[field], now[field])) put(field, () => (one[field] = before[field]));
+    for (const [mode, value] of Object.entries(before.values ?? {})) if (!exact(value, now.values[mode])) put(`values ${mode}`, () => one.setValueForMode(mode, value));
+    for (const { modeId, name } of before.modes ? now.modes : []) {
       const was = before.modes.find((mode) => mode.modeId === modeId);
-      if (!was) one.removeMode(modeId);
-      else if (was.name !== name) one.renameMode(modeId, was.name);
+      if (!was) put("modes", () => one.removeMode(modeId));
+      else if (was.name !== name) put("modes", () => one.renameMode(modeId, was.name));
     }
+    return failed;
   };
 
   // What each variable of `collection` has in `modes`, by mode and variable
@@ -203,7 +216,7 @@
   // Puts back what an entry changed and removes what it made, once no layer
   // needs it. Returns what it left alone as someone changed it since, which
   // earlier entries leave too (`kept`), and what Figma wouldn't put back,
-  // which they try again (`failing`)
+  // which they try again (`failing`, as `id part`)
   const revert = async (figma, { things = [], madeThings = [], thingMarks = {} }, careful, kept, failing) => {
     const left = [];
     const stuck = [];
@@ -225,14 +238,15 @@
       const one = await get(figma, id);
       if (!one || kept.has(id)) continue;
       const now = snapshot(one);
-      if (careful && !failing.has(id) && (changed.has(id) || (!same(now, after) && !exact(before, after)))) {
+      const [there, was] = [partsOf(now), partsOf(after)];
+      const differs = [...new Set([...there.keys(), ...was.keys()])].some((part) => !same(there.get(part), was.get(part)) && !failing.has(`${id} ${part}`));
+      if (careful && ((changed.has(id) && !failing.has(`${id} modes`)) || (differs && !exact(before, after)))) {
         kept.add(id);
         left.push(named(one));
       } else if (!exact(now, before)) {
-        await restore(figma, one, before, now).catch(() => {
-          stuck.push(named(one));
-          failing.add(id);
-        });
+        const failed = await restore(figma, one, before, now);
+        if (failed.length) stuck.push(named(one));
+        for (const part of failed) failing.add(`${id} ${part}`);
       }
     }
     // The last made first, as a collection comes before what's in it

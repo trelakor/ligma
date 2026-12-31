@@ -80,7 +80,7 @@
         'Pass an effect\'s name as query for its presets and settings, or "adjust" for the color adjustments. edit takes {"op":"effect","node":id,"effect":"Halftone","preset":name,"settings":{...},"with":[ids]}, ' +
         "which puts the layer, hidden, in a group with what's made of it. On that group's id, the same changes its settings, another effect stacks on it, and \"effect\": null takes it off. Changing one makes it anew, with a new id. " +
         'And {"op":"image","node":id,"do":"remove_background"}, on a layer with an image fill, with points [[x, y]] or boxes [[x, y, width, height]] from the layer\'s top left where it says so. ' +
-        "Look with get_screenshot after.",
+        "vectorize and isolate add a layer, so the task needs add where the image is. Look with get_screenshot after.",
     };
   };
 

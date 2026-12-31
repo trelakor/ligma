@@ -68,6 +68,7 @@
     ["strokes", "strokeStyleId", "setStrokeStyleIdAsync"],
     ["effects", "effectStyleId", "setEffectStyleIdAsync"],
   ];
+  const ADJUSTED = ["color", "color-kept"];
   const RUN = [
     ["fontName", "setRangeFontName"], ["fontSize", "setRangeFontSize"], ["lineHeight", "setRangeLineHeight"],
     ["letterSpacing", "setRangeLetterSpacing"], ["textCase", "setRangeTextCase"], ["textDecoration", "setRangeTextDecoration"],
@@ -149,6 +150,8 @@
       const value = read(node, key);
       if (value !== undefined) out[key] = { value, style: read(node, style) ?? "" };
     }
+    // What Ligma's color adjustments made its images from (color_adjustments.js)
+    if (["fills", "strokes"].some((key) => out[key]?.value?.some?.((paint) => paint.type === "IMAGE"))) out.adjusted = ADJUSTED.map((key) => node.getSharedPluginData("ligma", key));
     // Where it is in a grid
     if (node.parent?.layoutMode === "GRID" && flows(node)) out.cell = [node.gridRowAnchorIndex, node.gridColumnAnchorIndex];
     if (node.type === "COMPONENT_SET" || (node.type === "COMPONENT" && node.parent?.type !== "COMPONENT_SET")) out.definitions = Object.keys(unlessBroken(() => node.componentPropertyDefinitions));
@@ -282,6 +285,8 @@
               if (!same(plain(cell.fills), fills)) cell.fills = fills;
             }
           }
+        } else if (key === "adjusted") {
+          for (const [at, name] of ADJUSTED.entries()) node.setSharedPluginData("ligma", name, value[at]);
         } else if (key === "code") {
           await loadFonts(figma, [CODE_FONT]);
           node.code = value;
@@ -374,7 +379,7 @@
   const lookOfMark = (node) => {
     const look = snapshot(node);
     // Figma may report no references for a moment after a component changes
-    for (const key of [...MOVES, "references", ...Object.keys(look.bound)]) delete look[key];
+    for (const key of [...MOVES, "adjusted", "references", ...Object.keys(look.bound)]) delete look[key];
     if (look.bound.topLeftRadius) for (const key of Object.keys(look)) if (/radius$/i.test(key)) delete look[key];
     for (const [key] of STYLED) if (look[key]?.style) look[key] = look[key].style;
     for (const key of ENDS) if (look[key]?.position) delete look[key].position;
@@ -463,6 +468,8 @@
         kept.add(`${id} ${key}`);
         left.set(id, named(node));
       }
+      // They're about those paints
+      if (kept.has(`${id} fills`) || kept.has(`${id} strokes`)) kept.add(`${id} adjusted`);
       const order = entry.placed?.[place?.now];
       if (order && !place.follows && node.parent?.id === place.now && !inPlace(id, order, node.parent.children)) kept.add(`${id} place`);
     }
@@ -1299,8 +1306,11 @@
           if (isRef(op.node)) continue;
           const node = await lookUp(op.node, "node");
           check(node, "change");
-          if (op.op === "image") ligma.checkImage(node, op);
-          else {
+          if (op.op === "image") {
+            ligma.checkImage(node, op);
+            // They put a layer beside it
+            if (["vectorize", "isolate"].includes(op.do)) check(node.parent, "add");
+          } else {
             const outer = ligma.checkEffect(node, op)?.outer;
             if (outer && own.has(outer.id) && within(outer).some((one) => marked[one.id] && marked[one.id] !== markOf(one))) theirs.add(outer.id);
           }
@@ -1536,20 +1546,46 @@
       if (op.as !== undefined) refs.set(`$${String(op.as).replace(/^\$/, "")}`, node);
       answer.push({ ...(op.as !== undefined ? { as: op.as } : {}), ...named(node), ...(replaces ? { replaces } : {}) });
     };
+    // Runs what takes long, as someone may change layers of this edit
+    // meanwhile. That's theirs, so taking the edit back or undoing it leaves
+    // it as they had it. `mine` tells what `run` did itself
+    const during = async (run, mine) => {
+      const was = new Map([...touched].map(([id, { node }]) => [id, snapshot(node)]));
+      let done = false;
+      try {
+        const out = await run();
+        done = true;
+        return out;
+      } finally {
+        for (const [id, look] of was) {
+          const { node, before } = touched.get(id);
+          if (!isThere(node)) continue;
+          const now = snapshot(node);
+          for (const key of new Set([...Object.keys(look), ...Object.keys(now)])) {
+            if (same(look[key], now[key]) || mine(id, key, done)) continue;
+            if (now[key] === undefined) delete before[key];
+            else before[key] = now[key];
+          }
+        }
+      }
+    };
     const useEffect = async (op) => {
       const node = await lookUp(op.node, "node");
       const wanted = op.with ? { ...op, with: await Promise.all(op.with.map(async (id) => (await lookUp(id, "with")).id)) } : op;
       const change = ligma.checkEffect(node, op);
+      // It may leave these changed, also if it fails
+      const parts = new Set([node, ...(await stillThere(figma, wanted.with ?? [])).values()].flatMap(within).map(({ id }) => id));
+      const mine = (id) => parts.has(id);
       if (!change) {
         find.join([node]);
-        const group = await ligma.makeEffect(figma, node, wanted);
+        const group = await during(() => ligma.makeEffect(figma, node, wanted), mine);
         claimMade(op, group);
         return group;
       }
       const { group, outer } = change;
       touch(outer);
       ordered(outer.parent);
-      const { made: fresh } = await ligma.changeEffect(figma, group, wanted);
+      const { made: fresh } = await during(() => ligma.changeEffect(figma, group, wanted), mine);
       claimMade(op, fresh, outer.id);
       outer.visible = false;
       hidden.set(outer.id, outer);
@@ -1561,7 +1597,8 @@
       ligma.checkImage(node, op);
       touch(node);
       ordered(node.parent);
-      const layer = await ligma.image(node, op);
+      // They change these once they're done, or nothing
+      const layer = await during(() => ligma.image(node, op), (id, key, done) => done && id === node.id && ["fills", "adjusted", "visible"].includes(key));
       if (layer) claimMade(op, layer);
       return layer ?? node;
     };
