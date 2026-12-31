@@ -2799,6 +2799,16 @@ const PAGE_JS: &str = r##"(() => {
     if (index < 0) throw new Error(`${node.name} has no image in its fills`);
     return index;
   };
+  // Gives a check that throws once `node` isn't as it is now, for results
+  // made from all of it, which would replace what someone did meanwhile
+  const intact = (node) => {
+    const look = () => JSON.stringify([fillsOf(node), node.width, node.height]);
+    const was = look();
+    return () => {
+      if (node.removed) throw new Error("The layer was deleted meanwhile");
+      if (look() !== was) throw new Error(`${node.name} was changed meanwhile`);
+    };
+  };
   const pictured = (figma, png) => figma.createImage(Uint8Array.from(atob(png), (char) => char.charCodeAt(0))).hash;
   // Puts `changed` over the fill at `index`, which stays under it, hidden
   const replaced = (node, index, hash, changed) => {
@@ -2842,9 +2852,10 @@ const PAGE_JS: &str = r##"(() => {
     vectorize: (node) =>
       worked("vectorize", node, async (figma) => {
         shownImage(node);
+        const check = intact(node);
         const { bytes, pixel } = await render(figma, node);
         const { svg } = JSON.parse(await handOff("vectorize", bytes, undefined, `@${Math.round(pixel * 100)}`));
-        if (node.removed) throw new Error("The layer was deleted meanwhile");
+        check();
         return place(figma, node, svg);
       }),
     // `isolate` gives a new layer over it with only what's picked, and
@@ -2852,12 +2863,13 @@ const PAGE_JS: &str = r##"(() => {
     cut: (node, { erase = false, ...wanted }) =>
       worked("objects", node, async (figma) => {
         shownImage(node);
+        const check = intact(node);
         const { full } = await imageScales(figma, node);
         const { session } = JSON.parse(await handOff("object", request({ op: "open" }, await drawn(figma, node, workingScale(node)))));
         try {
           const header = { op: erase ? "erase" : "isolate", session, picks: picksOf(node, wanted), edge: { shift: 0, feather: 0 } };
           const result = JSON.parse(await handOff("object", request(header, await drawn(figma, node, full, erase))));
-          if (node.removed) throw new Error("The layer was deleted meanwhile");
+          check();
           return erase ? placeErased(figma, node, result) : placeIsolated(figma, node, result);
         } finally {
           handOff("object", request({ op: "close", session })).catch(() => {});
@@ -2868,16 +2880,26 @@ const PAGE_JS: &str = r##"(() => {
       worked("heal", node, async (figma) => {
         shownImage(node);
         const [w, h] = [Math.max(node.width, 0.01), Math.max(node.height, 0.01)];
-        const strokes = areas.flatMap(([x, y, width, height]) => {
-          // A box in strokes of a round brush, its corners nearly square
-          const radius = Math.max(Math.min(width, height) / 6, 0.5);
-          const rows = Math.max(1, Math.ceil(height / radius));
-          const [left, right] = [Math.min(x + radius, x + width / 2), Math.max(x + width - radius, x + width / 2)];
+        const strokes = areas.flatMap((area) => {
+          // What of it is on the layer
+          const [x, y] = [Math.max(area[0], 0), Math.max(area[1], 0)];
+          const [width, height] = [Math.min(area[0] + area[2], w) - x, Math.min(area[1] + area[3], h) - y];
+          if (!(width > 0 && height > 0)) return [];
+          // A box in strokes of a round brush, its corners nearly square.
+          // Along its longer side, so there are only a few
+          const wide = width >= height;
+          const [start, long, side, short] = wide ? [x, width, y, height] : [y, height, x, width];
+          const radius = Math.max(short / 6, 0.5);
+          const rows = Math.max(1, Math.ceil(short / radius));
+          const inset = Math.min(radius, short / 2);
           return Array.from({ length: rows + 1 }, (_, row) => {
-            const down = Math.min(Math.max(y + (height * row) / rows, y + Math.min(radius, height / 2)), y + height - Math.min(radius, height / 2));
-            return { points: [[left / w, down / h], [right / w, down / h]], radius: radius / w };
+            const across = Math.min(Math.max(side + (short * row) / rows, side + inset), side + short - inset);
+            const ends = [start + inset, start + long - inset];
+            return { points: ends.map((along) => (wide ? [along / w, across / h] : [across / w, along / h])), radius: radius / w };
           });
         });
+        if (!strokes.length) throw new Error(`None of the boxes are on ${node.name}, which is ${Math.round(w)} by ${Math.round(h)}`);
+        const check = intact(node);
         const { full } = await imageScales(figma, node);
         const bytes = await drawn(figma, node, full, true);
         const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
@@ -2897,7 +2919,7 @@ const PAGE_JS: &str = r##"(() => {
         }
         const blob = await new Promise((resolve) => picture.toBlob(resolve, "image/png"));
         const hash = figma.createImage(new Uint8Array(await blob.arrayBuffer())).hash;
-        if (node.removed) throw new Error("The layer was deleted meanwhile");
+        check();
         node.fills = [...fillsOf(node).map((fill) => ({ ...fill, visible: false })), { type: "IMAGE", imageHash: hash, scaleMode: "FILL" }];
       }),
   };
