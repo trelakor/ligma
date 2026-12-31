@@ -196,7 +196,7 @@ A file can have a guide, rules AI tools get with their first call for it: which 
 - Make and change layers, auto layout and grids, text, components and variants, variables and styles, pages, prototype clicks and animation.
 - In FigJam: sticky notes, shapes, connectors, tables, code blocks and sections. In Slides: slides, rows, transitions and skipping. In Buzz: assets in each platform's size, and variants of them.
 - Use Ligma's own effects in design files, such as Halftone, Glitter or Extrude 3D, with their presets and settings, change them later or take them off, whether or not Effects is on. What they make is the same as what you'd make, so you can open and change it yourself.
-- Use the image tools that run on your computer: remove a background, upscale, vectorize, cut out or erase an object, heal, and adjust colors. If one needs a model that isn't downloaded yet, Ligma asks you first.
+- Use the image tools that run on your computer, in design files: remove a background, upscale, vectorize, cut out or erase an object, heal, and adjust colors. If one needs a model that isn't downloaded yet, Ligma asks you first.
 - None of it runs code an AI tool wrote, as Figma's web editor would give that your whole account. Shaders, plugins' own data, publishing libraries and comments aren't covered.
 
 ## Updates
