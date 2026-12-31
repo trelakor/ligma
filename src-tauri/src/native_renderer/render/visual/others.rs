@@ -459,7 +459,9 @@ fn photos_zoomed_in_on_stay_in_their_room() {
     let mut stage = Stage::open(&cards.fixture, true, None);
     stage.tab("photos").send(&cards.page.whole(), |header| look(to).put(header));
     check(test, &zoomed, "opened there", &stage.still(), &Allow { most: 1, some: 0, line: 0 });
-    assert!(most <= 80, "{test}: {most} MB of photos at once, with room for 32");
+    // Up to 64 more as they come back, see `IMAGES_BACK_MOST`, and the last to
+    // fit. With no limit 237 were
+    assert!(most <= 100, "{test}: {most} MB of photos at once, with room for 32");
 }
 
 /// Nor where the levels take longer to be drawn

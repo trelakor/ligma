@@ -467,6 +467,11 @@ fn big_edits_undone_over_and_over() {
                 // there had been of each
                 let from = if name.starts_with("KB") { after - 16 } else { 0 };
                 let early = (from..after - 12).map(of).max().unwrap().max(*early);
+                // One of a photo at most, noted as it's had bigger again
+                let photos = held[after - 1].iter().find(|(other, _)| *other == "images").map_or(0, |(_, count)| *count);
+                if *name == "images' floors" && late <= photos {
+                    return None;
+                }
                 (late > early + early / 20 + if name.starts_with("KB") { 4096 } else { 8 }).then(|| format!("{name}: {early} after {}, {late} after {after}", after - 12))
             })
             .collect()

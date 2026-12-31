@@ -3832,7 +3832,7 @@ mod small_copies {
         use super::super::render::{FETCHES_LEAST, FETCHES_MOST};
         let requests = super::super::render::Requests::default();
         for i in 0..2000 {
-            requests.send(Request { key: format!("image {i}"), width: 30.0, at: None, tab: None, sharper: false });
+            requests.send(Request { key: format!("image {i}"), width: 30.0, at: None, tab: None, sharper: None });
         }
         let most = || std::iter::from_fn(|| requests.take(Duration::ZERO)).map(|request| request.key).collect::<Vec<_>>();
         let first = most();
@@ -3856,7 +3856,7 @@ mod small_copies {
         assert_eq!(fetched, 2000);
         assert!(looked_up.len() > 1800, "only {} looked up ahead", looked_up.len());
         for i in 0..200 {
-            requests.send(Request { key: format!("big {i}"), width: 3000.0, at: None, tab: None, sharper: false });
+            requests.send(Request { key: format!("big {i}"), width: 3000.0, at: None, tab: None, sharper: None });
         }
         for _ in 0..40 {
             requests.downloaded(4_000_000);
@@ -3869,7 +3869,7 @@ mod small_copies {
     #[test]
     fn fetched_once_at_a_time() {
         let requests = super::super::render::Requests::default();
-        let ask = |width: f64| requests.send(Request { key: "image".into(), width, at: None, tab: Some("tab".into()), sharper: false });
+        let ask = |width: f64| requests.send(Request { key: "image".into(), width, at: None, tab: Some("tab".into()), sharper: None });
         let take = || requests.take(Duration::ZERO).map(|request| request.width);
         ask(300.0);
         assert_eq!(take(), Some(300.0));

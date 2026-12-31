@@ -259,8 +259,9 @@ pub struct Request {
     pub at: Option<Rect>,
     /// The tab it's for
     pub tab: Option<Arc<str>>,
-    /// Whether there's a smaller copy to show meanwhile
-    pub sharper: bool,
+    /// Where there's a smaller copy to show meanwhile, about how many bytes
+    /// it takes
+    pub sharper: Option<usize>,
 }
 
 /// Images asked for and not yet taken to be fetched. Those nearest the
@@ -275,8 +276,8 @@ pub struct Request {
 #[derive(Default)]
 pub struct Requests {
     queue: std::sync::Mutex<Queue>,
-    /// Image fills being fetched
-    fetching: std::sync::Mutex<crate::native_renderer::fast::HashSet<String>>,
+    /// Image fills being fetched, and about how many bytes each takes
+    fetching: std::sync::Mutex<HashMap<String, usize>>,
     /// About how many bytes one downloaded has, by the last few
     bytes: std::sync::atomic::AtomicUsize,
     /// Those fetched that the render thread's yet to take in, each one's
@@ -290,8 +291,11 @@ pub struct Requests {
     here: std::sync::Mutex<Option<Arc<str>>>,
     /// None are waited for any more
     stopped: std::sync::atomic::AtomicBool,
-    /// Till when none are fetched there's a smaller copy of, see `hold_sharper`
-    sharper_from: std::sync::Mutex<Option<Instant>>,
+    /// What there's room for of sharper copies while the view moves, see
+    /// `set_room`
+    room: std::sync::Mutex<Option<Room>>,
+    /// Whether any waited as there was none
+    full: std::sync::atomic::AtomicBool,
     /// Frames on their way that may be of another page, see `hold`
     holds: std::sync::atomic::AtomicUsize,
     /// What copies what's had to the GPU
@@ -329,8 +333,23 @@ const FETCHING_BYTES: usize = 24 << 20;
 const MANY_WAITING: usize = 32;
 const LOOKED_UP: usize = 400;
 
-/// How long sharper copies wait at most till they're held again
-const SHARPER_HOLD: Duration = Duration::from_millis(100);
+/// How long what was said of the room for sharper copies stands. Said each
+/// pass, which can take a slow computer seconds
+const ROOM_STANDS: Duration = Duration::from_secs(10);
+
+/// See `Requests::set_room`
+#[derive(Clone, Copy)]
+struct Room {
+    bytes: usize,
+    zooms: bool,
+    at: Instant,
+}
+
+/// About how many bytes one as big as `fits` takes, with its levels
+fn image_takes((width, height): (u32, u32), fits: u32) -> usize {
+    let (longest, shortest) = (width.max(height).max(1) as usize, width.min(height) as usize);
+    fits as usize * (fits as usize * shortest / longest) * 4 * 4 / 3
+}
 
 /// None more are fetched till it's dropped, see `Requests::hold`
 pub struct Hold(Arc<Requests>);
@@ -362,19 +381,31 @@ impl Requests {
         })
     }
 
-    /// Has sharper copies wait while images take more than they may as the
-    /// view zooms. Asked for at each size on the way, most came once what
-    /// shows them had left the view, all at once
-    pub fn hold_sharper(&self, hold: bool) {
-        let mut from = self.sharper_from.lock().unwrap();
-        if hold {
-            *from = Some(Instant::now() + SHARPER_HOLD);
-        } else if from.take().is_some() {
-            drop(from);
+    /// While the view moves, has sharper copies wait once those on their way
+    /// and those not taken in yet fill `room`, in bytes, as most came once
+    /// what shows them had left the view, all at once. Those in view only
+    /// wait where it `zooms`, as they're asked for at each size on the way
+    pub fn set_room(&self, room: Option<usize>, zooms: bool) {
+        *self.room.lock().unwrap() = room.map(|bytes| Room { bytes, zooms, at: Instant::now() });
+        if room != Some(0) && self.full.swap(false, std::sync::atomic::Ordering::Relaxed) {
             // Locked so it's not missed between a look and a wait for it
             let _queue = self.queue.lock().unwrap();
             self.added.notify_all();
         }
+    }
+
+    /// Whether what there's room for is limited
+    fn has_room(&self) -> bool {
+        self.room.lock().unwrap().is_some()
+    }
+
+    /// Whether there's no room for more, and if so whether for those in view
+    /// neither
+    fn is_full(&self) -> Option<bool> {
+        let room = self.room.lock().unwrap().filter(|room| room.at.elapsed() < ROOM_STANDS)?;
+        let came = || self.came.lock().unwrap().values().map(|&(original, fits)| image_takes(original, fits)).sum::<usize>();
+        let coming = || self.fetching.lock().unwrap().values().sum::<usize>();
+        (room.bytes == 0 || came() + coming() >= room.bytes).then_some(room.zooms)
     }
 
     pub fn send(&self, request: Request) {
@@ -389,7 +420,7 @@ impl Requests {
             let queued = queue.waiting.iter_mut().find(|queued| queued.key == request.key);
             if let Some(queued) = queued {
                 queued.width = request.width;
-                queued.sharper &= request.sharper;
+                queued.sharper = queued.sharper.and(request.sharper);
                 if rank(request.at, view) < rank(queued.at, view) {
                     queued.at = request.at;
                 }
@@ -436,9 +467,8 @@ impl Requests {
     pub fn take(&self, timeout: Duration) -> Option<Request> {
         let view = *self.view.lock().unwrap();
         let mut queue = self.queue.lock().unwrap();
-        // Told once they may go on, but never waited for longer than this
-        let held = self.sharper_from.lock().unwrap().and_then(|from| from.checked_duration_since(Instant::now()));
-        let timeout = held.map_or(timeout, |held| timeout.min(held));
+        // Told once there's room, but never waited for longer than this
+        let timeout = if self.is_full().is_some() { timeout.min(ROOM_STANDS) } else { timeout };
         // In steps of a tenth of the view, so of those about as near, the
         // widest
         let key = |request: &Request| ((rank(request.at, view) * 10.0).floor() as i64, std::cmp::Reverse(request.width.max(0.0) as i64));
@@ -446,17 +476,22 @@ impl Requests {
             if self.holds.load(std::sync::atomic::Ordering::Relaxed) > 0 {
                 return None;
             }
-            let held = self.sharper_from.lock().unwrap().is_some_and(|from| from > Instant::now());
+            let full = self.is_full();
             let fetching = self.fetching.lock().unwrap();
             if fetching.len() >= self.at_once() {
                 return None;
             }
             let mut first = None;
             for (i, request) in queue.waiting.iter().enumerate() {
+                let in_view = || request.at.zip(view).is_some_and(|(at, view)| Rect::intersects2(&at, &view));
+                if request.sharper.is_some() && full.is_some_and(|zooms| zooms || !in_view()) {
+                    self.full.store(true, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
                 let key = key(request);
                 // Looked up only where it'd be the first, as it's few of
                 // thousands that are
-                if !(held && request.sharper) && first.is_none_or(|(before, _)| key < before) && !fetching.contains(&request.key) && self.is_here(request.tab.as_deref()) {
+                if first.is_none_or(|(before, _)| key < before) && !fetching.contains_key(&request.key) && self.is_here(request.tab.as_deref()) {
                     first = Some((key, i));
                 }
             }
@@ -470,7 +505,9 @@ impl Requests {
         let request = queue.waiting.remove(found?);
         queue.keys.remove(&request.key);
         queue.looked_up.remove(&request.key);
-        self.fetching.lock().unwrap().insert(request.key.clone());
+        // One that's never been here is taken to be square
+        let takes = request.sharper.unwrap_or_else(|| image_takes((1, 1), request.width.clamp(0.0, 4096.0) as u32));
+        self.fetching.lock().unwrap().insert(request.key.clone(), takes);
         // One's told of each that's added, and more than one may be free to
         // take what's left
         if !queue.waiting.is_empty() {
@@ -533,7 +570,7 @@ impl Requests {
     /// and which are being fetched
     fn forget(&self) -> Vec<String> {
         let queued = std::mem::take(&mut *self.queue.lock().unwrap());
-        queued.waiting.into_iter().map(|request| request.key).chain(self.fetching.lock().unwrap().iter().cloned()).collect()
+        queued.waiting.into_iter().map(|request| request.key).chain(self.fetching.lock().unwrap().keys().cloned()).collect()
     }
 
     /// How far from the middle of the view each waiting is, see `rank`
@@ -566,7 +603,11 @@ impl Requests {
     /// The render thread's taken image fill `key` in as it came, so asked
     /// for again, it's needed again
     pub fn taken_in(&self, key: &str) {
-        self.came.lock().unwrap().remove(key);
+        let Some((original, fits)) = self.came.lock().unwrap().remove(key) else { return };
+        // It takes of the room till that's looked at again
+        if let Some(room) = self.room.lock().unwrap().as_mut() {
+            room.bytes = room.bytes.saturating_sub(image_takes(original, fits));
+        }
     }
 }
 
@@ -3819,6 +3860,8 @@ impl Painter {
                 super::rest::TICKS.lock().unwrap().draws(!resting);
             }
             let wait = if self.later_due() { wait.min(Duration::from_millis(1)) } else { wait };
+            // Photos that waited while the view moved come once it's stopped
+            let wait = if self.requests.has_room() { wait.min(SETTLE) } else { wait };
             let first = if wait.is_zero() {
                 match messages.try_recv() {
                     Ok(message) => Some(message),
@@ -3993,7 +4036,7 @@ impl Painter {
                 self.settle_unchecked();
             }
             self.publish();
-            self.requests.hold_sharper(self.past_most());
+            self.requests.set_room(self.moves().then(|| self.images_most().saturating_sub(self.images.bytes())), self.zooms());
             if std::mem::take(&mut self.drew) {
                 self.drawn = Instant::now();
                 self.released = false;
@@ -9837,7 +9880,22 @@ impl Painter {
 
     /// Whether images take more than they may as the view zooms
     fn past_most(&self) -> bool {
-        self.zoom.1.elapsed() < SETTLE && self.images.bytes() > self.images_budget().max(seen_most())
+        self.zooms() && self.images.bytes() > self.images_most()
+    }
+
+    /// Whether the view zooms. A pass can take a slow computer longer than
+    /// `SETTLE`, with the zoom it began with still the last there was
+    fn zooms(&self) -> bool {
+        self.zoom.1.elapsed() < SETTLE || self.zoom.1 >= self.pass_began
+    }
+
+    /// Whether it moves at all, as `zooms`
+    fn moves(&self) -> bool {
+        self.zooms() || self.moved.elapsed() < SETTLE || self.moved >= self.pass_began
+    }
+
+    fn images_most(&self) -> usize {
+        self.images_budget().max(seen_most())
     }
 
     /// Whether images past the budget are to be let go of while the view moves
@@ -10869,10 +10927,12 @@ impl Painter {
     }
 
     /// Makes a few milliseconds' worth of them smaller, but not of those
-    /// found for a view long gone by, which are looked for again
+    /// found for a view long gone by, which are looked for again. Zooming with
+    /// no room left, those out of the view still are, as each pass can take a
+    /// slow computer that long
     fn make_smaller_later(&mut self) {
         let mut later = std::mem::take(&mut self.halve_later);
-        if self.moved > self.smaller_found && self.smaller_found.elapsed() > FIT_SOON {
+        if self.moved > self.smaller_found && self.smaller_found.elapsed() > FIT_SOON && !self.past_most() {
             (self.effects_after, self.small_after) = (None, None);
             return;
         }
@@ -12487,7 +12547,9 @@ impl Painter {
             self.effect(key, width);
             self.inputs_took += began.elapsed();
         } else {
-            self.requests.send(Request { key: key.to_string(), width, at, tab: self.tab.clone(), sharper: self.images.contains_key(key) && !self.effects_waiting.iter().any(|(.., on)| on.iter().any(|on| on == key)) });
+            let here = self.images.get(key).filter(|_| !self.effects_waiting.iter().any(|(.., on)| on.iter().any(|on| on == key)));
+            let sharper = here.map(|img| image_takes(img.original, super::run::fitted(img.original, width)));
+            self.requests.send(Request { key: key.to_string(), width, at, tab: self.tab.clone(), sharper });
         }
     }
 
