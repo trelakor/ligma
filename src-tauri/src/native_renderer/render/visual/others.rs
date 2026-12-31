@@ -423,6 +423,45 @@ fn photos_of_levels(test: &str, count: usize) {
     assert!(had <= count * 5 / 2, "{test}: {had} photos were had of {count}");
 }
 
+/// Zoomed in on quickly, photos of a page full of them take no more together
+/// than a little past their room. Each came at every size on the way, mostly
+/// once it had left the view, and with the zoom changing each frame none were
+/// made smaller till it was over. All in the view are sharp once it is
+#[test]
+fn photos_zoomed_in_on_stay_in_their_room() {
+    let test = "others::photos_zoomed_in_on_stay_in_their_room";
+    super::close();
+    let mut cards = Cards::new();
+    cards.whole = true;
+    let group = cards.group(400, 0, GRAY, 0);
+    cards.show(&[group]);
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    let _budget = super::memory::Budget::of(32 << 20);
+    let (from, to, size) = (1.0, 40.0, (1600, 1000));
+    let look = |scale: f64| {
+        // The middle of the view stays where it is
+        let (x, y) = (300.0, 250.0);
+        Look::new(x - size.0 as f64 / scale / 2.0, y - size.1 as f64 / scale / 2.0, scale, size)
+    };
+    stage.tab("photos").send(&cards.page.whole(), |header| look(from).put(header));
+    stage.still();
+    let mut most = 0;
+    for step in 1..=240 {
+        stage.look(look(from * f64::powf(to / from, step as f64 / 240.0)));
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(2));
+            most = most.max(HOLDS[0].load(Ordering::Relaxed) >> 20);
+        }
+    }
+    let zoomed = stage.still();
+    println!("{test}: {most} MB of photos at once at most, with room for 32, and 48 seen lately");
+    super::close();
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    stage.tab("photos").send(&cards.page.whole(), |header| look(to).put(header));
+    check(test, &zoomed, "opened there", &stage.still(), &Allow { most: 1, some: 0, line: 0 });
+    assert!(most <= 80, "{test}: {most} MB of photos at once, with room for 32");
+}
+
 /// Nor where the levels take longer to be drawn
 #[test]
 fn photos_past_the_room_settle_slowly() {

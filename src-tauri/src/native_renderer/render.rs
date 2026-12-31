@@ -259,6 +259,8 @@ pub struct Request {
     pub at: Option<Rect>,
     /// The tab it's for
     pub tab: Option<Arc<str>>,
+    /// Whether there's a smaller copy to show meanwhile
+    pub sharper: bool,
 }
 
 /// Images asked for and not yet taken to be fetched. Those nearest the
@@ -288,6 +290,8 @@ pub struct Requests {
     here: std::sync::Mutex<Option<Arc<str>>>,
     /// None are waited for any more
     stopped: std::sync::atomic::AtomicBool,
+    /// Till when none are fetched there's a smaller copy of, see `hold_sharper`
+    sharper_from: std::sync::Mutex<Option<Instant>>,
     /// Frames on their way that may be of another page, see `hold`
     holds: std::sync::atomic::AtomicUsize,
     /// What copies what's had to the GPU
@@ -325,6 +329,9 @@ const FETCHING_BYTES: usize = 24 << 20;
 const MANY_WAITING: usize = 32;
 const LOOKED_UP: usize = 400;
 
+/// How long sharper copies wait at most till they're held again
+const SHARPER_HOLD: Duration = Duration::from_millis(100);
+
 /// None more are fetched till it's dropped, see `Requests::hold`
 pub struct Hold(Arc<Requests>);
 
@@ -355,6 +362,21 @@ impl Requests {
         })
     }
 
+    /// Has sharper copies wait while images take more than they may as the
+    /// view zooms. Asked for at each size on the way, most came once what
+    /// shows them had left the view, all at once
+    pub fn hold_sharper(&self, hold: bool) {
+        let mut from = self.sharper_from.lock().unwrap();
+        if hold {
+            *from = Some(Instant::now() + SHARPER_HOLD);
+        } else if from.take().is_some() {
+            drop(from);
+            // Locked so it's not missed between a look and a wait for it
+            let _queue = self.queue.lock().unwrap();
+            self.added.notify_all();
+        }
+    }
+
     pub fn send(&self, request: Request) {
         let view = *self.view.lock().unwrap();
         let mut queue = self.queue.lock().unwrap();
@@ -367,6 +389,7 @@ impl Requests {
             let queued = queue.waiting.iter_mut().find(|queued| queued.key == request.key);
             if let Some(queued) = queued {
                 queued.width = request.width;
+                queued.sharper &= request.sharper;
                 if rank(request.at, view) < rank(queued.at, view) {
                     queued.at = request.at;
                 }
@@ -413,6 +436,9 @@ impl Requests {
     pub fn take(&self, timeout: Duration) -> Option<Request> {
         let view = *self.view.lock().unwrap();
         let mut queue = self.queue.lock().unwrap();
+        // Told once they may go on, but never waited for longer than this
+        let held = self.sharper_from.lock().unwrap().and_then(|from| from.checked_duration_since(Instant::now()));
+        let timeout = held.map_or(timeout, |held| timeout.min(held));
         // In steps of a tenth of the view, so of those about as near, the
         // widest
         let key = |request: &Request| ((rank(request.at, view) * 10.0).floor() as i64, std::cmp::Reverse(request.width.max(0.0) as i64));
@@ -420,6 +446,7 @@ impl Requests {
             if self.holds.load(std::sync::atomic::Ordering::Relaxed) > 0 {
                 return None;
             }
+            let held = self.sharper_from.lock().unwrap().is_some_and(|from| from > Instant::now());
             let fetching = self.fetching.lock().unwrap();
             if fetching.len() >= self.at_once() {
                 return None;
@@ -429,7 +456,7 @@ impl Requests {
                 let key = key(request);
                 // Looked up only where it'd be the first, as it's few of
                 // thousands that are
-                if first.is_none_or(|(before, _)| key < before) && !fetching.contains(&request.key) && self.is_here(request.tab.as_deref()) {
+                if !(held && request.sharper) && first.is_none_or(|(before, _)| key < before) && !fetching.contains(&request.key) && self.is_here(request.tab.as_deref()) {
                     first = Some((key, i));
                 }
             }
@@ -1982,6 +2009,8 @@ struct Smaller {
     shown: Option<f32>,
     /// How wide it was asked for as that was found
     asked: Option<f64>,
+    /// Whether it was out of the view then, and still is as it zooms in
+    out_of_view: bool,
 }
 
 /// Bytes of a whole scene from which it's made on another thread, as less
@@ -3964,6 +3993,7 @@ impl Painter {
                 self.settle_unchecked();
             }
             self.publish();
+            self.requests.hold_sharper(self.past_most());
             if std::mem::take(&mut self.drew) {
                 self.drawn = Instant::now();
                 self.released = false;
@@ -3984,7 +4014,7 @@ impl Painter {
                     // left behind go at once, zooming too, not a second on
                     self.fitted = Instant::now();
                     self.fit_images(true);
-                } else if self.smaller_left() && (next != Some(Duration::ZERO) || self.smaller_found.elapsed() > FIT_SOON) {
+                } else if self.smaller_left() && (next != Some(Duration::ZERO) || self.smaller_found.elapsed() > FIT_SOON || self.past_most()) {
                     // Between what's drawn, or once they've waited a while
                     // for that, as with photos coming there's always more
                     self.make_smaller_later();
@@ -8880,7 +8910,7 @@ impl Painter {
             #[cfg(test)]
             Msg::Lessen => {
                 let fills = self.images.iter().map(|(key, _)| key).filter(|key| !key.starts_with(EFFECT));
-                let smaller = fills.map(|key| Smaller { asked: self.asked.get(key).copied(), key: key.clone(), width: Some(1.0), forced: true, shown: Some(f32::MAX) }).collect();
+                let smaller = fills.map(|key| Smaller { asked: self.asked.get(key).copied(), key: key.clone(), width: Some(1.0), forced: true, shown: Some(f32::MAX), out_of_view: false }).collect();
                 self.make_smaller(smaller, MAKE_SMALLER_A_PASS);
             }
             #[cfg(test)]
@@ -9805,6 +9835,11 @@ impl Painter {
         budget_of_images() + self.images_back
     }
 
+    /// Whether images take more than they may as the view zooms
+    fn past_most(&self) -> bool {
+        self.zoom.1.elapsed() < SETTLE && self.images.bytes() > self.images_budget().max(seen_most())
+    }
+
     /// Whether images past the budget are to be let go of while the view moves
     fn fit_due(&self) -> bool {
         let since = self.fitted.elapsed();
@@ -10470,11 +10505,15 @@ impl Painter {
         // coarse tiles draw them at, then those in it kept bigger than draws
         // any differently, as zooming out. Kept as big as each was
         // needed lately, zooming in and out over many images kept each as
-        // big as it showed close up, many times what any one view needs. Not
-        // while zooming, as those made smaller as the view zooms out are had
+        // big as it showed close up, many times what any one view needs.
+        // While zooming only past what may be seen lately, and no further
+        // than that, as those made smaller as the view zooms out are had
         // again as it zooms back in, blurry meanwhile, and all that draws
-        // them drawn again
-        if total > budget && budget > 0 && !zooming {
+        // them drawn again. With no limit then, a quick zoom in on a file
+        // of 250 had 287 MB of them at once
+        let (past, down_to) = if zooming { (most, most) } else { (budget, budget * 3 / 4) };
+        let mut out_of_view: crate::native_renderer::fast::HashSet<String> = Default::default();
+        if total > past && budget > 0 {
             let mut smaller: Vec<(bool, usize, &String, f64)> = self
                 .images
                 .iter()
@@ -10491,7 +10530,7 @@ impl Painter {
             smaller.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
             let (mut now, mut unseen) = (Vec::new(), Vec::new());
             for (shown, saving, key, width) in smaller {
-                if total <= budget * 3 / 4 {
+                if total <= down_to {
                     break;
                 }
                 total = total.saturating_sub(saving);
@@ -10505,6 +10544,7 @@ impl Painter {
             }
             trace(|| format!("images past the budget: {} made as small as the view needs now", now.len()));
             // Back for a tile out of view is no reason to keep more of them
+            out_of_view.extend(unseen.iter().cloned());
             self.unseen_gone.extend(unseen);
             let keys: crate::native_renderer::fast::HashSet<&String> = now.iter().map(|(key, _)| *key).collect();
             halve.retain(|(key, _, forced)| *forced || !keys.contains(key));
@@ -10515,7 +10555,7 @@ impl Painter {
             self.needed.remove(key.as_str());
         }
         let widths = halve.into_iter().map(|(key, width, forced)| (key, Some(width), forced));
-        let smaller = going.into_iter().map(|key| (key, None, true)).chain(widths).map(|(key, width, forced)| Smaller { asked: self.asked.get(&key).copied(), shown: self.vello_in_view.get(&key).map(|(width, _)| *width), key, width, forced }).collect();
+        let smaller = going.into_iter().map(|key| (key, None, true)).chain(widths).map(|(key, width, forced)| Smaller { asked: self.asked.get(&key).copied(), shown: self.vello_in_view.get(&key).map(|(width, _)| *width), out_of_view: out_of_view.contains(&key), key, width, forced }).collect();
         if later {
             // What custom effects drew is left out above, and comes after
             self.effects_after = (budget > 0 && !zooming && self.images.bytes() > budget).then(|| need_now.iter().filter(|(key, _)| key.starts_with(EFFECT)).map(|(key, width)| (key.to_string(), *width)).collect::<HashMap<_, _>>()).filter(|needed| !needed.is_empty());
@@ -10646,7 +10686,7 @@ impl Painter {
             if from.elapsed() < UNSEEN_FOR {
                 continue;
             }
-            smaller.push((shown, Smaller { asked: self.asked.get(key).copied(), shown: self.vello_in_view.get(key).map(|(width, _)| *width), key: key.to_string(), width: Some(width), forced: true }));
+            smaller.push((shown, Smaller { asked: self.asked.get(key).copied(), shown: self.vello_in_view.get(key).map(|(width, _)| *width), key: key.to_string(), width: Some(width), forced: true, out_of_view: !shown }));
         }
         self.left_behind.0 = kept_since;
         self.left_behind_took = now.elapsed();
@@ -10836,10 +10876,11 @@ impl Painter {
             (self.effects_after, self.small_after) = (None, None);
             return;
         }
-        // Another zoom needs others
+        // Another zoom needs others, but for those out of the view, or with
+        // the zoom changing each frame none ever were
         if self.zoom.1 > self.smaller_found {
             (self.effects_after, self.small_after) = (None, None);
-            later.retain(|next| next.width.is_none());
+            later.retain(|next| next.width.is_none() || next.out_of_view);
         }
         if !later.is_empty() || self.effects_after.is_some() {
             self.make_smaller(later, MAKE_SMALLER_A_PASS);
@@ -10962,7 +11003,7 @@ impl Painter {
                 self.halve_later = std::iter::once(next).chain(smaller).collect();
                 break;
             }
-            let Smaller { key, width, forced, shown, asked } = next;
+            let Smaller { key, width, forced, shown, asked, .. } = next;
             let needed = match width {
                 None => self.drawn_since.contains(&key),
                 Some(_) => self.vello_in_view.get(&key).is_some_and(|(width, _)| shown.is_none_or(|shown| *width > shown)),
@@ -12446,7 +12487,7 @@ impl Painter {
             self.effect(key, width);
             self.inputs_took += began.elapsed();
         } else {
-            self.requests.send(Request { key: key.to_string(), width, at, tab: self.tab.clone() });
+            self.requests.send(Request { key: key.to_string(), width, at, tab: self.tab.clone(), sharper: self.images.contains_key(key) && !self.effects_waiting.iter().any(|(.., on)| on.iter().any(|on| on == key)) });
         }
     }
 
