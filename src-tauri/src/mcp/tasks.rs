@@ -167,7 +167,8 @@ struct Task {
 struct State {
     /// Oldest first
     tasks: Vec<Task>,
-    /// Keys of files AI tools may add to and change without asking
+    /// Keys of files AI tools may do anything in without asking, deleting too,
+    /// as that can be undone like the rest
     trusted: HashSet<String>,
     /// Whether anything was ever to show, so tabs get nothing until then
     #[serde(skip)]
@@ -419,10 +420,22 @@ impl State {
         });
     }
 
-    /// Whether `ask` needs no answer, as the file is trusted. Deleting
-    /// always asks
-    fn trusts(&self, key: &str, kinds: &[Kind], deletes: bool) -> bool {
-        self.trusted.contains(key) && !deletes && !kinds.contains(&Kind::Delete)
+    /// Trusts files `keys`, and allows what tasks ask that needs no answer by
+    /// that
+    fn trust(&mut self, keys: Vec<String>) {
+        self.trusted.extend(keys);
+        for task in self.tasks.iter_mut().filter(|task| task.live()) {
+            if task.phase == Phase::Asking && task.files.iter().all(|file| self.trusted.contains(&file.key)) {
+                task.phase = Phase::Working;
+                task.used = Some(Instant::now());
+            }
+            for file in task.files.iter_mut().filter(|file| self.trusted.contains(&file.key)) {
+                if let Some(ask) = file.ask.take() {
+                    file.allow(ask);
+                    task.used = Some(Instant::now());
+                }
+            }
+        }
     }
 
     fn answer(&mut self, answer: &Answer) -> Option<Job> {
@@ -439,16 +452,21 @@ impl State {
         let note = Some(tidy(&answer.note, 500)).filter(|note| !note.is_empty());
         match answer.action.as_str() {
             "allow" | "always" if task.live() => {
-                if answer.action == "always" {
-                    self.trusted.insert(task.files[at].key.clone());
-                }
+                // The files the answer is for
+                let mut keys = vec![task.files[at].key.clone()];
                 match task.files[at].ask.take() {
                     Some(ask) => task.files[at].allow(ask),
-                    None => task.phase = Phase::Working,
+                    None => {
+                        task.phase = Phase::Working;
+                        keys = task.files.iter().map(|file| file.key.clone()).collect();
+                    }
                 }
                 task.refused = false;
                 task.note = note;
                 task.used = Some(Instant::now());
+                if answer.action == "always" {
+                    self.trust(keys);
+                }
             }
             "decline" if task.live() => {
                 if task.files[at].ask.take().is_some() {
@@ -606,7 +624,7 @@ pub fn propose(app: &AppHandle, caller: &Caller, args: &Value, files: &[(&FileTa
         if !state.calls.contains(&caller.call()) {
             return Err(CANCELLED.into());
         }
-        let trusted = task_files.iter().all(|file| state.trusts(&file.key, &kinds, false));
+        let trusted = task_files.iter().all(|file| state.trusted.contains(&file.key));
         state.used = true;
         state.prune();
         state.tasks.push(Task {
@@ -815,8 +833,7 @@ pub fn edit(app: &AppHandle, caller: &Caller, id: &str, file: &FileTab, changes:
             if !state.calls.contains(&caller.call()) {
                 return Err(CANCELLED.into());
             }
-            let kinds: Vec<Kind> = ask.outside.iter().flat_map(|area| area.kinds.clone()).collect();
-            let trusted = state.trusts(&file.key, &kinds, !ask.deletes.is_empty());
+            let trusted = state.trusted.contains(&file.key);
             let task = state.task(id)?;
             // Stopped, or another edit asks something already
             if task.phase != Phase::Working || task.waiting() {
@@ -940,10 +957,15 @@ fn changed(app: &AppHandle) {
     push(app);
 }
 
-/// Lets AI tools add to and change file `key` without asking
+/// Lets AI tools edit file `key` without asking
 pub(super) fn trust(app: &AppHandle, key: &str) {
-    lock().trusted.insert(key.to_owned());
+    lock().trust(vec![key.to_owned()]);
     save(app);
+    changed(app);
+}
+
+pub(super) fn trusts(key: &str) -> bool {
+    lock().trusted.contains(key)
 }
 
 /// Opens the window in file `key`, once its page can
@@ -1226,13 +1248,29 @@ mod tests {
     }
 
     #[test]
-    fn trusted_files_still_ask_to_delete() {
+    fn trusting_goes_for_every_file_asked_about() {
+        let mut proposed = state(Phase::Asking, &["a", "b"]);
+        click(&mut proposed, "a", "always", "");
+        assert_eq!(proposed.trusted, HashSet::from(["a".into(), "b".into()]));
+
+        // What goes beyond a task is about one file
+        let mut further = state(Phase::Working, &["a", "b"]);
+        further.tasks[0].files[0].ask = Some(ask("more"));
+        click(&mut further, "a", "always", "");
+        assert_eq!(further.trusted, HashSet::from(["a".into()]));
+    }
+
+    #[test]
+    fn trusting_answers_what_other_tasks_ask_there() {
         let mut state = state(Phase::Asking, &["a"]);
+        let another = |id: &str, phase: Phase, keys: &[&str]| Task { id: id.into(), phase, files: keys.iter().map(|key| file(key)).collect(), ..state.tasks[0].clone() };
+        let (alone, both, mut further) = (another("alone", Phase::Asking, &["a"]), another("both", Phase::Asking, &["a", "b"]), another("further", Phase::Working, &["a"]));
+        further.files[0].ask = Some(Ask { deletes: vec![area("1:3", &[])], layers: vec!["1:3".into()], ..ask("more") });
+        state.tasks.extend([alone, both, further]);
         click(&mut state, "a", "always", "");
-        assert!(state.trusts("a", &[Kind::Add, Kind::Change], false));
-        assert!(!state.trusts("a", &[Kind::Delete], false));
-        assert!(!state.trusts("a", &[Kind::Change], true));
-        assert!(!state.trusts("b", &[Kind::Change], false));
+        let waiting: Vec<&str> = state.tasks.iter().filter(|task| task.waiting()).map(|task| task.id.as_str()).collect();
+        assert_eq!(waiting, ["both"]);
+        assert_eq!(state.tasks[3].files[0].deletes, ["1:3"]);
     }
 
     #[test]

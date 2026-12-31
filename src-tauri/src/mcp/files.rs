@@ -1,7 +1,8 @@
 //! `open_file`: files that aren't in a tab. The user is asked for each one,
 //! by the name Figma has for it rather than one the agent gives, and it
 //! opens in a tab behind the one they're on. A new file is the agent's to
-//! fill, so making one allows edits in it too, as "Don't ask again" does
+//! fill, so making one allows edits in it too, as "Don't ask again" does. A
+//! file with that opens without asking
 
 use std::collections::HashMap;
 use std::sync::{mpsc, Condvar, Mutex, OnceLock};
@@ -152,7 +153,7 @@ fn kind(editor: &str) -> Option<(&'static str, &'static str)> {
 pub fn open(app: &AppHandle, caller: &Caller, wanted: &str, new: Option<&str>, name: &str) -> Result<Value, String> {
     let started = Instant::now();
     let client = client_title(caller.client.as_deref());
-    let (id, title, message, args, button) = if let Some(new) = new {
+    let (id, title, message, args, buttons) = if let Some(new) = new {
         let (editor, called) = kind(new).ok_or("new can be design, figjam, slides or buzz")?;
         let name = tidy(name, 100);
         if name.is_empty() {
@@ -163,7 +164,7 @@ pub fn open(app: &AppHandle, caller: &Caller, wanted: &str, new: Option<&str>, n
             format!("{client} wants to make a {called}"),
             format!("“{name}” goes in your drafts, and {client} can edit it without asking"),
             json!({ "make": editor, "name": name }),
-            "Make File",
+            ["Don't Allow", "Make File"].as_slice(),
         )
     } else {
         let wanted = wanted.trim();
@@ -182,9 +183,9 @@ pub fn open(app: &AppHandle, caller: &Caller, wanted: &str, new: Option<&str>, n
         (
             file["key"].as_str().unwrap_or_default().to_owned(),
             format!("{client} wants to open a file"),
-            format!("It can read “{name}” once it's open in a tab, and asks there before it edits"),
+            format!("It can read “{name}” once it's open in a tab, and asks there before it edits unless you allow that now"),
             file,
-            "Open File",
+            ["Don't Allow", "Open and Allow Edits", "Open File"].as_slice(),
         )
     };
     let (state, answered) = asked();
@@ -196,11 +197,21 @@ pub fn open(app: &AppHandle, caller: &Caller, wanted: &str, new: Option<&str>, n
         }
         waiting.insert(id.clone(), Asked::new());
         let (app, id) = (app.clone(), id.clone());
-        crate::tabs::ask_attention(&app);
-        crate::prompt::show_unasked(&app.clone(), &title, message, &["Don't Allow", button], move |choice| {
-            // Off the main thread, which opening waits for
-            std::thread::spawn(move || answer(&app, &id, &args, choice == Some(1)));
-        });
+        let makes = new.is_some();
+        if !makes && super::tasks::trusts(&id) {
+            std::thread::spawn(move || answer(&app, &id, &args, true));
+        } else {
+            crate::tabs::ask_attention(&app);
+            crate::prompt::show_unasked(&app.clone(), &title, message, buttons, move |choice| {
+                // Off the main thread, which opening waits for
+                std::thread::spawn(move || {
+                    if !makes && choice == Some(1) {
+                        super::tasks::trust(&app, &id);
+                    }
+                    answer(&app, &id, &args, choice.is_some_and(|choice| choice > 0));
+                });
+            });
+        }
     }
     if let Some(asked) = waiting.get_mut(&id) {
         asked.waiting += 1;
@@ -264,7 +275,7 @@ fn answer(app: &AppHandle, id: &str, args: &Value, allowed: bool) {
         }
         Ok(json!({
             "status": "open", "key": key, "name": file["name"],
-            "next": if new { "It's empty. Propose a task for it, which the user has allowed already unless it deletes." } else { "Read it with get_file." },
+            "next": if new { "It's empty. Propose a task for it, which the user has allowed already." } else { "Read it with get_file." },
         }))
     });
     settle(true, Some(opened));

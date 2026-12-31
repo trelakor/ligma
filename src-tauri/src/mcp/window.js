@@ -255,19 +255,16 @@
     note.addEventListener("input", () => notes.set(card.task, note.value));
     out.push(note);
 
-    // Deleting asks whatever is ticked, so it isn't offered for that alone
-    const kinds = ask.more ? ask.areas.flatMap((area) => area.kinds) : ask.kinds;
-    if (kinds.some((kind) => kind !== "delete") && !state.trusted) {
-      const label = element("label");
-      const box = element("input");
-      box.type = "checkbox";
-      box.dataset.focus = "always";
-      box.checked = ticked.has(card.task);
-      box.addEventListener("change", () => (box.checked ? ticked.add(card.task) : ticked.delete(card.task)));
-      label.append(box, element("span", "", "Don't ask again in this file"));
-      label.title = "AI tools can then add and change layers here without asking. Deleting still asks.";
-      out.push(label);
-    }
+    const label = element("label");
+    const box = element("input");
+    box.type = "checkbox";
+    box.dataset.focus = "always";
+    box.checked = ticked.has(card.task);
+    box.addEventListener("change", () => (box.checked ? ticked.add(card.task) : ticked.delete(card.task)));
+    const several = ask.others?.length > 0;
+    label.append(box, element("span", "", `Don't ask again in ${several ? "these files" : "this file"}`));
+    label.title = `AI tools can then add, change and delete ${several ? "in them" : "here"} without asking. You can still undo what they do.`;
+    out.push(label);
 
     const buttons = element("div", "ligma-task-buttons");
     const allow = button("allow", "ligma-task-button", "Allow", () => answer(card, ticked.has(card.task) ? "always" : "allow"));
