@@ -1563,7 +1563,7 @@ const launch = async (html, sources) => {
   );
   launched.push({ profile, running });
   const portFile = path.join(profile, "DevToolsActivePort");
-  for (let i = 0; i < 150 && !fs.existsSync(portFile); i++) await wait(100);
+  for (let i = 0; i < 600 && running.exitCode === null && !fs.existsSync(portFile); i++) await wait(100);
   const port = fs.readFileSync(portFile, "utf8").split("\n")[0];
   const { webSocketDebuggerUrl } = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
   const socket = new WebSocket(webSocketDebuggerUrl);

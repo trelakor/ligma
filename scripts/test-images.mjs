@@ -1471,7 +1471,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let failed = 0;
 try {
   const portFile = path.join(profile, "DevToolsActivePort");
-  for (let i = 0; i < 150 && !fs.existsSync(portFile); i++) await wait(100);
+  for (let i = 0; i < 600 && running.exitCode === null && !fs.existsSync(portFile); i++) await wait(100);
   const port = fs.readFileSync(portFile, "utf8").split("\n")[0];
   // A tab with Figma's page in it, and `scripts` run as it starts
   const open = async (scripts) => {
