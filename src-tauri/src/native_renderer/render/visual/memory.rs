@@ -2652,7 +2652,8 @@ fn halved_share_memory() {
     let pixels: Vec<u8> = (0..256 * 256u32).flat_map(|at| [(at % 256) as u8, (at / 256) as u8, 128, 255]).collect();
     let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), 256 * 4).unwrap();
     let big = super::super::super::draw::Img { image: super::super::upload(&mut gpu.context, image), original: (256, 256), area: None, opaque: false, stale: false, uploaded: None, known: None, cell: None };
-    let (mut kept, mut before) = (Vec::new(), 0);
+    let heaps = || super::super::super::committed::holds().0.iter().map(|(all, _)| all << 10).sum::<u64>();
+    let (mut kept, mut before) = (Vec::new(), (0, 0));
     // The first few have what's made once made
     for pass in 0..41 {
         let mut sheet = None;
@@ -2662,15 +2663,17 @@ fn halved_share_memory() {
         drop(sheet);
         let _ = gpu.context.flush_submit_and_sync_cpu();
         if pass == 0 {
-            before = gpu.used();
+            before = (gpu.used(), heaps());
         }
     }
     gpu.context.free_gpu_resources();
     super::super::super::committed::trim();
-    let took = gpu.used().saturating_sub(before) >> 10;
-    println!("memory::halved_share_memory: 400 images of 4 KiB take {took} KiB");
-    // It reserves memory in bigger steps without a GPU
-    let each = if super::software() { 32 } else { 24 };
+    let (took, held) = (gpu.used().saturating_sub(before.0) >> 10, heaps().saturating_sub(before.1));
+    println!("memory::halved_share_memory: 400 images of 4 KiB take {took} KiB, {held} KiB of it in heaps");
+    assert!(held < 400 * 12, "400 images of 4 KiB take {held} KiB of heaps");
+    // Without a GPU, what draws in its place holds up to 10 MB more or less of
+    // its own from a run to the next, with the same in heaps
+    let each = if super::software() { 48 } else { 24 };
     assert!(took < 400 * each, "400 images of 4 KiB take {took} KiB");
     // Each is the one it's from, an eighth as big
     let last = kept.pop().unwrap().make_raster_image(&mut gpu.context, None).unwrap();
