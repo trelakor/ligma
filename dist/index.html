@@ -100,6 +100,25 @@
   /* The active file tab's icon opens its emoji picker */
   .tab.active > .icon.picks { border-radius: 3px; }
   .tab.active > .icon.picks:hover { background: rgba(255, 255, 255, 0.1); box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.1); }
+  /* The AI tool in the file: its cursor, as on the canvas, at the icon's
+     corner while it reads or edits, and a ring once there are changes to
+     look at. A question lights up the tab too */
+  .tab.agent::before {
+    content: "";
+    position: absolute;
+    z-index: 1;
+    top: 17px;
+    left: 20px;
+    width: 13px;
+    height: 14px;
+    background: var(--agent-cursor) center / contain no-repeat;
+    pointer-events: none;
+  }
+  .tab:is(.agent-working, .agent-reading)::before { animation: point 1.4s ease-in-out infinite alternate; }
+  .tab.agent-review::before { top: 9px; left: 22px; width: 7px; height: 7px; border-radius: 50%; background: var(--bar); border: 2px solid var(--brand); box-shadow: 0 0 0 2px var(--bar); }
+  .tab.agent-asking { background: color-mix(in srgb, var(--brand) 28%, transparent); }
+  .tab.agent-asking > .title { opacity: 1; }
+  @keyframes point { from { transform: translate(1px, 1px); } to { transform: translate(-1px, -1px); } }
   /* Unloaded to save memory; reloads when selected */
   .asleep:not(.active) > .icon, .asleep:not(.active) > .title { opacity: 0.5; }
   /* Waking or reloading, until its page is drawn */
@@ -218,9 +237,11 @@
   @media (prefers-reduced-motion: reduce) {
     #snapshot::after { animation: none; }
     .icon.spinner { animation-duration: 2.4s; }
+    .tab.agent::before { animation: none; }
   }
 </style>
 <script src="font.js"></script>
+<script src="agents.js"></script>
 </head>
 <body>
 <div id="bar" data-tauri-drag-region></div>
@@ -639,6 +660,9 @@
       if (index === splitIndex) classes.push("split");
       if (index === splitIndex - 1) classes.push("before-split");
       if (tab.asleep) classes.push("asleep");
+      // What the active tab's file asks, it shows itself
+      const agent = (tab.id !== active || ["working", "reading"].includes(tab.agent?.phase)) && tab.agent;
+      if (agent) classes.push("agent", `agent-${agent.phase}`);
 
       if (tab.kind === "home") {
         const home = el("div", { id: "home", className: classes.join(" "), title: "Home" }, ICONS.home);
@@ -652,9 +676,10 @@
       if (tab.pinned) classes.push("pinned");
       // A tab with a preview card has no tooltip too
       const carded = previews && tab.id !== active && !split?.includes(tab.id);
-      const tip = carded ? "" : tab.asleep ? `${tab.title} (asleep)` : tab.title;
+      const tip = carded ? "" : agent ? `${tab.title} (${ligmaAgents.says(agent)})` : tab.asleep ? `${tab.title} (asleep)` : tab.title;
       const node = el("div", { className: ["tab", ...classes].join(" "), title: tip });
       node.dataset.id = tab.id;
+      if (agent) node.style.setProperty("--agent-cursor", ligmaAgents.cursorImage(agent.client));
       node.style.setProperty("--accent", ACCENTS[tab.kind] ?? "currentColor");
       // A file named "🎨 Thumbnails" shows 🎨 as its icon instead, except
       // in a prototype, which keeps its play icon

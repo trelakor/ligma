@@ -59,7 +59,7 @@ fn icon() -> String {
 /// Where this Ligma runs from: the AppImage itself rather than its
 /// temporary mount. `APPIMAGE` alone could be another AppImage's, passed
 /// down to whatever it started
-fn executable() -> Option<PathBuf> {
+pub fn executable() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let app_image = std::env::var_os("APPDIR")
         .filter(|dir| exe.starts_with(dir))

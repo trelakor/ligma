@@ -4812,6 +4812,7 @@ const PAGE_JS: &str = r##"(() => {
       of: (node) => filterOf(spec, node),
       saved: (group) => savedSettings(group, spec.id, spec.defaults),
       summary: (s) => spec.summary({ ...structuredClone(spec.defaults), ...s }),
+      made: spec,
       open: guarded((figma, edit, run) => openFilter(spec, figma, edit, run)),
       thumb: () => pictureThumb(spec),
     };
@@ -11870,6 +11871,7 @@ const PAGE_JS: &str = r##"(() => {
       kind: "vector",
       hidden: spec.hidden,
       spec,
+      made: spec,
       about: spec.about,
       icon: spec.icon,
       of: (node) => vectorOf(spec, node),
@@ -13259,6 +13261,7 @@ const PAGE_JS: &str = r##"(() => {
       about,
       icon,
       kind: "both",
+      both: [raster.made, vector.made],
       of: () => null,
       saved: () => ({}),
       summary: () => "",
@@ -14932,16 +14935,20 @@ const PAGE_JS: &str = r##"(() => {
   // Every half second while it's on, so the button and section follow
   // Figma's toolbar and panel. Off, it's all taken away and stops
   let ticking = null;
+  // Whether an AI tool's effect is being made
+  let making = false;
   const tick = () => {
     if (!state.on) {
       clearInterval(ticking);
       ticking = null;
       button()?.remove();
       closeMenu();
-      cancelOpen();
       document.querySelector(`[${SECTION}]`)?.remove();
       style.remove();
       sectionStyle.remove();
+      // AI tools make effects whatever the setting
+      if (making) return;
+      cancelOpen();
       stopCrushers();
       crushers = null;
       return;
@@ -14959,6 +14966,209 @@ const PAGE_JS: &str = r##"(() => {
     state = next;
     tick();
   };
+  // ---------- For AI tools ----------
+
+  // Effects without a panel, for Ligma MCP (see mcp/ligma.js): what each
+  // takes, and making, changing and taking one off. They never touch what's
+  // selected, nor the undo history, which the caller sees to
+  const NAMED = /[^a-z0-9]/g;
+  const plainKey = (name) => String(name).toLowerCase().replace(NAMED, "");
+  const listed = () => EFFECTS.filter((effect) => !effect.hidden);
+  const named = (name) => {
+    const found = listed().find((effect) => [effect.name, effect.id].some((one) => plainKey(one) === plainKey(name)));
+    if (!found) throw new Error(`There's no effect ${name}. There's ${listed().map((effect) => effect.name).join(", ")}`);
+    return found;
+  };
+  // Those with panels of their own, as `spec`s have them
+  const HAND_MADE = {
+    repeater: {
+      defaults: DEFAULTS,
+      presets: PRESETS,
+      limits: LIMITS,
+      rows: Object.values(ROWS).flat(),
+      options: { mode: ["trail", "radial", "grid"], ease: Object.keys(EASES) },
+    },
+    disintegrate: {
+      defaults: DISINTEGRATE_DEFAULTS,
+      presets: DISINTEGRATE_PRESETS,
+      limits: DISINTEGRATE_LIMITS,
+      rows: [...Object.values(DISINTEGRATE_ROWS).flat(), ...forceRows(1), ...forceRows(2)],
+      options: { mode: ["snap", "shatter"], pattern: PATTERNS.map(([id]) => id), tumble: TUMBLES.map(([id]) => id) },
+    },
+    bitcrush: {
+      defaults: BITCRUSH_DEFAULTS,
+      presets: BITCRUSH_PRESETS,
+      limits: BITCRUSH_LIMITS,
+      rows: Object.values(BITCRUSH_ROWS).flat(),
+      options: { colorMode: [0, 1], ditherMode: [0, 1, 2] },
+      about: { colorMode: "0 is color, 1 grayscale", ditherMode: "0 is off, 1 Bayer, 2 noise" },
+    },
+    [FILL]: {
+      defaults: FILL_DEFAULTS,
+      presets: FILL_PRESETS,
+      limits: { saturation: [0, 100], lightness: [0, 100], margin: [0, 10000], gap: [-1000, 1000], density: [1, 100], most: [1, 2000], size: [1, 2000], variation: [0, 100], angle: [-360, 360], spin: [0, 180] },
+      rows: ["margin", "gap", "density", "most", "size", "variation", "angle", "spin", "saturation", "lightness"].map((key) => [key, "", ""]),
+      options: { fit: ["inside", "loose"], colorMode: ["original", "palette", "random"] },
+      takes: "layers",
+    },
+  };
+  // What `effect` has: its defaults, presets, and each setting's kind, read
+  // off the panel it would show
+  const traits = new Map();
+  const traitsOf = (effect) => {
+    if (traits.has(effect.id)) return traits.get(effect.id);
+    const hand = HAND_MADE[effect.id];
+    const specs = hand ? [] : (effect.both ?? [effect.made]);
+    const out = { defaults: {}, presets: (hand ?? specs[0]).presets ?? [], settings: {}, keep: specs.flatMap((spec) => spec.keep ?? []), takes: hand?.takes ?? (specs[0]?.seeds ? "layers" : "any") };
+    const slides = (limits) => ([key, label, unit, range]) => {
+      const { min, max } = range?.(100) ?? {};
+      const [low, high] = (limits?.[key] ?? [min, max]).map((end) => (Number.isFinite(end) ? end : null));
+      out.settings[key] ??= { kind: "number", label, unit, low, high };
+    };
+    if (hand) {
+      out.defaults = hand.defaults;
+      hand.rows.forEach(slides(hand.limits));
+      for (const [key, options] of Object.entries(hand.options)) out.settings[key] = { kind: "option", options, label: hand.about?.[key] };
+    }
+    for (const spec of specs) {
+      out.defaults = { ...spec.defaults, ...out.defaults };
+      const blank = () => element("div", {});
+      const pick = (key, label, options) => ((out.settings[key] ??= { kind: "option", label, options: options.map(([id]) => id) }), blank());
+      const s = structuredClone(spec.defaults);
+      const ui = {
+        s,
+        unit: 100,
+        change() {},
+        element,
+        section: blank,
+        sliders: (list) => (list.forEach(slides(spec.limits)), blank()),
+        segments: pick,
+        select: pick,
+        check: (key, label) => ((out.settings[key] ??= { kind: "switch", label }), blank()),
+        color: (key, label) => ((out.settings[key] ??= { kind: "color", label }), blank()),
+        shuffle: (key) => ((out.settings[key] ??= { kind: "number", label: "Another gives another look", unit: "", low: 0, high: 65535 }), blank()),
+        when: (node) => node,
+        onShow() {},
+        seeds: blank,
+        view: () => null,
+        current: { spec, settings: s, seeds: [], source: { name: "" }, figma: {} },
+      };
+      try {
+        spec.panel(ui);
+      } catch {}
+    }
+    // What the panel has by hand, or not at all
+    const flatten = (values, before = "") =>
+      Object.entries(values).flatMap(([key, value]) => (value && typeof value === "object" && !Array.isArray(value) ? flatten(value, `${before}${key}.`) : [[before + key, value]]));
+    out.flat = Object.fromEntries(flatten(out.defaults).filter(([key]) => !["editable", "seeds", "strokes", "image"].includes(key) && !/^brush/.test(key)));
+    for (const [key, value] of Object.entries(out.flat)) out.settings[key] ??= { kind: typeof value === "boolean" ? "switch" : /^#[\da-f]{6}$/i.test(value) ? "color" : Array.isArray(value) ? "list" : typeof value };
+    if ((specs[0] ?? hand).grows || effect.id === "disintegrate") out.settings.crop ??= { kind: "switch", label: "Cut off what it spreads past the layer" };
+    traits.set(effect.id, out);
+    return out;
+  };
+
+  // The settings asked for, over the preset's, checked so a wrong one is
+  // told rather than let go
+  const chosen = (effect, preset, settings, unit, old) => {
+    const { presets, settings: known, defaults, keep } = traitsOf(effect);
+    let values = old ?? {};
+    if (preset !== undefined || !old) {
+      const found = preset === undefined ? presets[0] : presets.find(([name]) => plainKey(name) === plainKey(preset));
+      if (!found && preset !== undefined) throw new Error(`${effect.name} has no preset ${preset}. It has ${presets.map(([name]) => name).join(", ")}`);
+      // What it's made with and what was drawn by hand stays, as in its panel
+      const kept = Object.fromEntries(["seeds", "crop", ...keep].filter((key) => old?.[key] !== undefined).map((key) => [key, old[key]]));
+      values = { ...structuredClone(defaults), ...(found ? fit(structuredClone(found[1](unit))) : {}), ...kept };
+    }
+    const flatKeys = Object.entries(settings ?? {}).flatMap(([key, value]) => (value && typeof value === "object" && !Array.isArray(value) && key in defaults ? Object.entries(value).map(([inner, one]) => [`${key}.${inner}`, one]) : [[key, value]]));
+    values = structuredClone(values);
+    for (const [key, value] of flatKeys) {
+      const trait = known[key];
+      if (!trait) throw new Error(`${effect.name} has no setting ${key}. It has ${Object.keys(known).join(", ")}`);
+      const wrong = (should) => new Error(`${effect.name}'s ${key} must be ${should}, not ${JSON.stringify(value)}`);
+      let made = value;
+      if (trait.kind === "number") {
+        if (typeof value !== "number" || !Number.isFinite(value)) throw wrong("a number");
+        made = Math.min(trait.high ?? Infinity, Math.max(trait.low ?? -Infinity, value));
+      } else if (trait.kind === "option") {
+        made = trait.options.find((one) => String(one) === String(value));
+        if (made === undefined) throw wrong(`one of ${trait.options.join(", ")}`);
+      } else if (trait.kind === "switch") {
+        if (typeof value !== "boolean") throw wrong("true or false");
+      } else if (trait.kind === "color") {
+        made = /^#[\da-f]{6}$/i.test(value) ? value.toLowerCase() : null;
+        if (!made) throw wrong('a color as "#RRGGBB"');
+      } else if (trait.kind === "list" ? !Array.isArray(value) : typeof value !== trait.kind) throw wrong(trait.kind === "list" ? "a list" : `a ${trait.kind}`);
+      const [outer, inner] = key.split(".");
+      if (inner) values[outer] = { ...values[outer], [inner]: made };
+      else values[key] = made;
+    }
+    return { ...values, editable: true };
+  };
+
+  // Figma, but with a selection of its own, on `page`, and nothing said
+  const apart = (figma, page) => {
+    const own = { selection: [], said: null };
+    const through = (target, over) =>
+      new Proxy(
+        {},
+        {
+          get: (_, key) => {
+            if (key in over) return over[key];
+            const value = target[key];
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+          set: (_, key, value) => {
+            if (key === "selection") own.selection = [...value];
+            else target[key] = value;
+            return true;
+          },
+          has: (_, key) => key in target,
+        },
+      );
+    const currentPage = through(page, {
+      get selection() {
+        return own.selection;
+      },
+    });
+    const notify = (text) => {
+      own.said = text;
+      return { cancel() {} };
+    };
+    return { figma: through(figma, { currentPage, notify, commitUndo() {} }), own };
+  };
+  const pageOfNode = (node) => (node.type === "PAGE" ? node : pageOfNode(node.parent));
+  const oneAtATime = () => {
+    if (busy()) throw new Error("An effect is open or being made in this file. Try again once the user has closed it");
+  };
+  // Makes `effect` of `node` with `settings`, and gives its group
+  const makeOf = async (figma, node, effect, settings) => {
+    const { figma: quiet, own } = apart(figma, pageOfNode(node));
+    own.selection = [node];
+    making = true;
+    try {
+      await effect.open(quiet, false, settings);
+    } catch (error) {
+      throw new Error(own.said ?? `Ligma couldn't make ${effect.name} of ${node.name}${error?.message && error.message !== "not made" ? `: ${error.message}` : ""}`);
+    } finally {
+      making = false;
+    }
+    const [group] = own.selection;
+    if (own.said || !group || group === node || !effectOf(group) || sourceOf(group) !== node) throw new Error(own.said ?? `Ligma couldn't make ${effect.name} of ${node.name}`);
+    if (group.children.length < 2) throw new Error(`${effect.name} made nothing of ${node.name}. It needs ${effect.kind === "vector" ? "a shape or text with a fill or stroke" : "something to see in it"}`);
+    forgetFollowed(group);
+    return group;
+  };
+  const unitOf = (node) => Math.max(1, Math.round(Math.max(node.width ?? 100, node.height ?? 100)));
+  const seedsFor = (effect, ids) => {
+    const { takes } = traitsOf(effect);
+    if (!ids?.length) {
+      if (takes === "layers") throw new Error(`${effect.name} is made with other layers. Pass their ids in with`);
+      return {};
+    }
+    if (takes !== "layers") throw new Error(`${effect.name} takes no other layers, so leave out with`);
+    return { seeds: effect.id === FILL ? ids.map((id) => ({ id, weight: 1 })) : ids };
+  };
+
   // From Ligma, when the setting changes
   window.__ligmaEffects = (next) => {
     try {
@@ -14966,6 +15176,81 @@ const PAGE_JS: &str = r##"(() => {
     } catch {}
     applyState(next);
   };
+  window.__ligmaEffects.tools = {
+    list: () => listed().map(({ name, about }) => ({ name, about })),
+    // One effect's presets and settings, each with what it is by itself and
+    // what it can be
+    describe(name) {
+      const effect = named(name);
+      const { presets, settings, flat: plain, takes } = traitsOf(effect);
+      const say = ([key, { kind, label, unit, low, high, options }]) => {
+        const first = plain[key] === undefined ? "" : JSON.stringify(plain[key]).slice(0, 60);
+        const can = kind === "number" ? (low !== null && high !== null && low !== undefined ? `${low} to ${high}${unit ? ` ${unit}` : ""}` : unit || "a number") : kind === "option" ? options.join(", ") : kind === "switch" ? "true or false" : kind === "color" ? "#RRGGBB" : kind;
+        return [key, `${first}${first ? "; " : ""}${can}${label && label.toLowerCase() !== key.toLowerCase() ? ` (${label})` : ""}`];
+      };
+      return {
+        name: effect.name,
+        about: effect.about,
+        for: effect.kind === "vector" ? (takes === "layers" ? "a path, shape or text, with the layers in with" : "shapes, text and vectors") : "any layer, drawn as an image",
+        presets: presets.map(([preset]) => preset),
+        settings: Object.fromEntries(Object.entries(settings).map(say)),
+      };
+    },
+    // The effect `node` is the group of, with its settings
+    read(node) {
+      const effect = effectOf(node);
+      if (!effect) return null;
+      const shown = listed().find((one) => one === effect || one.both?.some((spec) => spec.id === effect.id));
+      return { effect: (shown ?? effect).name, settings: effect.saved(node), original: sourceOf(node)?.id, off: isOff(node) };
+    },
+    async make(figma, node, { effect: name, preset, settings, seeds }) {
+      oneAtATime();
+      const effect = named(name);
+      try {
+        return await makeOf(figma, node, effect, { ...chosen(effect, preset, settings, unitOf(node)), ...seedsFor(effect, seeds) });
+      } finally {
+        handedOn = null;
+      }
+    },
+    // The stack `group` is in made again beside it with its settings
+    // changed, or without it if `settings` is null, from a copy of the
+    // original. The old one stays, for the caller to hide
+    async remake(figma, group, { preset, settings, seeds, remove = false }) {
+      oneAtATime();
+      const stack = stackOf(group);
+      const [outer] = stack;
+      const base = sourceOf(stack.at(-1));
+      if (!base) throw new Error(`${group.name} has lost its original, so it can't be changed`);
+      if (stack.some((one) => one.type !== "GROUP")) throw new Error(`${group.name} is a component or frame now, which only the user can change the effect of, in Ligma`);
+      if (isMain(base) || ("findAll" in base && base.findAll(isMain).length)) throw new Error(`${group.name} holds a main component, so only the user can change it, in Ligma`);
+      const layers = layersOf(stack).flatMap((layer) => {
+        if (layer.group !== group) return [layer];
+        if (remove) return [];
+        const shown = listed().find((one) => one === layer.effect || one.both?.some((spec) => spec.id === layer.effect.id)) ?? layer.effect;
+        const next = chosen(shown, preset, settings, unitOf(base), { ...structuredClone(traitsOf(shown).defaults), ...layer.settings });
+        return [{ ...layer, settings: { ...next, ...(seeds?.length ? seedsFor(shown, seeds) : {}) } }];
+      });
+      let top = base.clone();
+      try {
+        const { parent } = outer;
+        parent.insertChild(parent.children.indexOf(outer) + 1, top);
+        top.relativeTransform = relativeFor(top.parent, base.absoluteTransform);
+        top.setSharedPluginData(PLUGIN, ROLE, "");
+        top.visible = true;
+        for (const { effect, settings: own, off } of layers.reverse()) {
+          top = await makeOf(figma, top, effect, own);
+          if (off) setOff(top, true);
+        }
+        return { made: top, old: outer };
+      } catch (error) {
+        if (top && !top.removed) top.remove();
+        throw error;
+      } finally {
+        handedOn = null;
+      }
+    },
+  };
+
   // From another tab, or while this one was frozen and missed it
   const sync = () => {
     try {
@@ -15036,6 +15321,14 @@ fn load(webview: &Webview, tab: u32) {
     if !ON.load(Ordering::Relaxed) || has(&LOADED, tab) {
         return;
     }
+    if webview.eval(page_js_now()).is_ok() {
+        mark(&LOADED, tab, true);
+    }
+}
+
+/// Adds `PAGE_JS` to a tab's page whether or not the setting's on, for AI
+/// tools to make effects. The button and panels still go by the setting
+pub fn add(webview: &Webview, tab: u32) {
     if webview.eval(page_js_now()).is_ok() {
         mark(&LOADED, tab, true);
     }

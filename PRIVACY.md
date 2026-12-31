@@ -1,6 +1,6 @@
 # Privacy Policy
 
-Last updated: November 10, 2026
+Last updated: December 25, 2026
 
 This policy covers Ligma, the desktop app in this repository, and the Ligma application on Discord that it uses for Rich Presence. "We" means the Ligma maintainers.
 
@@ -54,7 +54,7 @@ If that's too long for a link, Ligma also copies the full report to your clipboa
 - **GitHub.** On launch and every 6 hours, Ligma checks GitHub Releases for an update and downloads it from there. GitHub sees a normal web request, including your IP address, under [GitHub's Privacy Statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement).
 - **Hugging Face and GitHub.** If you use Ligma's own Remove background on Windows, or choose BiRefNet for it on a Mac, or Ligma's own Select object or Upscale, Ligma downloads the model from Hugging Face once you agree, or for Upscale's Photo from GitHub, and on a Mac ONNX Runtime from Microsoft's releases on GitHub. They see a normal web request, including your IP address. Your images never leave your computer.
 - **Figma's font helper.** If installed, Ligma starts Figma's `FigmaAgent` on your computer so Figma can use your local fonts.
-- **AI tools.** With Connect AI tools to your files on (it's off unless you turn it on), Ligma connects the files open in its tabs to Figma MCP Bridge's MCP server, which your AI tool starts on your computer. Ligma sends it each file's name and key, and what the AI tool asks to read from the file. What the AI tool does with that, including sending it to its own servers, is up to it.
+- **AI tools.** With Ligma MCP on in Settings > AI Tools (it's on unless you turn it off), AI tools you've set up can use the files open in Ligma's tabs. They reach Ligma through its MCP server, which runs on your computer. They get each file's name and what they ask to read from the file. Ligma opens a file that isn't in a tab, or makes a new one, only once you agree. Layers an AI tool exports are saved on your computer, in the folder it names. What the AI tool does with that, including sending it to its own servers, is up to it. An AI tool changes a file only once you allow it, there or for good in that file. Ligma then saves how the layers were on your computer until you keep or undo the changes. A guide you save for a file stays on your computer too, and goes to the AI tools that use that file.
 
 Links outside figma.com open in your default browser.
 

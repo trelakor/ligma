@@ -48,7 +48,7 @@ use tauri::AppHandle;
 use crate::settings::Settings;
 
 /// Runs in Figma tabs. `__LIGMA_FREE_AI_ACTIONS__` is `{ on, local,
-/// vectorize, objects, heal, upscale, icons, rev }`: the settings when the
+/// vectorize, objects, heal, upscale, icons, can, rev }`: the settings when the
 /// tab was made, `local`, `objects` and `upscale` only where this device
 /// can remove backgrounds, select objects and upscale images.
 /// `localStorage`; the higher `rev` wins
@@ -2767,6 +2767,163 @@ const PAGE_JS: &str = r##"(() => {
     });
   }).observe(document, { childList: true, subtree: true });
 
+  // ---------- For AI tools ----------
+
+  // The same work on one layer, for Ligma MCP (see mcp/ligma.js): nothing's
+  // selected, said or put in the undo history, which the caller sees to.
+  // Places and sizes are in the layer's own pixels
+  const WHY = {
+    cancelled: "It needs a model Ligma downloads once, which the user didn't download",
+    subject: "There's no clear subject in it to keep",
+    empty: "Nothing was found there",
+    large: "The image is as large as Figma keeps images already",
+    closed: "The user began using an image tool meanwhile. Try again in a moment",
+  };
+  const worked = async (what, node, run) => {
+    if (busy || picking || healing || upscaling) throw new Error("The user is using an image tool in this file. Try again in a moment");
+    busy = true;
+    const stopShimmer = shimmer(window.figma, [node], what === "vectorize" ? "vectorize" : what === "background" ? "background" : "objects");
+    try {
+      return await run(window.figma);
+    } catch (reason) {
+      if (reason instanceof Error) throw reason;
+      throw new Error(WHY[reason] ?? `Ligma couldn't do that with ${node.name}`);
+    } finally {
+      busy = false;
+      stopShimmer();
+    }
+  };
+  // The image on top, its place among the fills
+  const shownImage = (node) => {
+    const index = fillsOf(node).findLastIndex((paint) => paint.type === "IMAGE" && paint.imageHash && paint.visible !== false);
+    if (index < 0) throw new Error(`${node.name} has no image in its fills`);
+    return index;
+  };
+  // Gives a check that throws once `node` isn't as it is now, for results
+  // made from all of it, which would replace what someone did meanwhile
+  const intact = (node) => {
+    const look = () => JSON.stringify([fillsOf(node), node.width, node.height]);
+    const was = look();
+    return () => {
+      if (node.removed) throw new Error("The layer was deleted meanwhile");
+      if (look() !== was) throw new Error(`${node.name} was changed meanwhile`);
+    };
+  };
+  const pictured = (figma, png) => figma.createImage(Uint8Array.from(atob(png), (char) => char.charCodeAt(0))).hash;
+  // Puts `changed` over the fill at `index`, which stays under it, hidden
+  const replaced = (node, index, hash, changed) => {
+    const fills = fillsOf(node);
+    if (node.removed || fills[index]?.imageHash !== hash) throw new Error(`${node.name} was changed meanwhile`);
+    node.fills = [...fills.slice(0, index), { ...fills[index], visible: false }, { ...fills[index], visible: true, ...changed }, ...fills.slice(index + 1)];
+  };
+  const picksOf = (node, { points = [], boxes = [], exclude = [] }) => {
+    const [w, h] = [Math.max(node.width, 0.01), Math.max(node.height, 0.01)];
+    const boxed = ([x, y, width, height]) => [x / w, y / h, (x + width) / w, (y + height) / h];
+    return [
+      ...boxes.map((box) => ({ box: boxed(box) })),
+      ...points.map(([x, y]) => ({ point: [x / w, y / h] })),
+      ...exclude.map(([x, y]) => ({ point: [x / w, y / h], subtract: true })),
+    ];
+  };
+  window.__ligmaImages = {
+    can: () => state.can,
+    removeBackground: (node) =>
+      worked("background", node, async (figma) => {
+        const index = shownImage(node);
+        const { imageHash } = fillsOf(node)[index];
+        const png = await handOff("background", await figma.getImageByHash(imageHash).getBytesAsync());
+        replaced(node, index, imageHash, { imageHash: pictured(figma, png) });
+      }),
+    upscale: (node, { scale = 2, quality }) =>
+      worked("upscale", node, async (figma) => {
+        const index = shownImage(node);
+        const paint = fillsOf(node)[index];
+        const picture = figma.getImageByHash(paint.imageHash);
+        const [size, bytes] = await Promise.all([picture.getSizeAsync(), picture.getBytesAsync()]);
+        if (Math.max(size.width, size.height) >= LARGEST) throw "large";
+        const kind = quality ?? ((await looksDrawn(bytes)) ? "illustration" : "photo");
+        const reply = JSON.parse(await handOff("upscale", request({ scale, quality: kind }, bytes)));
+        // Tiles keep their size on the canvas
+        const tiled = paint.scaleMode === "TILE" ? { scalingFactor: (paint.scalingFactor ?? 1) * (size.width / reply.width) } : {};
+        replaced(node, index, paint.imageHash, { imageHash: pictured(figma, reply.png), ...tiled });
+        return { width: reply.width, height: reply.height };
+      }),
+    // A frame of vectors under the layer, which is hidden
+    vectorize: (node) =>
+      worked("vectorize", node, async (figma) => {
+        shownImage(node);
+        const check = intact(node);
+        const { bytes, pixel } = await render(figma, node);
+        const { svg } = JSON.parse(await handOff("vectorize", bytes, undefined, `@${Math.round(pixel * 100)}`));
+        check();
+        return place(figma, node, svg);
+      }),
+    // `isolate` gives a new layer over it with only what's picked, and
+    // `erase` takes that out of the image
+    cut: (node, { erase = false, ...wanted }) =>
+      worked("objects", node, async (figma) => {
+        shownImage(node);
+        const check = intact(node);
+        const { full } = await imageScales(figma, node);
+        const { session } = JSON.parse(await handOff("object", request({ op: "open" }, await drawn(figma, node, workingScale(node)))));
+        try {
+          const header = { op: erase ? "erase" : "isolate", session, picks: picksOf(node, wanted), edge: { shift: 0, feather: 0 } };
+          const result = JSON.parse(await handOff("object", request(header, await drawn(figma, node, full, erase))));
+          check();
+          return erase ? placeErased(figma, node, result) : placeIsolated(figma, node, result);
+        } finally {
+          handOff("object", request({ op: "close", session })).catch(() => {});
+        }
+      }),
+    // Paints out what's in `areas`, boxes, from the image around them
+    heal: (node, { areas }) =>
+      worked("heal", node, async (figma) => {
+        shownImage(node);
+        const [w, h] = [Math.max(node.width, 0.01), Math.max(node.height, 0.01)];
+        const strokes = areas.flatMap((area) => {
+          // What of it is on the layer
+          const [x, y] = [Math.max(area[0], 0), Math.max(area[1], 0)];
+          const [width, height] = [Math.min(area[0] + area[2], w) - x, Math.min(area[1] + area[3], h) - y];
+          if (!(width > 0 && height > 0)) return [];
+          // A box in strokes of a round brush, its corners nearly square.
+          // Along its longer side, so there are only a few
+          const wide = width >= height;
+          const [start, long, side, short] = wide ? [x, width, y, height] : [y, height, x, width];
+          const radius = Math.max(short / 6, 0.5);
+          const rows = Math.max(1, Math.ceil(short / radius));
+          const inset = Math.min(radius, short / 2);
+          return Array.from({ length: rows + 1 }, (_, row) => {
+            const across = Math.min(Math.max(side + (short * row) / rows, side + inset), side + short - inset);
+            const ends = [start + inset, start + long - inset];
+            return { points: ends.map((along) => (wide ? [along / w, across / h] : [across / w, along / h])), radius: radius / w };
+          });
+        });
+        if (!strokes.length) throw new Error(`None of the boxes are on ${node.name}, which is ${Math.round(w)} by ${Math.round(h)}`);
+        const check = intact(node);
+        const { full } = await imageScales(figma, node);
+        const bytes = await drawn(figma, node, full, true);
+        const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+        const picture = Object.assign(document.createElement("canvas"), { width: bitmap.width, height: bitmap.height });
+        const context = picture.getContext("2d");
+        context.drawImage(bitmap, 0, 0);
+        bitmap.close();
+        const { session } = JSON.parse(await handOff("heal", request({ op: "open" }, bytes)));
+        try {
+          const { png, x, y } = JSON.parse(await handOff("heal", request({ op: "heal", session, mode: "heal", strokes }), undefined, "", undefined, HEAL_PATIENCE));
+          const patch = await createImageBitmap(new Blob([Uint8Array.from(atob(png), (char) => char.charCodeAt(0))], { type: "image/png" }));
+          context.clearRect(x, y, patch.width, patch.height);
+          context.drawImage(patch, x, y);
+          patch.close();
+        } finally {
+          handOff("heal", request({ op: "close", session })).catch(() => {});
+        }
+        const blob = await new Promise((resolve) => picture.toBlob(resolve, "image/png"));
+        const hash = figma.createImage(new Uint8Array(await blob.arrayBuffer())).hash;
+        check();
+        node.fills = [...fillsOf(node).map((fill) => ({ ...fill, visible: false })), { type: "IMAGE", imageHash: hash, scaleMode: "FILL" }];
+      }),
+  };
+
   // From Ligma, when the setting changes
   window.__ligmaFreeAiActions = (next) => {
     try {
@@ -2815,8 +2972,10 @@ fn state() -> String {
     let (on, local, vectorize) = (ON.load(Ordering::Relaxed), LOCAL.load(Ordering::Relaxed), VECTORIZE.load(Ordering::Relaxed));
     let objects = OBJECTS.load(Ordering::Relaxed);
     let (heal, upscale, icons) = (HEAL.load(Ordering::Relaxed), UPSCALE.load(Ordering::Relaxed), ICONS.load(Ordering::Relaxed));
+    // Whatever the settings, which are for the image bar
+    let (cuts, models) = (crate::background::available(), crate::models::supported());
     format!(
-        r#"{{"on":{on},"local":{local},"vectorize":{vectorize},"objects":{objects},"heal":{heal},"upscale":{upscale},"icons":{icons},"rev":{}}}"#,
+        r#"{{"on":{on},"local":{local},"vectorize":{vectorize},"objects":{objects},"heal":{heal},"upscale":{upscale},"icons":{icons},"can":{{"background":{cuts},"models":{models}}},"rev":{}}}"#,
         REV.load(Ordering::Relaxed)
     )
 }
