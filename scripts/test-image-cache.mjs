@@ -59,7 +59,7 @@ const check = (what, is, expected) => {
 
 try {
   const portFile = path.join(profile, "DevToolsActivePort");
-  for (let i = 0; i < 200 && !fs.existsSync(portFile); i++) await wait(50);
+  for (let i = 0; i < 600 && running.exitCode === null && !fs.existsSync(portFile); i++) await wait(100);
   const port = fs.readFileSync(portFile, "utf8").split("\n")[0];
 
   // Downloads seen by the network since they were last asked about
