@@ -15019,7 +15019,7 @@ const PAGE_JS: &str = r##"(() => {
     if (traits.has(effect.id)) return traits.get(effect.id);
     const hand = HAND_MADE[effect.id];
     const specs = hand ? [] : (effect.both ?? [effect.made]);
-    const out = { defaults: {}, presets: (hand ?? specs[0]).presets ?? [], settings: {}, takes: hand?.takes ?? (specs[0]?.seeds ? "layers" : "any") };
+    const out = { defaults: {}, presets: (hand ?? specs[0]).presets ?? [], settings: {}, keep: specs.flatMap((spec) => spec.keep ?? []), takes: hand?.takes ?? (specs[0]?.seeds ? "layers" : "any") };
     const slides = (limits) => ([key, label, unit, range]) => {
       const { min, max } = range?.(100) ?? {};
       const [low, high] = (limits?.[key] ?? [min, max]).map((end) => (Number.isFinite(end) ? end : null));
@@ -15070,13 +15070,13 @@ const PAGE_JS: &str = r##"(() => {
   // The settings asked for, over the preset's, checked so a wrong one is
   // told rather than let go
   const chosen = (effect, preset, settings, unit, old) => {
-    const { presets, settings: known, defaults } = traitsOf(effect);
+    const { presets, settings: known, defaults, keep } = traitsOf(effect);
     let values = old ?? {};
     if (preset !== undefined || !old) {
       const found = preset === undefined ? presets[0] : presets.find(([name]) => plainKey(name) === plainKey(preset));
       if (!found && preset !== undefined) throw new Error(`${effect.name} has no preset ${preset}. It has ${presets.map(([name]) => name).join(", ")}`);
-      // What it's made with stays, only how it looks changes
-      const kept = old?.seeds ? { seeds: old.seeds } : {};
+      // What it's made with and what was drawn by hand stays, as in its panel
+      const kept = Object.fromEntries(["seeds", "crop", ...keep].filter((key) => old?.[key] !== undefined).map((key) => [key, old[key]]));
       values = { ...structuredClone(defaults), ...(found ? fit(structuredClone(found[1](unit))) : {}), ...kept };
     }
     const flatKeys = Object.entries(settings ?? {}).flatMap(([key, value]) => (value && typeof value === "object" && !Array.isArray(value) && key in defaults ? Object.entries(value).map(([inner, one]) => [`${key}.${inner}`, one]) : [[key, value]]));
