@@ -160,13 +160,13 @@ Ligma has an MCP server, so AI tools such as Claude Code, Cursor and Codex can r
 
 - It works in Figma Design, FigJam, Slides and Buzz, in files you can edit, in several at once. A file needn't be on screen, and one asleep wakes when it's used. A tab an AI tool used in the last minute isn't frozen or put to sleep.
 - Say "this file", "this page" or "what I have selected" and the AI tool knows which: the tab you're in, in the window or split view half you used last, its page and your selection, down to words marked in a text. It asks for the file by its key from then on, so you can switch tabs while it works.
-- For a file that isn't in a tab, or a new one, Ligma asks you first, by the name Figma has for it. Open and Allow Edits also lets AI tools edit it without asking. It opens behind the tab you're on. A new file goes in your drafts, and the AI tool can edit it without asking.
+- For a file that isn't in a tab, or a new one, Ligma asks you first, by the name Figma has for it. Open and Allow Edits is also Don't ask again for that file (see below). It opens behind the tab you're on. A new file goes in your drafts, and AI tools can edit it without asking.
 - Right-click a tab > AI Tools shows what they did there.
 
 ### Allowing changes
 
 - AI tools read without asking. Before the first change they say what they want to do, where, and whether they'll add, change or delete. You allow or decline that once, for every file it covers, with a note if you like. While it asks, the layers it's about are outlined on the canvas.
-- Anything beyond what you allowed asks again, and so does deleting more than 20 layers in one task, counting those inside them and any moved into them, but not those the task made. Don't ask again in this file allows all of that there from then on, deleting too, and for a task in several files in each of them. AI tools can then also open the file without asking. You still keep or undo what they did. The window's Ask again takes it back.
+- Anything beyond what you allowed asks again, and so does deleting more than 20 layers in one task, counting those inside them and any moved into them, but not those the task made. Don't ask again in this file allows all of that there from then on, deleting too. On a task's first question that goes for every file it covers, on later ones only for the file asked about. AI tools can then also open the file without asking. You still keep or undo what they did. The window's Ask again takes it back.
 - Afterwards you keep or undo the lot. Undo leaves alone what you or someone else changed since, and says so. That goes for layers it made too: one you changed or put something in stays, but moving or resizing it doesn't count. If Figma won't undo all of it, the rest can be tried again. It works after a restart too. What a task deletes is only gone once you keep the changes, and stays if something was put in it meanwhile. Only layers the task made itself go right away, unless you changed them.
 - Images come from a link or from a PNG, JPG or GIF on your computer.
 - Each edit is made in full or not at all, and is one step for Cmd+Z.

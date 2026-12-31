@@ -162,7 +162,7 @@ pub fn open(app: &AppHandle, caller: &Caller, wanted: &str, new: Option<&str>, n
         (
             format!("new {new} {name}"),
             format!("{client} wants to make a {called}"),
-            format!("“{name}” goes in your drafts, and {client} can edit it without asking"),
+            format!("“{name}” goes in your drafts. Any AI tool can edit and delete in it without asking until you choose Ask again. You can still undo what they do."),
             json!({ "make": editor, "name": name }),
             ["Don't Allow", "Make File"].as_slice(),
         )
@@ -183,7 +183,7 @@ pub fn open(app: &AppHandle, caller: &Caller, wanted: &str, new: Option<&str>, n
         (
             file["key"].as_str().unwrap_or_default().to_owned(),
             format!("{client} wants to open a file"),
-            format!("It can read “{name}” once it's open in a tab, and asks there before it edits unless you allow that now"),
+            format!("It can read “{name}” once it's open in a tab, and asks there before it edits. Open and Allow Edits lets any AI tool edit and delete in this file, and open it again, without asking until you choose Ask again. You can still undo what they do."),
             file,
             ["Don't Allow", "Open and Allow Edits", "Open File"].as_slice(),
         )
