@@ -702,19 +702,17 @@ fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, outlines: &
     let (drawn, outlined) = match overlay.as_mut() {
         Some(overlay) if frame.header.outlines == 1 || frame.header.whole.is_some() => {
             let whole = frame.header.whole.as_ref();
-            let place = whole.map_or_else(|| frame.place(), |whole| super::overlay::Place { scale: whole.scale, origin: (whole.ox, whole.oy), ..frame.place() });
+            let place = whole.map_or_else(|| frame.place(), |whole| super::overlay::Place { scale: whole.scale, origin: (whole.ox, whole.oy), dpr: whole.dpr, ..frame.place() });
             let (drawn, set) = overlay.decode_outlined(frame.ui(), place, guides);
             match (set, whole) {
-                (Some(set), None) => outlines.own(set, place),
-                (Some(set), Some(whole)) => outlines.part(set, place, whole),
+                (Some(set), None) => outlines.own(set, place, frame.header.patch),
+                (Some(set), Some(whole)) => outlines.part(set, whole),
                 (None, _) => super::outlines::fail("they couldn't be read"),
             }
-            (drawn, outlines.shown(place, whole.is_none()))
+            (drawn, if whole.is_none() { outlines.shown(place) } else { None })
         }
-        Some(overlay) => (overlay.decode(frame.ui(), frame.place(), guides), match frame.header.outlines {
-            2 | 3 => outlines.shown(frame.place(), frame.header.outlines == 3),
-            _ => None,
-        }),
+        Some(overlay) if frame.header.outlines == 2 => (overlay.decode_over_outlines(frame.ui(), frame.place(), guides), outlines.shown(frame.place())),
+        Some(overlay) => (overlay.decode(frame.ui(), frame.place(), guides), None),
         None => (None, None),
     };
     if frame.header.outline < 0.0 {

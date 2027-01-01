@@ -3,9 +3,7 @@
 
 use std::sync::Arc;
 
-use skia_safe::Rect;
-
-use super::super::super::outlines::{tests::drawn, Ready, Shown};
+use super::super::super::outlines::{tests::drawn, Shown};
 use super::super::super::overlay::{Decoder, Place};
 use super::super::super::tree::Frame;
 use super::super::View;
@@ -78,10 +76,13 @@ fn outlines_look_as_skia_draws_them() {
     let black = || [0, 0, 0, 255].repeat((size.0 * size.1) as usize);
     let skia = with(black(), decoder.decode(frame.ui(), place, frame.header.guides.as_deref()).as_ref(), size);
     let (over, set) = other.decode_outlined(frame.ui(), place, frame.header.guides.as_deref());
-    let ready = Arc::new(Ready::new(set.expect("the frame's outlines")));
+    let set = set.expect("the frame's outlines");
+    // A box round a group, which comes after the others
+    assert_eq!(set.shapes.iter().filter(|shape| shape.dashed).count(), 1, "dashed boxes");
+    let shown = Shown::of(set);
     let without = with(black(), over.as_ref(), size);
     let (gone, _) = apart(&without, &skia);
-    let ours = with(drawn(&Shown(vec![(ready.clone(), None)]), &seen(&place), size).0, over.as_ref(), size);
+    let ours = with(drawn(&shown, &seen(&place), size).0, over.as_ref(), size);
     let (average, far) = apart(&ours, &skia);
     println!("off by {average:.3} on average, {far:.3}% far off, and {gone:.3} with none");
     if let Some(out) = std::env::var_os("LIGMA_OUT") {
@@ -90,12 +91,4 @@ fn outlines_look_as_skia_draws_them() {
         }
     }
     assert!(average < gone / 5.0 && far < 0.2, "not as Skia has them");
-
-    // As those of a page gone over in two, each only where it was seen
-    let shown = place.shown();
-    let middle = shown.center_x();
-    let halves = [Rect { right: middle, ..shown }, Rect { left: middle, ..shown }].map(|half| (ready.clone(), Some(half)));
-    let whole = drawn(&Shown(vec![(ready.clone(), None)]), &seen(&place), size).0;
-    let (_, far) = apart(&drawn(&Shown(halves.into()), &seen(&place), size).0, &whole);
-    assert_eq!(far, 0.0, "in two parts");
 }

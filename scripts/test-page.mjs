@@ -1983,8 +1983,8 @@ await check("image files are left alone where Figma's engine isn't as expected",
     ok(length(held.get("h1")) >= 20000, what);
   }
 });
-// Figma's outline mode, which it draws `each` bytes of a frame, as its canvas
-// view has it, and the message it shows as it's switched
+// Figma's outline mode, which it draws `each` bytes of for all of the page, as
+// its canvas view has it, and the message it shows as it's switched
 const outline = { on: false, each: 0, told: new Set(), messages: 0, counted: 0 };
 class Setting {
   handle = 5;
@@ -2012,6 +2012,21 @@ sources[4] = '{source:"cpp"},x.reportUnregisteredTrigger(e),x.triggerAction(e)';
 page.quiet = false;
 modules[5] = { a: (0, eval)("(function c(e){quiet=!0;try{e()}finally{quiet=!1}})") };
 sources[5] = 'type:"settings_changed" fileLoadTime';
+// Its engine's window, which draws a frame as it's given another size, and
+// the layer it has the pointer over, which it finds in the next frame
+const win = {
+  size: [1920, 1080],
+  updateSize(...size) {
+    this.size = size;
+    outlined.draw();
+  },
+  updateDevicePixelRatio() {},
+};
+modules[6] = { w: win };
+sources[6] = "x.HTMLWindow}";
+const pointer = { over: null, asked: null, picked: [] };
+modules[7] = { o: { hoverState: () => ({ hoveredNodeGuid: { getCopy: () => pointer.over } }) } };
+sources[7] = "hoveredNodeGuid";
 const outlined = (() => {
   const { getViewportInfo, updateViewportInfo, logFullscreenActionToDatadogRum } = page._fullscreen_;
   // Another of Figma's app, which the hook hasn't followed yet
@@ -2026,20 +2041,41 @@ const outlined = (() => {
       return { x: this.center.x - width / 2, y: this.center.y - height / 2, width, height };
     },
   };
+  const inView = () => {
+    const [across, down] = [win.size[0] - 320, win.size[1] - 80].map((length) => length / viewport.zoom);
+    const { x, y } = viewport.center;
+    const common = (from, to, least, most) => Math.max(0, Math.min(to, most) - Math.max(from, least));
+    return (common(x - across / 2, x + across / 2, box.x, box.x + box.width) * common(y - down / 2, y + down / 2, box.y, box.y + box.height)) / (box.width * box.height);
+  };
   let at = "";
   // Figma's own part of a page's frame: it sends one only as something's new
   const draw = (more = {}) => {
-    const now = JSON.stringify([viewport.zoom, viewport.center, outline.on]);
+    if (pointer.asked !== null) {
+      pointer.picked.push([outline.on, win.size[0] - 320]);
+      pointer.over = pointer.asked;
+      pointer.asked = null;
+      at = "";
+    }
+    const now = JSON.stringify([viewport.zoom, viewport.center, outline.on, win.size]);
     if (now === at && !more.renderTreeForest) return;
     at = now;
     const { zoom, center } = viewport;
-    info = { ...info, offsetX: center.x, offsetY: center.y, zoomScale: zoom };
-    send(frame({ canvasToPixels: { scale: zoom, offset: { x: 800 - center.x * zoom, y: 500 - center.y * zoom } }, uiCommands: new Uint8Array(1800 + (outline.on ? outline.each : 0)), ...more }));
+    if (win.size[0] === 1920) info = { ...info, offsetX: center.x, offsetY: center.y, zoomScale: zoom };
+    send(frame({ canvasToPixels: { scale: zoom, offset: { x: 800 - center.x * zoom, y: 500 - center.y * zoom } }, uiCommands: new Uint8Array(1800 + (outline.on ? Math.round(outline.each * inView()) : 0)), ...more }));
+    take();
   };
   let more = {};
-  app.onFrame = () => draw(more);
+  let drawn = 0;
+  app.onFrame = () => {
+    drawn++;
+    win.updateSize === own || win.updateSize();
+    draw(more);
+  };
+  const own = win.updateSize;
   return {
     viewport,
+    draw,
+    drawn: () => drawn,
     start() {
       Object.assign(figma, { viewport, currentPage: { ...figma.currentPage, children: [{ absoluteBoundingBox: box, absoluteRenderBounds: box }] } });
       (0, eval)(outlinesCode);
@@ -2054,69 +2090,118 @@ const outlined = (() => {
       parts = [];
       app.onFrame();
       more = {};
+      return this.sent();
+    },
+    sent() {
       const sent = [];
       take();
       for (const { flags, bytes } of parts.splice(0)) if (!(flags & 6)) sent.push(JSON.parse(Buffer.from(bytes.subarray(4, 4 + new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true))).toString()));
-      return sent.map(({ outlines, whole, scale, ox, ui }) => ({ outlines, whole, scale, ox, ui }));
+      return sent.map(({ outlines, whole, scale, ox, ui, patch }) => ({ outlines, whole, scale, ox, ui, patch }));
     },
     user: () => new Setting().getCopy(),
     toggle: () => act("toggle-outlines"),
   };
 })();
+const outlinesOf = (frames) => frames.map(({ outlines, whole }) => (whole ? `${whole.step}` : outlines));
+const shownOf = (frames) => frames.filter(({ whole }) => !whole);
+// Frames as they come while nothing's touched
+const quiet = async (ms) => {
+  parts = [];
+  await wait(ms);
+  return outlined.sent();
+};
 await check("outlines come with each frame while there are few of them", async () => {
   outlined.start();
   outlined.frame();
   is([outlined.user(), outline.on, hook.outlines.gathering()], [false, false, false], "outline mode");
   outlined.toggle();
-  outline.each = 100_000;
+  outline.each = 3_000_000;
   for (let i = 0; i < 5; i++) {
     outlined.viewport.center = { x: i, y: 0 };
-    is(outlined.frame().map(({ outlines, whole, ui }) => [outlines, !!whole, ui]), [[1, false, 101_800]], "a frame");
+    is(outlined.frame().map(({ outlines, whole, ui }) => [outlines, !!whole, ui]), [[1, false, 25_800]], "a frame");
   }
   is([outline.messages, outline.counted], [1, 1], "messages, and actions counted");
 });
 await check("once they take long the whole page's are had, in a frame at the view before, and none after", async () => {
-  outline.each = 600_000;
+  outlined.viewport.zoom = 0.25;
+  is(outlinesOf(outlined.frame()), [1], "the first with many");
   outlined.viewport.center = { x: 100, y: 0 };
-  is(outlined.frame().map(({ outlines }) => outlines), [1], "the first with many");
-  await wait(1300);
-  const [whole, after] = outlined.frame();
-  ok(whole?.whole, "not gone over once nothing's touched for a second");
-  is([whole.scale, whole.ox, whole.whole.nth, whole.whole.of], [1, 700, 0, 1], "it's at the view before");
-  ok(Math.abs(whole.whole.scale - 0.076) < 1e-6, `all of the page at ${whole.whole.scale}`);
-  is([after.outlines, after.ui, after.scale, outlined.viewport.zoom, outlined.viewport.center], [2, 1800, 1, 1, { x: 100, y: 0 }], "the frame after");
+  const sent = outlined.frame();
+  const whole = sent.find((frame) => frame.whole?.step === 0);
+  ok(whole, "the whole page's weren't had");
+  is([whole.scale, whole.ox, whole.whole.scale], [0.25, 799, 1 / 32], "it's at the view before");
+  const [left, top, right, bottom] = whole.whole.box;
+  ok(left < -10000 && top < -5000 && right > 10000 && bottom > 5000 && whole.ui > 3_000_000, "not all of it");
+  const [after, ...more] = shownOf(sent);
+  is([after.outlines, after.ui, after.scale, more.length], [2, 1800, 0.25, 0], "the frame shown");
+  is([outlined.viewport.zoom, outlined.viewport.center, win.size], [0.25, { x: 100, y: 0 }, [1920, 1080]], "the view, and the window");
   is([outline.on, outlined.user(), outline.messages, outline.counted], [false, true, 1, 1], "Figma's setting, as its interface has it, messages and actions counted");
   outlined.viewport.center = { x: 150, y: 0 };
   is(outlined.frame().map(({ outlines, ui }) => [outlines, ui]), [[2, 1800]], "one that moves");
 });
-const outlinesOf = (frames) => frames.map(({ outlines }) => outlines);
-await check("at rest, a view zoomed in further than the page's were had at is drawn once with Figma's own", async () => {
-  await wait(300);
-  is([outlinesOf(outlined.frame()), outlinesOf(outlined.frame())], [[1], [2]], "frames");
-  await wait(300);
-  is([outline.on, outlined.frame().length], [false, 0], "and never again");
+await check("while nothing's touched each part of the page is gone over, far out and closer up, and shown once it's done", async () => {
+  const sent = await quiet(2500);
+  const [far, near] = [1, 3].map((step) => sent.filter(({ whole }) => whole?.step === step).map(({ whole }) => whole));
+  ok(near.length > 5 && far.length >= near.length, `${far.length} and ${near.length} cells`);
+  is([new Set(far.map(({ scale }) => scale)), new Set(near.map(({ scale }) => scale))].map((all) => [...all]), [[1 / 32], [1]], "zooms");
+  ok(near.every(({ keep }) => keep), "as if they'd changed");
+  const area = near.reduce((area, { box: [left, top, right, bottom] }) => area + (right - left) * (bottom - top), 0);
+  ok(Math.abs(area / (20128 * 10128) - 1) < 0.01, `${area} of it gone over`);
+  ok(shownOf(sent).length > 0 && shownOf(sent).every(({ outlines }) => outlines === 2), "not shown as kept");
+  is([(await quiet(800)).length, outline.on, outlined.viewport.center, win.size], [0, false, { x: 150, y: 0 }, [1920, 1080]], "after");
 });
-await check("Figma has outline mode on as it hears of the pointer or a key, and off again for its frame", async () => {
-  for (const type of ["pointermove", "pointerdown", "pointerup", "keydown"]) {
+await check("what's under the pointer is found in outline mode, in a window of a few pixels, and drawn without", async () => {
+  for (const over of ["1:1", "1:2"]) {
+    pointer.picked = [];
+    pointer.asked = over;
+    tell("pointermove", { buttons: 0, timeStamp: performance.now(), target: page.document.body });
+    is(outline.on, true, "as it hears of it");
+    const sent = outlined.frame();
+    is([pointer.picked, pointer.over], [[[true, 8]], over], "found");
+    is(shownOf(sent).map(({ outlines, ui, ox }) => [outlines, ui, ox]), [[2, 1800, 762.5]], "shown");
+    ok(sent.every(({ whole, ui }) => !whole || (whole.step === 4 && ui < 20_000)), "what isn't shown");
+    is([outline.on, outlined.viewport.center, win.size], [false, { x: 150, y: 0 }, [1920, 1080]], "after");
+    // Which isn't to take more than half of the time
+    if (over === "1:1") await new Promise((done) => setTimeout(done, 50));
+  }
+  // The same layer again: drawn, but not for each move
+  pointer.asked = "1:2";
+  tell("pointermove", { buttons: 0, timeStamp: performance.now(), target: page.document.body });
+  is(shownOf(outlined.frame()).length, 0, "over the same");
+  is(outlinesOf(shownOf(await quiet(400))), [2], "once it's still");
+  // Figma draws one more by itself, which isn't to have it found again
+  outlined.frame();
+  const drawn = outlined.drawn();
+  await quiet(700);
+  is(outlined.drawn() - drawn, 0, "frames with nothing touched");
+});
+await check("Figma has outline mode on as it hears of a press or a key, and off again for its frame", async () => {
+  for (const type of ["pointerdown", "pointerup", "keydown"]) {
     tell(type, { buttons: type === "pointerdown" ? 1 : 0, timeStamp: performance.now(), target: page.document.body });
     is(outline.on, true, type);
-    is([outlined.frame().length, outline.on, outlined.user()], [0, false, true], `after ${type}`);
+    is([shownOf(outlined.frame()).every(({ outlines }) => outlines === 2), outline.on, outlined.user()], [true, false, true], `after ${type}`);
   }
 });
-await check("a change is drawn with Figma's own from the next frame, and the page's gone over again once nothing's touched", async () => {
+await check("a change is drawn with Figma's own, in place of those kept there, and kept from then on", async () => {
+  await wait(300);
   is(outlinesOf(outlined.frame({ renderTreeForest: [new Uint8Array(40)] })), [2], "the frame of the change");
-  is([outline.on, outlinesOf(outlined.frame()), outlinesOf(outlined.frame()), outlined.frame().length], [true, [1], [3], 0], "those after");
-  outlined.viewport.center = { x: 160, y: 0 };
-  is([outlinesOf(outlined.frame()), outlinesOf(outlined.frame())], [[1], [3]], "as the view moves");
-  await wait(1300);
   const [own] = outlined.frame();
-  const [whole] = outlined.frame();
-  ok(own?.whole || whole?.whole, "not gone over again");
+  is([own?.outlines, own?.patch], [1, true], "the one after");
+  outlined.viewport.center = { x: 160, y: 0 };
+  is(outlinesOf(outlined.frame()), [2], "as the view moves");
+  outlined.frame({ renderTreeForest: [new Uint8Array(40)] });
+  outlined.viewport.center = { x: 170, y: 0 };
+  is([outlinesOf(outlined.frame()), outline.on], [[2], false], "changed by another as it moves");
+  const sent = await quiet(2600);
+  const first = shownOf(sent)[0];
+  is([first?.outlines, first?.patch], [1, true], "once it's still");
+  const cells = sent.filter(({ whole }) => whole?.step === 3).map(({ whole }) => whole);
+  ok(cells.length > 0 && cells.every(({ keep }) => !keep), "not gone over again");
+  ok(cells.every(({ box: [left, top, right, bottom] }) => left < 3370 && right > -3030 && top < 2000 && bottom > -2000), "out of view so soon");
 });
 await check("switched off by the user while Figma has it off, it's off, said once", async () => {
   await wait(1300);
-  outlined.frame();
-  await wait(1300);
+  outlined.viewport.center = { x: 180, y: 0 };
   outlined.frame();
   is([outline.on, outlined.user()], [false, true], "before");
   const before = outline.messages;
@@ -2125,7 +2210,7 @@ await check("switched off by the user while Figma has it off, it's off, said onc
   is([outline.on, outlined.user(), outline.messages - before], [false, false, 1], "after");
   is(outlined.frame().every(({ outlines }) => outlines === 0), true, "frames");
 });
-await check("nothing went wrong", async () => is([hook.error, uncaught], [null, []], "the hook's error, and the page's"));
+await check("nothing went wrong", async () => is([hook.error, hook.outlines.error, uncaught], [null, undefined, []], "the hook's error, outline mode's, and the page's"));
 
 const failed = checks.filter(([, error]) => error).length;
 for (const [name, error, said] of checks) console.log(`${error ? "FAILED" : "passed"}  ${name}${error ? `\n        ${error}` : said ? ` (${said})` : ""}`);

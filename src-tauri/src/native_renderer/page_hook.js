@@ -606,7 +606,9 @@
 
   // Whether a frame changes the scene, rather than only the view or what's
   // over it (see `Frame::edits` in tree.rs)
-  const changes = (f, length) => f.updateMode === 0 || length > 16 || !!f.releasedNodeIds?.length;
+  const changes = (f, length) => layersIn(f, length) || !!f.releasedNodeIds?.length;
+  // Whether it has any layers, as it does unless it only lets go of some
+  const layersIn = (f, length) => f.updateMode === 0 || length > 16;
 
   // What the frame before drew the canvas from, another for another page
   let rootSent = null;
@@ -920,6 +922,7 @@ onmessage = async (event) => {
   function send(f, edited) {
     // A frame of the whole page's outlines isn't shown
     const unseen = hook.outlines?.gathering();
+    const redrawn = layersIn(f, forestLength(f.renderTreeForest));
     if (!unseen) watchView(f);
     const whole = rect ?? measure() ?? [0, 0, innerWidth, innerHeight];
     const [cx, cy, cw, ch] = inWindow(whole);
@@ -952,6 +955,7 @@ onmessage = async (event) => {
       ox: (f.canvasToPixels?.offset?.x ?? 0) - (cx - whole[0]) * dpr,
       oy: (f.canvasToPixels?.offset?.y ?? 0) - (cy - whole[1]) * dpr,
       scale: f.canvasToPixels?.scale ?? 1,
+      dpr,
     };
     const header = headed(
       JSON.stringify({
@@ -961,8 +965,7 @@ onmessage = async (event) => {
         root: layers ? staticLayer.treeRootId : f.canvasRootNodeId,
         layers,
         released: Array.from(f.releasedNodeIds ?? []),
-        ...(hook.outlines?.header(view) ?? view),
-        dpr,
+        ...(hook.outlines?.header(view, redrawn) ?? view),
         bg: [color.red ?? 0, color.green ?? 0, color.blue ?? 0, color.alpha ?? 0],
         checker: f.checkerboardStyle ?? 0,
         grid: !!f.pixelGrid,
@@ -983,7 +986,7 @@ onmessage = async (event) => {
     // which for a whole scene held the page up for tens of milliseconds
     const chunks = [header, ...forestParts(f.renderTreeForest), ui];
     hook.sent++;
-    hook.outlines?.sent(f, edited, ui.length);
+    hook.outlines?.sent(f, redrawn, ui.length);
     if (ring(chunks)) {
       lost.frames = 0;
       if (unseen) return;

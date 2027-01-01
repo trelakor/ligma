@@ -164,6 +164,10 @@ pub struct Decoder {
     /// Takes outline mode's strokes of the frame being read, for `outlines`
     /// to draw instead
     outlines: Option<Set>,
+    /// What the canvas was last cleared with for outline mode, and whether the
+    /// frame being read is shown in it though Figma drew it out of it
+    cleared: Color4f,
+    outlined: bool,
 }
 
 #[derive(Clone)]
@@ -172,6 +176,8 @@ struct Last {
     place: Place,
     /// Whether it has layout guides, which the place moves too
     guided: bool,
+    /// As `Decoder::outlined`
+    outlined: bool,
     drawn: Picture,
 }
 
@@ -206,6 +212,8 @@ impl Decoder {
             wrong: String::new(),
             last: None,
             outlines: None,
+            cleared: Color4f::new(1.0, 1.0, 1.0, 1.0),
+            outlined: false,
         })
     }
 
@@ -253,7 +261,7 @@ impl Decoder {
             return None;
         }
         self.follow_schema();
-        if let Some(last) = self.last.as_ref().filter(|last| last.bytes == bytes && !(last.guided && (changed.is_some() || last.place != place))) {
+        if let Some(last) = self.last.as_ref().filter(|last| last.bytes == bytes && last.outlined == self.outlined && !(last.guided && (changed.is_some() || last.place != place))) {
             return Some(last.drawn.clone());
         }
         self.place = place;
@@ -271,7 +279,7 @@ impl Decoder {
         }
         let drawn = compose(&items)?;
         let guided = items.iter().any(|item| item.guides);
-        self.last = Some(Last { bytes: bytes.to_vec(), place, guided, drawn: drawn.clone() });
+        self.last = Some(Last { bytes: bytes.to_vec(), place, guided, outlined: self.outlined, drawn: drawn.clone() });
         Some(drawn)
     }
 
@@ -284,6 +292,15 @@ impl Decoder {
         // As big as they are, and never the same again
         self.last = None;
         (drawn, self.outlines.take().filter(|_| self.failures == 0))
+    }
+
+    /// The same for a frame that goes over outlines kept from others, as it's
+    /// without them, and has layers' names as they are out of outline mode
+    pub fn decode_over_outlines(&mut self, bytes: &[u8], place: Place, guides: Option<&[Guides]>) -> Overlay {
+        self.outlined = true;
+        let drawn = self.decode(bytes, place, guides);
+        self.outlined = false;
+        drawn
     }
 
     /// The image the last frame needs that isn't here, once, and how wide in
@@ -299,7 +316,10 @@ impl Decoder {
     pub fn arrived(&mut self, key: &str, image: Image) -> Overlay {
         self.cropped.as_mut().filter(|cropped| cropped.key == key)?.image = Some(image);
         let last = self.last.take()?;
-        self.decode(&last.bytes, last.place, None)
+        self.outlined = last.outlined;
+        let drawn = self.decode(&last.bytes, last.place, None);
+        self.outlined = false;
+        drawn
     }
 
     /// The overlay of a frame that came before one sent ahead of it, read
@@ -376,8 +396,11 @@ impl Decoder {
         let mut grids = std::mem::take(&mut self.grids);
         let mut cropped = self.cropped.take();
         let mut state = State { zoom: 1.0, offset: (0.0, 0.0) };
-        // Outline mode's are what comes once the canvas is cleared for them
-        let (mut outlining, mut points) = (false, Vec::new());
+        // Outline mode's are what comes once the canvas is cleared for them,
+        // and the dashed boxes after the flush that follows
+        let (mut outlining, mut flushed, mut points) = (false, false, Vec::new());
+        // Layers' names come before sections'
+        let mut names = self.outlined;
         // Dev: each command, the view it's drawn in and where it lands, a
         // frame every 3 s, while ligma-overlay-dump is in the temp folder
         static DUMPED: Mutex<Option<Instant>> = Mutex::new(None);
@@ -403,6 +426,13 @@ impl Decoder {
                     set.stroke(&mut raw, message, &mut points)?;
                     continue;
                 }
+                if (outlining || flushed) && &*name == "RENDER_DASHED_LINES" {
+                    let value = raw.value(message)?;
+                    let (lines, dashes) = dashed_lines(&value);
+                    set.dashed(&lines, dashes)?;
+                    continue;
+                }
+                flushed = outlining && &*name == "FLUSH" || flushed && &*name == "STROKE";
                 outlining = &*name == "CLEAR" || outlining && &*name != "FLUSH";
             }
             // Each on its own, so where it lands is known
@@ -427,6 +457,12 @@ impl Decoder {
                         }
                     }
                     "RENDER_RASTER_EDIT_MODE_IMAGE" => self.cropped = cropped.take(),
+                    _ => {}
+                }
+                match &*name {
+                    "CLEAR" if self.outlines.is_some() => self.cleared = color(value.get("color")),
+                    "RENDER_SECTION_NAMES" => names = false,
+                    "FILL_TEXT" if names => recolor(&mut value, |had| name_over_outlines(had, self.cleared)),
                     _ => {}
                 }
                 self.command(&name, &value, &mut state, canvas)
@@ -631,14 +667,12 @@ impl Decoder {
                 true
             }
             "RENDER_DASHED_LINES" => {
-                let points = v.get("points").map(Value::items).unwrap_or_default();
-                let thickness = num(v, "thickness", 1.0);
-                let effect = PathEffect::dash(&[num(v, "dash", 4.0), num(v, "gap", 4.0)], 0.0);
-                for pair in points.chunks(2) {
-                    let [from, to] = pair else { continue };
-                    let mut paint = stroke(color(from.get("color")), thickness, true);
+                let (lines, (dash, gap)) = dashed_lines(v);
+                let effect = PathEffect::dash(&[dash, gap], 0.0);
+                for (from, to, color) in lines {
+                    let mut paint = stroke(color, num(v, "thickness", 1.0), true);
                     paint.set_path_effect(effect.clone());
-                    canvas.draw_line(xy(from), xy(to), &paint);
+                    canvas.draw_line(from, to, &paint);
                 }
                 true
             }
@@ -844,9 +878,46 @@ fn color(v: Option<&Value>) -> Color4f {
     }
 }
 
+/// A layer's name's color in outline mode, over `cleared`, by what it is out of
+/// it: that of a component is the one for a light page, and that of another
+/// goes by what the canvas is cleared with, not by the page's color
+fn name_over_outlines(had: Color4f, cleared: Color4f) -> Color4f {
+    let [light, dark] = [0xffff_a8d1, 0xffd6_2e7a].map(bytes_color);
+    if [had.r, had.g, had.b, had.a].iter().zip([light.r, light.g, light.b, light.a]).all(|(a, b)| (a - b).abs() < 0.003) {
+        dark
+    } else if had.a < 0.99 && had.r == had.g && had.g == had.b && (had.r == 0.0 || had.r == 1.0) {
+        let bright = cleared.r * 0.299 + cleared.g * 0.587 + cleared.b * 0.114 > 0.5;
+        bytes_color(if bright { 0x5b00_0000 } else { 0x7bff_ffff })
+    } else {
+        had
+    }
+}
+
+/// Has a command's color as `new` makes it
+fn recolor(v: &mut Value, new: impl FnOnce(Color4f) -> Color4f) {
+    let Value::Record(fields) = v else { return };
+    if let Some((_, had)) = fields.iter_mut().find(|(name, _)| &**name == "color") {
+        let Color4f { r, g, b, a } = new(color(Some(had)));
+        *had = Value::Record(vec![("r".into(), Value::Float(r)), ("g".into(), Value::Float(g)), ("b".into(), Value::Float(b)), ("a".into(), Value::Float(a))]);
+    }
+}
+
 fn bytes_color(c: u32) -> Color4f {
     let byte = |shift: u32| ((c >> shift) & 0xff) as f32 / 255.0;
     Color4f::new(byte(0), byte(8), byte(16), byte(24))
+}
+
+/// The lines of a `RENDER_DASHED_LINES`, each from where to where and its
+/// color, and how long the dashes and what's between them are. The colors are
+/// times their alpha, as no other command's are
+fn dashed_lines(v: &Value) -> (Vec<(Point, Point, Color4f)>, (f32, f32)) {
+    let points = v.get("points").map(Value::items).unwrap_or_default();
+    let lines = points.chunks_exact(2).map(|pair| {
+        let Color4f { r, g, b, a } = color(pair[0].get("color"));
+        let whole = |channel: f32| if a > 0.0 { (channel / a).min(1.0) } else { 0.0 };
+        (Point::from(xy(&pair[0])), Point::from(xy(&pair[1])), Color4f::new(whole(r), whole(g), whole(b), a))
+    });
+    (lines.collect(), (num(v, "dash", 4.0), num(v, "gap", 4.0)))
 }
 
 /// Whether command `name` is packed as it is in `version` of the commands,
@@ -1650,6 +1721,24 @@ mod tests {
         let canvas = recorder.begin_recording(Rect::from_xywh(-1e5, -1e5, 2e5, 2e5), true);
         assert!(decoder.command(name, v, &mut State { zoom: 1.0, offset: (0.0, 0.0) }, canvas));
         recorder.finish_recording_as_picture(None).unwrap().cull_rect()
+    }
+
+    /// As Figma had them in and out of outline mode, by the page's color
+    #[test]
+    fn names_are_colored_as_in_outline_mode() {
+        let [dark, light] = [0xff2d_2835, 0xffe5_e5e5].map(bytes_color);
+        for (had, over, wanted) in [
+            (0xffff_a8d1, dark, 0xffd6_2e7a),
+            (0xffd6_2e7a, dark, 0xffd6_2e7a),
+            (0x4d00_0000, dark, 0x7bff_ffff),
+            (0x5b00_0000, light, 0x5b00_0000),
+            // As selected
+            (0xffff_990d, dark, 0xffff_990d),
+        ] {
+            let mut value = record(vec![("text", Value::String("Frame 1".into())), ("color", Value::Int(0))]);
+            recolor(&mut value, |_| name_over_outlines(bytes_color(had), over));
+            assert_eq!(color(value.get("color")), bytes_color(wanted), "{had:x}");
+        }
     }
 
     /// A square whose sides run either way along its loop, as a turned

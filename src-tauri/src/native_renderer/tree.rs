@@ -260,10 +260,12 @@ pub struct Header {
     #[serde(default = "no_outline")]
     pub outline: f64,
     /// Where its outlines are: 0 among what's drawn over the canvas, 1 there
-    /// but for `outlines.rs` to draw, 2 those of the whole page had before,
-    /// 3 those of the last frame that had its own
+    /// but for `outlines.rs` to draw, 2 those had of the page before
     #[serde(default)]
     pub outlines: u32,
+    /// Whether they're newer than those had of the page
+    #[serde(default)]
+    pub patch: bool,
     /// Its outlines alone, of a view not to be shown, for the frames after
     #[serde(default)]
     pub whole: Option<Whole>,
@@ -289,16 +291,22 @@ pub struct Header {
     pub page: Option<serde_json::Value>,
 }
 
-/// A view Figma drew all of the page's outlines in, or a part of them, as
-/// `ox`, `oy` and `scale` of `Header`
+/// How Figma drew a frame that isn't shown, for the page's outlines, as `ox`,
+/// `oy`, `scale` and `dpr` of `Header`
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Whole {
     pub ox: f64,
     pub oy: f64,
     pub scale: f64,
-    /// Which part it is, of how many
-    pub nth: u32,
-    pub of: u32,
+    pub dpr: f64,
+    /// 0 for all of the page's but those of strokes, 1 for a cell's from as
+    /// far out, 2 for it closer up, 3 for it as close up as it's had, with
+    /// those of strokes, and 4 for none
+    pub step: u32,
+    /// The left, top, right and bottom of what it's had for
+    pub r#box: [f64; 4],
+    /// Nothing's changed there since the last
+    pub keep: bool,
 }
 
 /// A part of the scene Figma draws apart, for it to move without the scene

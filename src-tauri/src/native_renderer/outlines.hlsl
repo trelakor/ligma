@@ -10,6 +10,14 @@ cbuffer View : register(b0) {
     // Half a stroke's width in pixels, and how many parts a curve's drawn in
     float half_width;
     float parts;
+    // The least of a style's lowest 16 bits that's drawn, but 0
+    uint narrowest;
+    // How long dashes and what's between them are, in pixels
+    float dash;
+    float gap;
+    uint unused;
+    // A byte a channel, from red up
+    uint4 colors[4];
 };
 
 struct Drawn {
@@ -18,6 +26,7 @@ struct Drawn {
     // pixels, and half as long as the line is
     noperspective float2 from : FROM;
     nointerpolation float half_length : HALF_LENGTH;
+    nointerpolation uint dashed : DASHED;
     nointerpolation float4 color : COLOR;
 };
 
@@ -26,15 +35,27 @@ float2 on_curve(float2 a, float2 b, float2 c, float2 d, float t) {
     return a * (s * s * s) + b * (3 * s * s * t) + c * (3 * s * t * t) + d * (t * t * t);
 }
 
-Drawn strokes(float4 first : FIRST, float4 last : LAST, float4 color : COLOR, uint corner : SV_VertexID) {
-    float2 a = first.xy * scale + offset, b = first.zw * scale + offset, c = last.xy * scale + offset, d = last.zw * scale + offset;
+// From a point, with those after it: to the next by a line, or to the third
+// by a curve with the two between as its handles. 4 is a line in dashes
+Drawn strokes(float2 first : AT0, float2 second : AT1, float2 third : AT2, float2 fourth : AT3, uint style : STYLE, uint corner : SV_VertexID) {
+    Drawn o;
+    uint kind = style >> 24, width = style & 0xffff;
+    if (kind == 0 || (width != 0 && width < narrowest)) {
+        o = (Drawn)0;
+        // Out of view, as any part of it is
+        o.at = float4(-2, -2, 0, 1);
+        return o;
+    }
+    bool is_line = kind != 2;
+    o.dashed = kind == 4;
+    float2 a = first * scale + offset, b = second * scale + offset, c = third * scale + offset, d = fourth * scale + offset;
+    if (is_line) d = b;
     float reach = half_width + 0.5;
     float side = (corner & 1) ? 1 : -1;
     float2 at;
-    Drawn o;
-    // A line's handles are at its ends. It goes past each by half its width,
-    // for the corners it's part of, and the rest of its strip is at its end
-    if (all(first.xy == first.zw) && all(last.xy == last.zw)) {
+    // A line goes past its ends by half its width, for the corners it's part
+    // of, and the rest of its strip is at its end
+    if (is_line) {
         float far = length(d - a);
         float2 along = far > 1e-4 ? (d - a) / far : float2(1, 0);
         float end = (corner >> 1) ? 1 : -1;
@@ -53,12 +74,20 @@ Drawn strokes(float4 first : FIRST, float4 last : LAST, float4 color : COLOR, ui
         o.half_length = 1;
     }
     o.at = float4(at / size * float2(2, -2) + float2(-1, 1), 0, 1);
-    o.color = color;
+    uint color = (style >> 16) & 15;
+    o.color = float4((colors[color / 4][color % 4] >> uint4(0, 8, 16, 24)) & 0xff) / 255;
     return o;
 }
 
 float4 shown(Drawn i) : SV_Target {
     float solid = half_width + 0.5;
     float shown = clamp(solid - abs(i.from.x), 0, min(1, half_width * 2)) * saturate(solid - (abs(i.from.y) - i.half_length)) * i.color.a;
+    if (i.dashed) {
+        // From the middle of a dash, or of the one before or after, up to the
+        // ends of the line
+        float from = i.from.y + i.half_length + gap / 2;
+        float middle = from - floor(from / (dash + gap)) * (dash + gap) - (dash + gap) / 2;
+        shown *= saturate(dash / 2 + 0.5 - abs(middle)) * saturate(i.half_length + 0.5 - abs(i.from.y));
+    }
     return float4(i.color.rgb * shown, shown);
 }
