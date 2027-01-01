@@ -2134,14 +2134,11 @@ const outlined = (() => {
     draw(more);
   };
   const own = win.updateSize;
-  const kept = new Map();
   return {
     view,
     draw,
-    kept,
     drawn: () => drawn,
     start() {
-      page.localStorage = { getItem: (key) => kept.get(key) ?? null, setItem: (key, value) => void kept.set(key, value) };
       const graph = {
         scene: 160,
         getCurrentPage: () => listed.layers.get(listed.page),
@@ -2178,8 +2175,12 @@ const outlined = (() => {
     sent() {
       const sent = [];
       take();
-      for (const { flags, bytes } of parts.splice(0)) if (!(flags & 6)) sent.push(JSON.parse(Buffer.from(bytes.subarray(4, 4 + new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true))).toString()));
-      return sent.map(({ outlines, unseen, layered, ox, ui }) => ({ outlines, unseen, ox, ui, rows: layered && rowsOf(new Uint8Array(Buffer.from(layered, "base64"))) }));
+      // A frame comes in pieces where there's no room for all of it
+      for (const { flags, bytes } of parts.splice(0).filter(({ flags }) => !(flags & 4))) {
+        if (flags & 2) sent.push(Buffer.concat([sent.pop(), bytes]));
+        else sent.push(Buffer.from(bytes));
+      }
+      return sent.map((body) => JSON.parse(body.subarray(4, 4 + body.readUInt32LE(0)).toString())).map(({ outlines, unseen, layered, ox, ui }) => ({ outlines, unseen, ox, ui, rows: layered && rowsOf(new Uint8Array(Buffer.from(layered, "base64"))) }));
     },
     user: () => new Setting().getCopy(),
     toggle: () => act("toggle-outlines"),
@@ -2211,7 +2212,6 @@ await check("outline mode is off for Figma from its first frame on, and the page
   }
   is([ligma.rows.size, reached()], [3007, 3005], "layers");
   is(listed.mapped, [[160, 3]], "Figma's engine was told");
-  is([...outlined.kept.values()], ["1"], "kept for the next time");
 });
 await check("a layer's row says what it's drawn by", () => {
   const all = [...ligma.rows.values()];
@@ -2343,6 +2343,26 @@ await check("what's in view is read before the rest", async () => {
   const nth = new Map(ligma.order.map((n, at) => [n, at]));
   const at = (odd) => frame.inside.filter((_, i) => i % 2 === odd).map((n) => nth.get(n));
   ok(Math.max(...at(0)) < Math.min(...at(1)), "in view first");
+  listed.page = "0:2";
+  outlined.frame(edited);
+  await wait(500);
+});
+await check("a page is read ahead with outline mode off, for it to be there at once", async () => {
+  const { setTimeout } = globalThis;
+  outlined.toggle();
+  outlined.frame();
+  // No wait for the file to have been open
+  globalThis.setTimeout = (run, ms, ...more) => setTimeout(run, ms === 1000 ? 0 : ms, ...more);
+  try {
+    listed.page = "0:1";
+    ligma.rows.clear();
+    outlined.frame(edited);
+    for (let i = 0; i < 100 && ligma.rows.size < 3007; i++) await wait(20);
+    is([ligma.rows.size, reached()], [3007, 3005], "layers");
+  } finally {
+    globalThis.setTimeout = setTimeout;
+  }
+  outlined.toggle();
   listed.page = "0:2";
   outlined.frame(edited);
   await wait(500);

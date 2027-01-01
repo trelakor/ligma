@@ -5,8 +5,8 @@
 // mode is off as it draws, and Ligma makes them of the page's layers (see
 // outline_layers.rs). Those are read here, off Figma's own list of them, a few
 // milliseconds at a time, and once they've all been only those its engine says
-// have changed. Where outline mode's been used before that's done ahead, once
-// a file's open and nothing's going on, for it to be there at once
+// have changed. That's done ahead, once a file's open and nothing's going on,
+// for it to be there at once
 //
 // Figma takes what's under the pointer by its outline in outline mode, in the
 // frame after the pointer moves. So that has it on, in a window of a few
@@ -32,7 +32,6 @@
   // and how long that waits at most, in ms
   const STILL = 200;
   const SAME = 100;
-  const USED = "ligma-outline-mode";
 
   const ACTION = "toggle-outlines";
   let looking = null;
@@ -219,10 +218,6 @@
   let reading = 0;
   // It's read only as nothing's going on
   let idly = false;
-  let used = false;
-  try {
-    used = localStorage.getItem(USED) === "1";
-  } catch {}
 
   // Has Figma's engine keep which layers change, as it does for what reads the
   // page out loud, and gives both of them all of those
@@ -484,7 +479,6 @@
     const slices = window.__ligmaModules.slices();
     while (mine === reading && !broken && !hook.toWorker && hook.pushTo) {
       const shows = on();
-      if (!shows && !used) break;
       idly = !shows;
       if (shows) await new Promise((done) => (window.scheduler?.postTask ? scheduler.postTask(done, { priority: "user-visible" }) : setTimeout(done)));
       else await slices.next();
@@ -638,12 +632,6 @@
         found = true;
         return run();
       }
-      if (!used) {
-        used = true;
-        try {
-          localStorage.setItem(USED, "1");
-        } catch {}
-      }
       now = performance.now();
       // Nothing's looked for while the view moves or something's dragged
       looks = pointed && !pressed && now - moved > STILL && now - picked >= picking;
@@ -663,12 +651,11 @@
     } else if (!found) later(Math.max(STILL / 4, picking));
     return run();
   }
-  // Reads the page ahead once it's been open a while, where outline mode's
-  // been used before
+  // Reads the page ahead once it's been open a while
   let root = null;
   let soon = 0;
   function ahead() {
-    if (!used || soon) return;
+    if (soon) return;
     soon = setTimeout(() => {
       soon = 0;
       try {
