@@ -7,15 +7,7 @@
     if (stored?.rev > state.rev) state = stored;
   } catch {}
 
-  // The plugin API, if the file can be edited
-  const api = () => {
-    const figma = window.figma;
-    try {
-      return figma?.currentPage && figma.editorType === "figma" ? figma : null;
-    } catch {
-      return null;
-    }
-  };
+  const api = window.__ligmaFigma.design;
   const paintsOf = (node, list) => {
     try {
       return Array.isArray(node[list]) ? node[list] : [];
@@ -570,14 +562,14 @@
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    const texture = (filter = gl.LINEAR) => {
+    const texture = () => {
       const made = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, made);
       for (const [key, value] of [
         [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE],
         [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE],
-        [gl.TEXTURE_MIN_FILTER, filter],
-        [gl.TEXTURE_MAG_FILTER, filter],
+        [gl.TEXTURE_MIN_FILTER, gl.LINEAR],
+        [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
       ])
         gl.texParameteri(gl.TEXTURE_2D, key, value);
       return made;
@@ -932,7 +924,8 @@
     };
   };
 
-  const WORKER = [
+  // Put together as the worker starts, as most tabs never need one
+  const workerCode = () => [
     `const renderer = ${renderer};`,
     `const prepare = ${prepare};`,
     `const encode = ${encode};`,
@@ -972,7 +965,7 @@
         resolve(null);
       };
       try {
-        started = new Worker(URL.createObjectURL(new Blob([WORKER], { type: "text/javascript" })));
+        started = new Worker(URL.createObjectURL(new Blob([workerCode()], { type: "text/javascript" })));
         const late = setTimeout(stop, 3000);
         started.onmessage = ({ data }) => {
           if ("ready" in data) {
@@ -1393,9 +1386,9 @@
     }
     return out;
   };
-  const gradientCss = (stops, method = "perceptual", reverse = false) => {
+  const gradientCss = (stops, method = "perceptual") => {
     const space = { perceptual: "in oklab ", linear: "in srgb-linear ", classic: "" }[method] ?? "";
-    return `linear-gradient(${space}${reverse ? 270 : 90}deg, ${stops.map(([at, color]) => `${color} ${at}%`).join(", ")})`;
+    return `linear-gradient(${space}90deg, ${stops.map(([at, color]) => `${color} ${at}%`).join(", ")})`;
   };
 
   const hex = (color) => {
@@ -1488,11 +1481,11 @@
   // Any left by an edit that never finished, as when a tab closed mid-way,
   // on any page: not this tab's, and unused for a minute
   const dropStrayLoaders = (figma) => {
-    for (const page of figma.root?.children ?? []) {
+    for (const page of window.__ligmaFigma.of(figma).root?.children ?? []) {
       try {
         for (const child of page.children.slice(0, 8)) {
           const mark = child.getSharedPluginData(PLUGIN, LOADER);
-          if (!mark || loaders.has(child)) continue;
+          if (!mark || [...loaders].some(({ id }) => id === child.id)) continue;
           const [session, at] = mark.split(":");
           if (session !== SESSION && !(Date.now() - Number(at) < STRAY)) child.remove();
         }
@@ -1741,13 +1734,14 @@
       const box = node.absoluteRenderBounds ?? node.absoluteBoundingBox;
       const clips = [];
       let checked = 0;
-      let child = node;
-      for (let parent = node.parent; parent; child = parent, parent = parent.parent) {
+      const loading = new Set([...loaders].map(({ id }) => id));
+      let child = window.__ligmaFigma.of(node);
+      for (let parent = child.parent; parent; child = parent, parent = parent.parent) {
         const siblings = parent.children;
         const at = siblings.indexOf(child);
         for (let i = at + 1; i < siblings.length; i++) {
           const above = siblings[i];
-          if (loaders.has(above) || !above.visible) continue;
+          if (loading.has(above.id) || !above.visible) continue;
           if (++checked > 3000 || intersects(above.absoluteRenderBounds, box)) return null;
         }
         if (parent.type === "PAGE") break;
@@ -2127,7 +2121,6 @@
   // ---------- The section under Figma's sliders ----------
 
   const PICKER = '[data-testid="paint-picker-v2-modal"]';
-  const LABEL = '[class*="image_settings_modal--colorAdjustLabel"]';
   const SLIDER = '[role="slider"], input[type="range"]';
   const LABELS = ["Exposure", "Shadows"];
   const visible = (node) => node.getClientRects().length > 0;
@@ -2140,9 +2133,6 @@
   const ours = (node) => !!node.closest("[data-ligma-color]");
   // Figma's seven sliders, as adjustments.rs finds them
   const figmaSliders = (picker) => {
-    const label = [...picker.querySelectorAll(LABEL)].find(visible);
-    const box = label && around(label, (node) => node.querySelectorAll(LABEL).length >= 7);
-    if (box) return box;
     for (const slider of picker.querySelectorAll(SLIDER)) {
       if (!ours(slider) && visible(slider)) {
         const box = around(slider, (node) => node.querySelectorAll(SLIDER).length >= 7);
@@ -2159,21 +2149,18 @@
     return null;
   };
   // Where Figma's first label and its slider sit, so ours line up with
-  // them: `{ left, column, right }` in pixels, or null if unsure
+  // them: `{ left, column, right }` in pixels, or null if unsure. A slider
+  // names its label, and the column it's in is the label's sibling
   const measure = (box, section) => {
-    const label = [...box.querySelectorAll(LABEL)].find(visible);
-    if (!label) return null;
-    const row = label.getBoundingClientRect();
-    const middle = row.top + row.height / 2;
-    let track = [...box.querySelectorAll(SLIDER)].find((slider) => {
-      const rect = slider.getBoundingClientRect();
-      return rect.top <= middle && rect.bottom >= middle;
-    });
-    while (track && track !== box && track.getBoundingClientRect().width < 60) track = track.parentElement;
-    if (!track || track === box) return null;
+    const slider = [...box.querySelectorAll(SLIDER)].find(visible);
+    const label = document.getElementById(slider?.getAttribute("aria-labelledby") ?? "");
+    if (!label || !box.contains(label) || label.contains(slider)) return null;
+    let track = slider;
+    while (!track.parentElement.contains(label)) track = track.parentElement;
     const own = section.getBoundingClientRect();
+    const name = label.getBoundingClientRect();
     const rect = track.getBoundingClientRect();
-    const sizes = { left: row.left - own.left, column: rect.left - row.left, right: own.right - rect.right };
+    const sizes = { left: name.left - own.left, column: rect.left - name.left, right: own.right - rect.right };
     const fits = sizes.left >= 0 && sizes.left <= 32 && sizes.column >= 48 && sizes.column <= 120 && sizes.right >= 0 && sizes.right <= 32;
     return fits ? sizes : null;
   };
@@ -2693,26 +2680,26 @@
         const x = atFrom(event, input);
         const v = values();
         const which = [v[0], gammaAt(v), v[2]].map((at, i) => [Math.abs(at - x), i]).sort((a, b) => a[0] - b[0])[0][1];
-        const move = (event, done) => {
+        const move = (event) => {
           const at = atFrom(event, input);
           c.update((item) => {
             const next = item[channel];
             if (which === 0) next[0] = clamp(at, 0, next[2] - 2);
             else if (which === 2) next[2] = clamp(at, next[0] + 2, 255);
             else next[1] = Math.round(clamp(Math.log(clamp((at - next[0]) / Math.max(1, next[2] - next[0]), 0.002, 0.998)) / Math.log(0.5), 0.1, 9.99) * 100) / 100;
-          }, done);
+          }, false);
         };
-        move(event, false);
-        drag(event, (event) => move(event, false), () => c.update(() => {}, true));
+        move(event);
+        drag(event, move, () => c.update(() => {}, true));
       };
       output.press = (event) => {
         if (event.button !== 0) return;
         const x = atFrom(event, output);
         const v = values();
         const which = Math.abs(v[3] - x) <= Math.abs(v[4] - x) ? 3 : 4;
-        const move = (event, done) => c.update((item) => (item[channel][which] = atFrom(event, output)), done);
-        move(event, false);
-        drag(event, (event) => move(event, false), () => c.update(() => {}, true));
+        const move = (event) => c.update((item) => (item[channel][which] = atFrom(event, output)), false);
+        move(event);
+        drag(event, move, () => c.update(() => {}, true));
       };
       // Auto, as Photoshop's: each channel's darkest and lightest tenth of
       // a percent made black and white
@@ -3504,9 +3491,10 @@
   };
 
   const decorate = () => {
-    const picker = document.querySelector(PICKER);
-    const figma = state.on && api();
-    const onImage = !!figma && !!picker?.querySelector('fieldset[value="IMAGE"]');
+    if (window.__ligmaFigma.away()) return;
+    const picker = window.__ligmaDom.find(PICKER);
+    const figma = state.on && picker && api();
+    const onImage = !!figma && !!picker.querySelector('fieldset[value="IMAGE"]');
     const box = !onImage ? null : ui?.box?.isConnected && picker.contains(ui.box) ? ui.box : figmaSliders(picker);
     const at = box ? openPaint() : null;
     const nowKey = at ? key(figma, at) : null;
@@ -3720,7 +3708,7 @@
 
   // Figma's page changes all the time, so with the section open it's
   // looked at a few times a second at most; Ligma's own changes show it
-  // themselves
+  // themselves. With no picker and nothing left of one, there's nothing to do
   let queued = false;
   let lastRun = 0;
   const run = () => {
@@ -3731,7 +3719,7 @@
     } catch {}
   };
   new MutationObserver((records) => {
-    if (queued || records.every((record) => record.target.closest?.("[data-ligma-color]"))) return;
+    if (queued || (!ui && !pending.size && !window.__ligmaDom.find(PICKER)) || records.every((record) => record.target.closest?.("[data-ligma-color]"))) return;
     queued = true;
     const wait = ui ? lastRun + 150 - performance.now() : 0;
     if (wait > 0) setTimeout(() => requestAnimationFrame(run), wait);
@@ -3750,15 +3738,10 @@
       decorate();
     },
   };
-  const sync = () => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(KEY));
-      if (stored?.rev > state.rev) {
-        state = stored;
-        decorate();
-      }
-    } catch {}
-  };
-  addEventListener("storage", (event) => event.key === KEY && sync());
-  document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && sync());
+  window.__ligmaDom.follow(KEY, (stored) => {
+    if (stored.rev > state.rev) {
+      state = stored;
+      decorate();
+    }
+  });
 })()

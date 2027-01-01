@@ -44,17 +44,14 @@ const PAGE_JS: &str = r##"(() => {
   // Figma's modules `install` wraps, as seen on 2026-12-10, by what their
   // source contains
   const MODULES = {
-    // Picks Figma's newer layers panel. It used to sit behind the
-    // `exp_layers_panel_v2` experiment, now it's whenever the file is in
-    // Design mode
-    choice: (source) =>
-      source.includes(".selectedView)===") && source.includes(".DESIGN&&") && /\{return!0===[\w$]+\(\)\}/.test(source),
+    // Picks Figma's newer layers panel, whenever the file is in Design mode
+    choice: [".selectedView)===", ".DESIGN&&", /\{return!0===[\w$]+\(\)\}/],
     // How the older layers panel builds its rows
-    rows: (source) => source.includes("orderedLayersPanelChildren") && source.includes('"0:-2"==='),
+    rows: ["orderedLayersPanelChildren", '"0:-2"==='],
     // The layers panel's looks
-    looks: (source) => source.includes("showVisualLayerIcons:!0"),
+    looks: ["showVisualLayerIcons:!0"],
     // The layers panel
-    panel: (source) => source.includes('label:"ObjectsPanel"'),
+    panel: ['label:"ObjectsPanel"'],
   };
 
   // Wraps them as they arrive (see the top and `modules.rs`)
@@ -161,18 +158,9 @@ const PAGE_JS: &str = r##"(() => {
     } catch {}
     apply(next);
   };
-  // From another tab, or while this one was frozen and missed it
-  const sync = () => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(KEY));
-      if (stored?.rev > state.rev) apply(stored);
-    } catch {}
-  };
-  addEventListener("storage", (event) => event.key === KEY && sync());
+  window.__ligmaDom.follow(KEY, (stored) => stored.rev > state.rev && apply(stored));
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible") return;
-    sync();
-    if (state.on && !patched && figmaLoaded()) reloadWhenReady();
+    if (document.visibilityState === "visible" && state.on && !patched && figmaLoaded()) reloadWhenReady();
   });
   if (state.on) install();
 })()"##;

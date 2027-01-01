@@ -31,7 +31,7 @@ pub const PAGE_JS: &str = r##"(() => {
   const STALL_AFTER = 3 * 60 * 1000;
   const IDLE = 60 * 1000;
 
-  const loading = () => !!document.querySelector(LOADING);
+  const loading = () => !!window.__ligmaDom.find(LOADING);
 
   // Waiting to come back online, for one reload rather than one per wait
   let offline = false;

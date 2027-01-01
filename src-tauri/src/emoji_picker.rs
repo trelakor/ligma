@@ -107,7 +107,6 @@ fn show(app: &AppHandle, tab: u32, left: f64, current: String) -> tauri::Result<
     }
     // The page asks for the tab's emoji once it has loaded
     let main = owner;
-    #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("emoji.html".into()))
         .title("Emoji")
         .inner_size(288.0, 360.0)
@@ -131,18 +130,11 @@ fn show(app: &AppHandle, tab: u32, left: f64, current: String) -> tauri::Result<
     // Not a child window on macOS until shown, see tab_menu.rs
     #[cfg(not(windows))]
     let _ = main;
-    let window = builder.build()?;
+    let window = crate::tabs::make_webview(app, || builder.build())?;
     #[cfg(windows)]
     crate::frame::refresh(&window);
     #[cfg(target_os = "macos")]
-    {
-        let ns_window = window.clone();
-        window.run_on_main_thread(move || {
-            if let Ok(ns_window) = ns_window.ns_window() {
-                unsafe { crate::tab_menu::round_corners(ns_window.cast()) };
-            }
-        })?;
-    }
+    crate::tab_menu::round_corners(&window)?;
     let handle = app.clone();
     let picker = window.clone();
     window.on_window_event(move |event| {

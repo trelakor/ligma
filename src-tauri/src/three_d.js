@@ -7,15 +7,7 @@
     if (stored?.session === state.session && stored.rev > state.rev) state = stored;
   } catch {}
 
-  // The plugin API, if the file can be edited
-  const api = () => {
-    const figma = window.figma;
-    try {
-      return figma?.currentPage && figma.editorType === "figma" ? figma : null;
-    } catch {
-      return null;
-    }
-  };
+  const api = window.__ligmaFigma.design;
   const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
   const notify = (figma, message, timeout = 3000) => {
     try {
@@ -24,11 +16,7 @@
       return null;
     }
   };
-  const mainCanvas = () =>
-    [...document.querySelectorAll("canvas")].reduce(
-      (best, canvas) => (canvas.offsetWidth * canvas.offsetHeight > (best ? best.offsetWidth * best.offsetHeight : 0) ? canvas : best),
-      null,
-    );
+  const mainCanvas = window.__ligmaDom.canvas;
 
   // ---------- Files ----------
 
@@ -1400,7 +1388,7 @@
       if (each.name === "C" || each.name === "Connect") links.push({ child: fbxId(each.props[1]), parent: fbxId(each.props[2]), property: String(each.props[3] ?? "") });
     }
     const childrenOf = (id, type) => links.filter((link) => link.parent === id && objects.get(link.child)?.node.name === type);
-    const parentsOf = (id, type) => links.filter((link) => link.child === id && objects.get(link.parent)?.node.name === type);
+    const modelsOver = (id) => links.filter((link) => link.child === id && objects.get(link.parent)?.node.name === "Model");
 
     // The file's axes turned to Y up, X right and Z toward the viewer
     const globals = fbxProps(section("GlobalSettings"));
@@ -1441,7 +1429,7 @@
         scaling(...vector(props, "Lcl Scaling", [1, 1, 1])),
         back("ScalingPivot"),
       ].reduce(multiply);
-      const parent = parentsOf(id, "Model")[0];
+      const parent = modelsOver(id)[0];
       const world = multiply(parent && depth < 100 ? worldOf(parent.parent, depth + 1) : axes, local);
       worlds.set(id, world);
       return world;
@@ -1449,7 +1437,7 @@
     const hidden = (id, depth = 0) => {
       const props = fbxProps(objects.get(id).node);
       if (number(props, "Visibility", 1) === 0 || Number(props.get("Show")?.[0]) === 0) return true;
-      const parent = parentsOf(id, "Model")[0];
+      const parent = modelsOver(id)[0];
       return !!parent && depth < 100 && hidden(parent.parent, depth + 1);
     };
 
@@ -1846,7 +1834,22 @@
   const release = (scene) => {
     if (scene && edit?.scene !== scene && ![...scenes.values()].includes(scene)) renderer.forget(scene);
   };
+  // Models kept for the next time and what draws them, up to hundreds of
+  // megabytes, are let go of a while after the last was used
+  const LET_GO = 60000;
+  let letGoTimer = 0;
+  const letGoLater = () => {
+    clearTimeout(letGoTimer);
+    letGoTimer = setTimeout(() => {
+      if (edit || opening || closing || resizing) return letGoLater();
+      const kept = [...scenes.values()];
+      scenes.clear();
+      for (const scene of kept) release(scene);
+      renderer.stop();
+    }, LET_GO);
+  };
   const remember = (key, scene) => {
+    letGoLater();
     const before = scenes.get(key);
     scenes.delete(key);
     scenes.set(key, scene);
@@ -1867,7 +1870,10 @@
         const file = settings.textures[key];
         return cached.picked.has(key) ? cached.picked.get(key).name === file : !!cached.unread?.has(file);
       });
-      if (same) return cached;
+      if (same) {
+        letGoLater();
+        return cached;
+      }
       scenes.delete(key);
       release(cached);
     }
@@ -1889,10 +1895,13 @@
 
   // ---------- The renderer ----------
 
+  // The shaders' code, each put together as it's compiled, as most tabs
+  // never show a model
+
   // Noise for clay, the same in the vertex shader, which moves its surface,
   // as in the fragment shader, which shades it. Its broad lumps go from 0
   // to 1
-  const NOISE = `
+  const NOISE = () => `
     float hash3(vec3 p) {
       p = fract(p * 0.3183099 + 0.1);
       p *= 17.0;
@@ -1917,7 +1926,7 @@
     vec3 warpAt(vec3 p) {
       return vec3(lumpsAt(p), lumpsAt(p + vec3(17.3, 3.1, 9.7)), lumpsAt(p + vec3(5.9, 23.4, 13.1))) - 0.5;
     }`;
-  const VERTEX = `#version 300 es
+  const VERTEX = () => `#version 300 es
     in vec3 position;
     in vec3 normal;
     in vec2 uv;
@@ -1934,7 +1943,7 @@
     out vec2 vUv;
     out vec4 vColor;
     out vec3 vLocal;
-    ${NOISE}
+    ${NOISE()}
     void main() {
       vLocal = position;
       vec3 moved = position;
@@ -1957,7 +1966,7 @@
   // Points spread evenly over a disc, turned a different way at each pixel,
   // for soft shadows without bands
   const DISK = [[-0.613, 0.617], [0.17, -0.04], [-0.299, -0.792], [0.646, 0.494], [-0.651, -0.212], [0.421, 0.028], [0.193, 0.966], [-0.193, 0.317], [0.791, -0.597], [-0.947, 0.14], [0.304, -0.428], [-0.033, -0.33], [0.94, 0.18], [-0.48, 0.21], [0.08, 0.56], [-0.11, -0.97]];
-  const FRAGMENT = `#version 300 es
+  const FRAGMENT = () => `#version 300 es
     precision highp float;
     precision highp int;
     precision highp sampler2D;
@@ -2011,7 +2020,7 @@
     uniform float shadowTint;
     uniform float pattern;
     uniform float clayGloss;
-    ${NOISE}
+    ${NOISE()}
     // Clay's surface: broad lumps where it was pressed and rolled, here
     // and there a fingerprint, its ridges in rings round its own middle,
     // and a fine grain. The finest fade out where they'd be smaller than
@@ -2496,7 +2505,7 @@
     }`;
   // Depth only, for shadows and ambient occlusion, cut out where the part
   // is clear when `limit` is 0 or more
-  const DEPTH_FRAGMENT = `#version 300 es
+  const DEPTH_FRAGMENT = () => `#version 300 es
     precision mediump float;
     in vec2 vUv;
     in vec4 vColor;
@@ -2512,7 +2521,7 @@
     }`;
   // The model's normals, facing the camera, and how near it is, for the
   // edge light
-  const NORMAL_FRAGMENT = `#version 300 es
+  const NORMAL_FRAGMENT = () => `#version 300 es
     precision highp float;
     in vec3 vPosition;
     in vec3 vNormal;
@@ -2526,7 +2535,7 @@
   // The edge light: bright only along the model's ridges, creases and
   // outline, where its normals turn sharply or it ends, not across its
   // faces, as a thin bright line round every edge
-  const EDGE_FRAGMENT = `#version 300 es
+  const EDGE_FRAGMENT = () => `#version 300 es
     precision highp float;
     uniform sampler2D scene;
     uniform sampler2D normals;
@@ -2586,7 +2595,7 @@
     }`;
   // After the model's drawn: a triangle over the whole frame, for the glow
   // and for the image read back
-  const POST_VERTEX = `#version 300 es
+  const POST_VERTEX = () => `#version 300 es
     out vec2 uv;
     void main() {
       vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
@@ -2595,7 +2604,7 @@
     }`;
   // Half the size, a 4 × 4 box each, keeping only what's bright the first
   // time
-  const DOWN_FRAGMENT = `#version 300 es
+  const DOWN_FRAGMENT = () => `#version 300 es
     precision highp float;
     in vec2 uv;
     uniform sampler2D source;
@@ -2611,7 +2620,7 @@
       outColor = c;
     }`;
   // Twice the size, spread by a tent, added to the level above
-  const UP_FRAGMENT = `#version 300 es
+  const UP_FRAGMENT = () => `#version 300 es
     precision highp float;
     in vec2 uv;
     uniform sampler2D source;
@@ -2626,7 +2635,7 @@
   // The image as it's read back: each pixel the mean of the factor ×
   // factor drawn for it, with the glow, top row first and straight, as
   // ImageData takes them, so nothing's left to do to it after
-  const COMPOSITE_FRAGMENT = `#version 300 es
+  const COMPOSITE_FRAGMENT = () => `#version 300 es
     precision highp float;
     uniform sampler2D scene;
     uniform sampler2D bloom;
@@ -2731,8 +2740,8 @@
       };
       const link = (fragment, vertex = VERTEX) => {
         const made = gl.createProgram();
-        gl.attachShader(made, shader(gl.VERTEX_SHADER, vertex));
-        gl.attachShader(made, shader(gl.FRAGMENT_SHADER, fragment));
+        gl.attachShader(made, shader(gl.VERTEX_SHADER, vertex()));
+        gl.attachShader(made, shader(gl.FRAGMENT_SHADER, fragment()));
         gl.bindAttribLocation(made, 0, "position");
         gl.bindAttribLocation(made, 1, "normal");
         gl.bindAttribLocation(made, 2, "uv");
@@ -2801,41 +2810,24 @@
       gl.uniform1i(edge[1].scene, 0);
       gl.uniform1i(edge[1].normals, 4);
       empty = gl.createVertexArray();
-      blank = { shadow: depthTexture(1, false), depth: depthTexture(1, false), color: colorTarget(1, 1).texture };
+      blank = { shadow: depthTexture(1, 1), depth: depthTexture(1, 1), color: colorTarget(1, 1).texture };
       return true;
     };
 
-    // A depth texture `size` pixels square, compared for shadows or read as
-    // it is
-    const depthTexture = (size, compare) => {
-      gl.activeTexture(gl.TEXTURE0);
-      const texture = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, size, Array.isArray(size) ? size[1] : size);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, compare ? gl.LINEAR : gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, compare ? gl.LINEAR : gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      if (compare) {
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
-      }
-      return texture;
-    };
-    // A framebuffer drawing depth into a new texture
-    const depthTarget = (width, height, compare) => {
+    const depthTexture = (width, height) => {
       gl.activeTexture(gl.TEXTURE0);
       const texture = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, width, height);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, compare ? gl.LINEAR : gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, compare ? gl.LINEAR : gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      if (compare) {
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
-      }
+      return texture;
+    };
+    // A framebuffer drawing depth into a new texture
+    const depthTarget = (width, height) => {
+      const texture = depthTexture(width, height);
       const framebuffer = gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, texture, 0);
@@ -3229,7 +3221,7 @@
       tile = Math.min(tile, Math.floor(largest / columns), Math.floor(largest / rows));
       if (atlas?.gl === gl && atlas.columns === columns && atlas.rows === rows && atlas.tile === tile) return atlas;
       if (atlas?.gl === gl) freeDepthTarget(atlas);
-      atlas = { ...depthTarget(columns * tile, rows * tile, false), gl, columns, rows, tile, key: "" };
+      atlas = { ...depthTarget(columns * tile, rows * tile), gl, columns, rows, tile, key: "" };
       return atlas;
     };
 
@@ -3388,7 +3380,7 @@
       }
       // The depth the camera sees, for ambient occlusion
       if (enhanced) {
-        frame.prepass ??= depthTarget(inner, innerHeight, false);
+        frame.prepass ??= depthTarget(inner, innerHeight);
         drawDepth(parts, frame.prepass, projection, model, distance, turn3, cutOf);
       }
       gl.useProgram(program);
@@ -3653,7 +3645,18 @@
       return new Uint8Array(await blob.arrayBuffer());
     };
 
-    return { draw, png, forget };
+    // Its context goes with all it has on the GPU, and the next one drawn
+    // starts another
+    const stop = () => {
+      gl?.getExtension("WEBGL_lose_context")?.loseContext();
+      canvas = gl = null;
+      atlas = samplers = blank = empty = null;
+      gpu = new WeakMap();
+      uploaded.clear();
+      frames.clear();
+    };
+
+    return { draw, png, forget, stop };
   })();
 
   // The image's size for a layer: `resolution` times the layer's, as
@@ -4137,7 +4140,10 @@
     try {
       if (!node.removed && node.getSharedPluginData(PLUGIN, HIDDEN) !== hash) node.setSharedPluginData(PLUGIN, HIDDEN, hash);
     } catch {}
-    if (!hash) return;
+    // Shown again if the tab's closed meanwhile
+    const key = `3d ${node.id}`;
+    if (!hash) return window.__ligmaUnfinished?.done(key);
+    window.__ligmaUnfinished?.keep(key, { model: node.id });
     hiddenOnce.delete(node);
     hiddenOnce.add(node);
     if (hiddenOnce.size > 20) hiddenOnce.delete(hiddenOnce.values().next().value);
@@ -4276,11 +4282,15 @@
     current.timer = setTimeout(() => commit(current), 450);
   };
 
-  // The paint showing the model's image: the one last made, else the top
-  // image
-  const paintIndex = (fills, hash) => {
-    const index = fills.findIndex((paint) => paint.type === "IMAGE" && paint.imageHash === hash);
-    return index < 0 ? fills.findLastIndex((paint) => paint.type === "IMAGE") : index;
+  // The paint showing the model's image: the one last made, as the editor
+  // or the layer has it, else the top one an editor may have hidden. One
+  // that shows was put there by hand, and is left alone
+  const paintIndex = (node, hash) => {
+    for (const each of [hash, settingsOf(node)?.hash, hiddenMark(node)]) {
+      const index = each ? node.fills.findIndex((paint) => paint.type === "IMAGE" && paint.imageHash === each) : -1;
+      if (index >= 0) return index;
+    }
+    return node.fills.findLastIndex((paint) => paint.type === "IMAGE" && (!hash || paint.visible === false));
   };
   // While the model's drawn over its layer, the image it was is hidden, so
   // it doesn't show through around the model as it turns. It's shown again
@@ -4289,7 +4299,7 @@
     const { node } = current;
     try {
       if (node.removed || !Array.isArray(node.fills)) return false;
-      const index = paintIndex(node.fills, current.hash);
+      const index = paintIndex(node, current.hash);
       if (index < 0 || (node.fills[index].visible !== false) !== visible) return false;
       node.fills = node.fills.map((paint, i) => (i === index ? { ...paint, visible: !visible } : paint));
       return true;
@@ -4319,6 +4329,10 @@
       current.again = true;
       return true;
     }
+    if (window.__ligmaFigma.away()) {
+      await window.__ligmaFigma.back();
+      return commit(current);
+    }
     const figma = api();
     const { node } = current;
     if (!figma || node.removed) return false;
@@ -4335,6 +4349,7 @@
       const [width, height] = [clamp(before * grow, 1, 100000), clamp(beforeHeight * grow, 1, 100000)];
       if (settings.fit) settings.fitScale = settings.scale;
       const png = await renderer.png(scene, settings, ...imageSize(width, height, settings.resolution));
+      await window.__ligmaFigma.back();
       if (node.removed) return false;
       if (!png) throw new Error("No image");
       // Resized while it was drawn: made again for the new size, rather
@@ -4368,7 +4383,7 @@
       }
       current.settings.fitScale = settings.fitScale;
       const fills = Array.isArray(node.fills) ? node.fills.map((paint) => ({ ...paint })) : [];
-      const index = paintIndex(fills, current.hash);
+      const index = fills.length ? paintIndex(node, current.hash) : -1;
       // Still hidden while it's being changed again, so the image doesn't
       // flash up under the model drawn over it
       const busy = current.dirty || current.dragging;
@@ -4436,6 +4451,7 @@
       picture.style.setProperty("background", "none", "important");
       canvas.after(layer);
       current.overlay = { layer, picture, canvas, frame: 0 };
+      follow.start();
     }
     const overlay = current.overlay;
     cancelAnimationFrame(overlay.frame);
@@ -4525,6 +4541,7 @@
     if (!current?.preview) return;
     cancelAnimationFrame(current.previewFrame);
     current.previewFrame = requestAnimationFrame(() => {
+      if (window.__ligmaFigma.away()) return window.__ligmaFigma.back().then(drawPreview);
       const { preview, node } = current;
       const ratio = devicePixelRatio || 1;
       const box = preview.getBoundingClientRect();
@@ -5196,7 +5213,10 @@
       number.addEventListener("keydown", (event) => {
         if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
         event.preventDefault();
-        set(valueOf(control) + (event.key === "ArrowUp" ? 1 : -1) * (event.shiftKey ? 10 : 1) * step);
+        const typed = parseFloat(number.value);
+        set((Number.isFinite(typed) ? typed : valueOf(control)) + (event.key === "ArrowUp" ? 1 : -1) * (event.shiftKey ? 10 : 1) * step);
+        // `syncControls` leaves the one being typed in alone
+        number.value = numberText(control, valueOf(control));
       });
       // The label scrubs the value, as After Effects' and Figma's do
       label.addEventListener("pointerdown", (event) => {
@@ -5828,6 +5848,7 @@
     Object.assign(current.ring.style, { left: `${cx - radius}px`, top: `${cy - radius}px`, width: `${radius * 2}px`, height: `${radius * 2}px` });
   };
 
+  const numberText = (control, value) => `${control.step && control.step < 1 ? (+value).toFixed(2) : value}${control.unit}`;
   const syncControls = () => {
     if (!edit) return;
     placeLamp(edit);
@@ -5859,7 +5880,7 @@
         continue;
       }
       if (+range.value !== value) range.value = value;
-      if (document.activeElement !== number) number.value = `${control.step && control.step < 1 ? (+value).toFixed(2) : value}${control.unit}`;
+      if (document.activeElement !== number) number.value = numberText(control, value);
     }
   };
 
@@ -5867,6 +5888,7 @@
 
   // Edit 3D before Crop in the bar Figma shows above the toolbar for a
   // selected image, for one 3D layer. Crop is told by its icon
+  const dom = window.__ligmaDom;
   const BAR = '[data-secondary-toolbelt="true"] > div';
   // By the shape of its frame, which Figma has drawn starting from
   // different corners
@@ -5880,9 +5902,9 @@
     }
   };
   const addBarButton = () => {
-    const bar = document.querySelector(BAR);
-    for (const ours of document.querySelectorAll("[data-ligma-3d-bar]")) {
-      if (ours.parentElement !== bar) ours.remove();
+    const bar = dom.find(BAR);
+    if (dom.find("[data-ligma-3d-bar]")) {
+      for (const ours of document.querySelectorAll("[data-ligma-3d-bar]")) if (ours.parentElement !== bar) ours.remove();
     }
     if (!bar) return;
     const figma = state.on && api();
@@ -5949,7 +5971,8 @@
       type,
       (event) => {
         if (type !== "pointerdown") {
-          if (!swallowing) return;
+          // Not one from the keyboard or a script, which has no detail
+          if (!swallowing || (type === "click" && !event.detail)) return;
           swallow(event);
           if (type === "dblclick") swallowing = false;
           return;
@@ -5981,6 +6004,7 @@
   // Closes the editor once its layer isn't selected, takes in an undo or redo, and makes the image again once the
   // layer's resized
   const tick = () => {
+    if (window.__ligmaFigma.away()) return;
     const figma = state.on && api();
     if (!figma) {
       close();
@@ -6034,6 +6058,8 @@
     const node = selectedModel(figma);
     if (!node) return;
     const saved = settingsOf(node);
+    // Copied while an editor had its image hidden, and pasted where there's none
+    if (!current && !opening && closing?.node !== node && saved && hiddenMark(node) === saved.hash) unhide(node);
     const [width, height] = saved?.size ?? [0, 0];
     if (!saved || (Math.abs(node.width - width) < 0.5 && Math.abs(node.height - height) < 0.5)) return;
     // Only once it's stopped changing, not on every step of a resize
@@ -6050,8 +6076,10 @@
       }
       return;
     }
-    // Resized without the editor open, tried once for each size
+    // Resized without the editor open, tried once for each size. Not with
+    // the model's image taken out, which it would put back
     if (resizing === node.id || failedSize === size) return;
+    if (!Array.isArray(node.fills) || paintIndex(node, saved.hash) < 0) return;
     resizing = node.id;
     sceneOf(node, saved)
       .then((scene) => {
@@ -6068,41 +6096,55 @@
   let resizing = null;
   let failedSize = "";
   let lastSize = "";
+  // With no editor open there's only something to see to for a while after a
+  // press, a key or a change to the page: a layer picked, resized or undone
+  const STIRRED = 2000;
+  let stirred = performance.now();
+  const stir = () => (stirred = performance.now());
+  for (const type of ["pointerdown", "pointerup", "keydown", "keyup", "input"]) addEventListener(type, stir, { capture: true, passive: true });
+  dom.changed(stir);
   setInterval(() => {
-    if (document.visibilityState === "visible") tick();
+    if (document.visibilityState !== "visible") return;
+    if (!edit && !closing) {
+      if (dom.moving()) return stir();
+      if (performance.now() - stirred > STIRRED) return;
+    }
+    tick();
   }, 250);
 
-  // Keeps the overlay over the layer as the canvas pans and zooms
+  // Keeps the overlay over the layer as the canvas pans and zooms, each
+  // frame while there's one. Asked for every frame with none, the page drew
+  // at the display's rate, hundreds of frames a second, with nothing to show
+  let following = 0;
   const follow = () => {
+    following = 0;
     const current = edit;
-    if (current?.overlay) {
-      const figma = api();
-      try {
-        const { bounds } = figma.viewport;
-        const [[, , e], [, , f]] = current.node.absoluteTransform;
-        const grow = fitGrowth(current.settings);
-        const view = `${bounds.x},${bounds.y},${figma.viewport.zoom},${e},${f},${current.node.width * grow},${current.node.height * grow}`;
-        const overlay = current.overlay;
-        if (view !== overlay.view) {
-          const box = positionOverlay(current);
-          // Drawn again sharper once zooming in has settled, not every step
-          clearTimeout(overlay.sharpen);
-          if (box && box.pixels > (overlay.pixels ?? 0) * 1.25) overlay.sharpen = setTimeout(() => current.overlay === overlay && placeOverlay(current), 150);
-        }
-      } catch {}
-    }
-    requestAnimationFrame(follow);
+    if (!current?.overlay) return;
+    const figma = api();
+    try {
+      const { bounds } = figma.viewport;
+      const [[, , e], [, , f]] = current.node.absoluteTransform;
+      const grow = fitGrowth(current.settings);
+      const view = `${bounds.x},${bounds.y},${figma.viewport.zoom},${e},${f},${current.node.width * grow},${current.node.height * grow}`;
+      const overlay = current.overlay;
+      if (view !== overlay.view) {
+        const box = positionOverlay(current);
+        // Drawn again sharper once zooming in has settled, not every step
+        clearTimeout(overlay.sharpen);
+        if (box && box.pixels > (overlay.pixels ?? 0) * 1.25) overlay.sharpen = setTimeout(() => current.overlay === overlay && placeOverlay(current), 150);
+      }
+    } catch {}
+    following = requestAnimationFrame(follow);
   };
-  requestAnimationFrame(follow);
+  follow.start = () => {
+    following ||= requestAnimationFrame(follow);
+  };
 
-  // The layers panel's rows, for the cube on 3D layers. Figma's newer
-  // panel, in Design mode, has a row's type icon as its one `role="img"`
-  // outside the row's name; the older one, with layer previews (see
-  // layers.rs), has the `object_row` classes
-  const ROW = '[data-testid="layer-row"], [data-testid="layer-row-with-children"], [class*="object_row--row--"]';
+  // The layers panel's rows, for the cube on 3D layers. A row's type icon is
+  // its one `role="img"` outside the row's name
+  const ROW = '[data-testid="layer-row"], [data-testid="layer-row-with-children"]';
   const ROW_ID = '[data-testid$="-layers-panel-row"]';
   const ROW_CONTENT = '[data-testid="tree-grid-row-content"]';
-  const LAYER_ICON = '[class*="object_row--layerIcon--"]';
   const MARKED = "data-ligma-3d-layer";
 
   const style = document.createElement("style");
@@ -6284,20 +6326,17 @@
   const LABEL = "3D model";
   const NAMES = ["data-tooltip", "aria-label"];
   const iconOf = (row) => {
-    const old = row.querySelector(LAYER_ICON);
-    if (old) return { icon: old, cube: ICONS.cube };
     const content = row.querySelector(ROW_CONTENT);
-    const icon = [...row.querySelectorAll('[role="img"]')].find((each) => !content?.contains(each));
-    return icon ? { icon, cube: ICONS.layer } : null;
+    return [...row.querySelectorAll('[role="img"]')].find((each) => !content?.contains(each));
   };
   // The names Figma gave the icon, put back once it's not a 3D layer's.
   // Only while they're still ours: a row reused for another layer has
   // Figma's names for that one
   const names = new WeakMap();
-  const mark = (icon, cube) => {
+  const mark = (icon) => {
     const ours = icon.appendChild(document.createElement("span"));
     ours.setAttribute(ROOT, "layer-icon");
-    ours.innerHTML = cube;
+    ours.innerHTML = ICONS.layer;
     icon.setAttribute(MARKED, "");
     const before = {};
     for (const name of NAMES) {
@@ -6315,57 +6354,111 @@
     }
     names.delete(icon);
   };
-  let marking = false;
+  // Whether each row's layer is a 3D one, by the row, the file and the
+  // layer, so it's looked up as a row comes to show it. One that is stays
+  // so. One that isn't is looked at once more, a few seconds after, as what
+  // makes it one may come after the layer when someone else placed it
+  const looked = new WeakMap();
+  const LOOK_AGAIN = 4000;
+  let againTimer = 0;
+  // Time hidden doesn't count: the tab may not have been told anything then
+  let shownAt = -Infinity;
+  const LAYERS = '[data-testid="objects-panel"]';
+  let panel = null;
+  // False if some couldn't be told yet
   const markLayers = async () => {
-    if (marking) return;
     const figma = state.on && api();
-    const rows = document.querySelectorAll(ROW);
+    const marked = dom.find(`[${MARKED}]`);
     if (!figma) {
-      for (const icon of document.querySelectorAll(`[${MARKED}]`)) unmark(icon);
-      return;
+      if (marked) for (const icon of document.querySelectorAll(`[${MARKED}]`)) unmark(icon);
+      return !state.on;
     }
-    if (!rows.length) return;
-    marking = true;
-    try {
-      const found = await Promise.all(
-        [...rows].map(async (row) => {
-          const id = row.querySelector(ROW_ID)?.dataset.testid?.slice(0, -"-layers-panel-row".length);
-          let node = null;
-          try {
-            node = id ? await figma.getNodeByIdAsync(id) : null;
-          } catch {}
-          return [row, isModel(node)];
-        }),
-      );
-      for (const [row, model] of found) {
-        const { icon, cube } = (row.isConnected && iconOf(row)) || {};
-        if (!icon) continue;
-        const ours = icon.querySelector(`[${ROOT}="layer-icon"]`);
-        if (model && !ours) {
-          // Figma drew it again without ours, and maybe with its names
-          if (icon.hasAttribute(MARKED)) unmark(icon);
-          mark(icon, cube);
-        } else if (!model && icon.hasAttribute(MARKED)) unmark(icon);
-      }
-    } finally {
-      marking = false;
+    let told = true;
+    // When the first of those to look at again was looked at
+    let first = Infinity;
+    const found = await Promise.all(
+      [...(panel?.querySelectorAll(ROW) ?? [])].map(async (row) => {
+        const id = row.querySelector(ROW_ID)?.dataset.testid?.slice(0, -"-layers-panel-row".length);
+        const key = `${location.pathname} ${id}`;
+        if (!id) return [row, false];
+        const now = performance.now();
+        let known = looked.get(row);
+        if (known?.key !== key) known = null;
+        const since = known && Math.max(known.at, shownAt);
+        if (known && (known.sure || now - since < LOOK_AGAIN)) {
+          if (!known.sure) first = Math.min(first, since);
+          return [row, known.model];
+        }
+        let node = null;
+        try {
+          node = await figma.getNodeByIdAsync(id);
+        } catch {}
+        const model = isModel(node);
+        if (node) looked.set(row, { key, model, at: now, sure: model || !!known });
+        else told = false;
+        if (node && !model && !known) first = Math.min(first, now);
+        return [row, model];
+      }),
+    );
+    clearTimeout(againTimer);
+    if (first < Infinity) againTimer = setTimeout(markSoon, Math.max(0, first + LOOK_AGAIN - performance.now()));
+    for (const [row, model] of found) {
+      if (!model && !marked) continue;
+      const icon = row.isConnected && iconOf(row);
+      if (!icon) continue;
+      const ours = icon.querySelector(`[${ROOT}="layer-icon"]`);
+      if (model && !ours) {
+        // Figma drew it again without ours, and maybe with its names
+        if (icon.hasAttribute(MARKED)) unmark(icon);
+        mark(icon);
+      } else if (!model && icon.hasAttribute(MARKED)) unmark(icon);
     }
+    return told;
   };
-  setInterval(() => {
-    if (document.visibilityState === "visible") markLayers();
-  }, 500);
-
-  // `document`, not its <html>: WebView2 runs this before there is one
-  let queued = false;
-  new MutationObserver(() => {
-    if (queued) return;
-    queued = true;
-    requestAnimationFrame(() => {
-      queued = false;
-      addStyle();
-      addBarButton();
-    });
-  }).observe(document, { childList: true, subtree: true });
+  // As the rows change, twice a second at most, and not while the view
+  // moves or the tab's hidden. Tried again with the page's next change
+  // where the layers couldn't be told
+  const MARK_EVERY = 500;
+  let markedAt = -Infinity;
+  let marking = false;
+  let markTimer = 0;
+  let missed = false;
+  const markSoon = () => {
+    markTimer ||= setTimeout(async () => {
+      markTimer = 0;
+      missed = document.visibilityState !== "visible";
+      if (missed) return;
+      if (marking || dom.moving()) {
+        markedAt = performance.now();
+        return markSoon();
+      }
+      marking = true;
+      try {
+        missed = !(await markLayers());
+      } finally {
+        marking = false;
+        markedAt = performance.now();
+      }
+      // The plugin API can come after the panel, as the file loads
+      if (missed && markedAt < 60000) markSoon();
+    }, Math.max(0, markedAt + MARK_EVERY - performance.now()));
+  };
+  const rowsChanged = new MutationObserver(markSoon);
+  const watchLayers = () => {
+    const now = dom.find(LAYERS);
+    if (now !== panel) {
+      rowsChanged.disconnect();
+      panel = now;
+      if (!panel) return;
+      rowsChanged.observe(panel, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-testid"] });
+      markSoon();
+    } else if (missed && panel) markSoon();
+  };
+  dom.changed(() => {
+    addStyle();
+    addBarButton();
+    watchLayers();
+  });
 
   // From Ligma: the setting when it changes
   window.__ligma3d = {
@@ -6377,6 +6470,7 @@
       state = next;
       if (!state.on) close();
       addBarButton();
+      markSoon();
     },
   };
   // From another tab, or while this one was frozen and missed it
@@ -6390,5 +6484,10 @@
     if (event.key === KEY) sync();
     if (event.key === COPIED) edit?.syncPaste?.();
   });
-  document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && sync());
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    shownAt = performance.now();
+    sync();
+    if (missed) markSoon();
+  });
 })();

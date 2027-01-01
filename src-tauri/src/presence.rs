@@ -328,7 +328,7 @@ pub fn set_hidden(app: &AppHandle, key: &str, hidden: bool) {
     };
     if let Ok(dir) = app.path().app_data_dir() {
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join(HIDDEN_FILE), json);
+        let _ = crate::whole::write(&dir.join(HIDDEN_FILE), &json);
     }
 }
 
@@ -344,7 +344,7 @@ fn worker(app: &AppHandle, settings: &crate::settings::Settings) -> Option<Sende
     register_launch(app);
     let (tx, rx) = channel();
     let app = app.clone();
-    std::thread::spawn(move || run(&app, rx));
+    crate::thread("discord", move || run(&app, rx));
     Some(tx)
 }
 
@@ -360,6 +360,9 @@ pub fn start(app: &AppHandle, settings: &crate::settings::Settings) -> Presence 
 /// Discord's own RPC library does. Joining while Ligma runs goes straight
 /// to it instead
 fn register_launch(_app: &AppHandle) {
+    if cfg!(test) {
+        return;
+    }
     #[cfg(windows)]
     {
         use windows_registry::CURRENT_USER;
@@ -446,14 +449,18 @@ pub fn sync(app: &AppHandle) {
         let _ = tx.send(Message::Status(status));
         return;
     }
+    // Read over the whole page, so not while the view moves
     let script = format!(
-        "[{}, {}, {}, {}]",
+        "window.__ligmaDom?.moving() ? \"moving\" : [{}, {}, {}, {}]",
         if show_tool { TOOL_JS } else { "null" },
         if invite.is_some() { PEOPLE_JS } else { "1" },
         if show_subtext { format!("{SUBTEXT_JS}({:?})", active.view) } else { "null".to_owned() },
         if invite.is_some() { format!("{SHARED_JS}({:?})", active.key) } else { "null".to_owned() },
     );
     let _ = active.webview.eval_with_callback(script, move |json| {
+        if json == r#""moving""# {
+            return;
+        }
         let (tool, people, subtext, shared) =
             serde_json::from_str::<(Option<String>, i32, Option<String>, Option<bool>)>(&json)
                 .unwrap_or((None, 1, None, None));

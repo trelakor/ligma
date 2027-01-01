@@ -54,15 +54,7 @@ const PAGE_JS: &str = r##"(() => {
     if (stored?.rev > state.rev) state = stored;
   } catch {}
 
-  // The plugin API, if the file can be edited
-  const api = () => {
-    const figma = window.figma;
-    try {
-      return figma?.currentPage && figma.editorType === "figma" ? figma : null;
-    } catch {
-      return null;
-    }
-  };
+  const api = window.__ligmaFigma.design;
 
   const LASSO = "data-ligma-lasso";
   const CHEVRON = '[data-testid="PenTools-chevron"]';
@@ -81,15 +73,18 @@ const PAGE_JS: &str = r##"(() => {
   // Whether the lasso is the Creation tools group's tool: from picking it
   // until Pen or Pencil is picked, from the menu or by their shortcuts
   let picked = false;
-  const group = () => document.querySelector(CHEVRON)?.closest('[role="group"]');
+  const group = () => window.__ligmaDom.find(CHEVRON)?.closest('[role="group"]');
   // With the lasso picked, Figma's Pencil is on: the lasso is on with it
   const pencil = () => group()?.querySelector('[data-testid="Pencil-tool"]');
   const active = () => state.on && picked && pencil()?.getAttribute("aria-pressed") === "true";
+  const activeStyle = document.createElement("style");
   const show = () => {
     const root = document.documentElement;
     const on = active();
     if (state.on && picked) root.setAttribute(LASSO, on ? "active" : "picked");
     else root.removeAttribute(LASSO);
+    if (!on) activeStyle.remove();
+    else if (!activeStyle.isConnected) style.before(activeStyle);
     // The cursor is the lasso's over Figma's canvas only, not over the
     // color picker's own canvases
     if (on) {
@@ -145,7 +140,7 @@ const PAGE_JS: &str = r##"(() => {
   // lasso's item is Pencil's, copied, with its own icon and name and no
   // shortcut, checked while the lasso is on
   const menu = () => {
-    const chevron = document.querySelector(CHEVRON);
+    const chevron = window.__ligmaDom.find(CHEVRON);
     return chevron?.id ? document.querySelector(`[role="menu"][aria-labelledby="${CSS.escape(chevron.id)}"]`) : null;
   };
   const items = (list) => [...list.querySelectorAll('[role="menuitemradio"]')];
@@ -291,12 +286,7 @@ const PAGE_JS: &str = r##"(() => {
   addEventListener("keyup", (event) => event.key === " " && (space = false), true);
   addEventListener("blur", () => (space = false));
 
-  // Figma's canvas, the largest
-  const mainCanvas = () =>
-    [...document.querySelectorAll("canvas")].reduce(
-      (best, canvas) => (canvas.offsetWidth * canvas.offsetHeight > (best ? best.offsetWidth * best.offsetHeight : 0) ? canvas : best),
-      null,
-    );
+  const mainCanvas = window.__ligmaDom.canvas;
 
   // The fill and stroke: the paints in the panel on the right, which are
   // Pencil's strokes while Pencil is on. Ligma keeps which of them are
@@ -791,7 +781,7 @@ const PAGE_JS: &str = r##"(() => {
         try {
           canvas.setPointerCapture(event.pointerId);
         } catch {}
-        drawing = { canvas, figma, pointer: event.pointerId, points: [toCanvas(figma, canvas, event)], view: overlay(canvas) };
+        drawing = { canvas, figma, page: figma.currentPage, pointer: event.pointerId, points: [toCanvas(figma, canvas, event)], view: overlay(canvas) };
         draw();
       },
       true,
@@ -809,8 +799,8 @@ const PAGE_JS: &str = r##"(() => {
     const v = (a * (y - f) - b * (x - e)) / det;
     return u >= 0 && v >= 0 && u <= node.width && v <= node.height;
   };
-  const parentAt = (figma, point) => {
-    let parent = figma.currentPage;
+  const parentAt = (page, point) => {
+    let parent = page;
     for (;;) {
       const next = [...parent.children]
         .reverse()
@@ -821,7 +811,7 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   const finish = async (done) => {
-    const { figma, points } = done;
+    const { figma, page, points } = done;
     try {
       const zoom = figma.viewport.zoom;
       // A click, or a line, has nothing inside it
@@ -848,7 +838,7 @@ const PAGE_JS: &str = r##"(() => {
           return paint;
         }
       };
-      const parent = parentAt(figma, points[0]);
+      const parent = parentAt(page, points[0]);
       // Into the parent's own space, which may be rotated
       let local = points;
       if (parent.type !== "PAGE") {
@@ -1108,12 +1098,12 @@ const PAGE_JS: &str = r##"(() => {
     return curves;
   };
 
-  const style = document.createElement("style");
-  style.textContent = `
-    html[${LASSO}] [data-testid="Pencil-tool"] > svg { visibility: hidden; }
-    html[${LASSO}] [data-testid="Pencil-tool"] { position: relative; }
-    html[${LASSO}] [data-testid="Pencil-tool"]::before { content: ""; position: absolute; inset: 0; margin: auto; width: 24px; height: 24px; background-color: var(--fpl-icon-color, var(--color-icon)); -webkit-mask: ${MASK} center / 24px no-repeat; mask: ${MASK} center / 24px no-repeat; }
-    html[${LASSO}="active"] canvas[${CANVAS}] { cursor: ${CURSOR} !important; }
+  // Only in the page with the lasso on. A `:has()` that goes by a part of a
+  // class has the browser look whether any `:has()` is another's now each
+  // time any class changes, and the page's background goes by one (see
+  // appearance.rs): all of the page was styled again, 1 ms and more, for each
+  // layer pointed at
+  activeStyle.textContent = `
     html[${LASSO}="active"] ${PANEL} > :first-child h2 { visibility: hidden; position: relative; }
     html[${LASSO}="active"] ${PANEL} > :first-child h2::after { content: "Fill"; visibility: visible; position: absolute; left: 0; }
     html[${LASSO}="active"] ${PANEL} [data-testid="row-grabber"] { visibility: hidden; }
@@ -1126,9 +1116,16 @@ const PAGE_JS: &str = r##"(() => {
     html[${LASSO}="active"] ${CONTAINER} > :not([data-testid="non-consumed-style-panel"], ${STYLED}) :is(fieldset fieldset, [class*="advancedStroke"]) { display: none; }
     html[${LASSO}="active"] ${CONTAINER}[data-ligma-styled="fill"] > ${STYLED} > :first-child h2 span { visibility: hidden; position: relative; }
     html[${LASSO}="active"] ${CONTAINER}[data-ligma-styled="fill"] > ${STYLED} > :first-child h2 span::after { content: "Fill"; visibility: visible; position: absolute; left: 0; }
+  `;
+  const style = document.createElement("style");
+  style.textContent = `
+    html[${LASSO}] [data-testid="Pencil-tool"] > svg { visibility: hidden; }
+    html[${LASSO}] [data-testid="Pencil-tool"] { position: relative; }
+    html[${LASSO}] [data-testid="Pencil-tool"]::before { content: ""; position: absolute; inset: 0; margin: auto; width: 24px; height: 24px; background-color: var(--fpl-icon-color, var(--color-icon)); -webkit-mask: ${MASK} center / 24px no-repeat; mask: ${MASK} center / 24px no-repeat; }
+    html[${LASSO}="active"] canvas[${CANVAS}] { cursor: ${CURSOR} !important; }
     [${LASSO}="other"][data-ligma-place="after"] { border-top: 1px solid var(--color-border); margin-top: 8px; }
     [${LASSO}="other"][data-ligma-place="before"] { border-bottom: 1px solid var(--color-border); margin-bottom: 8px; }
-    html:not([${LASSO}="active"]) :is([${LASSO}="stroke"], [${LASSO}="remove"], [${LASSO}="other"], [${LASSO}="remove-style"]) { display: none !important; }
+    ${["stroke", "remove", "other", "remove-style"].map((part) => `html:not([${LASSO}="active"]) [${LASSO}="${part}"]`).join(", ")} { display: none !important; }
     [${LASSO}="stroke"] { border-top: 1px solid var(--color-border); margin-top: 8px; }
     [role="menu"]:has([${LASSO}][aria-checked="true"]) [role="menuitemradio"][aria-checked="true"]:not([${LASSO}]) > span > svg:first-child { visibility: hidden; }
     [${LASSO}="overlay"] { position: absolute; pointer-events: none; overflow: visible; z-index: 1; }

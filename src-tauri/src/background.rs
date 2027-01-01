@@ -245,13 +245,12 @@ mod vision {
 /// size, which are scaled back to the image as its alpha
 #[cfg(birefnet)]
 mod birefnet {
-    use std::io::Cursor;
     use std::path::Path;
     use std::sync::Arc;
 
     use base64::Engine;
     use image::imageops::{self, FilterType};
-    use image::{DynamicImage, GrayImage, ImageDecoder, ImageEncoder, ImageReader, RgbaImage};
+    use image::{GrayImage, ImageEncoder};
     use ort::session::builder::AutoDevicePolicy;
     use ort::session::{RunOptions, Session};
     use ort::value::TensorRef;
@@ -277,25 +276,10 @@ mod birefnet {
         cut_out(&folder, tab, job, bytes)
     }
 
-    /// The image in `bytes`, turned as its orientation says, as Figma shows
-    /// it, and its color profile
-    fn decode(bytes: &[u8]) -> Result<(RgbaImage, Option<Vec<u8>>), Failure> {
-        let mut decoder = ImageReader::new(Cursor::new(bytes))
-            .with_guessed_format()
-            .map_err(failed)?
-            .into_decoder()
-            .map_err(failed)?;
-        let orientation = decoder.orientation().map_err(failed)?;
-        let profile = decoder.icc_profile().ok().flatten();
-        let mut image = DynamicImage::from_decoder(decoder).map_err(failed)?;
-        image.apply_orientation(orientation);
-        Ok((image.into_rgba8(), profile))
-    }
-
     /// The model is loaded for each image and let go after, as it takes
     /// hundreds of MB. Cancelling the job stops it as it runs
     fn cut_out(folder: &Path, tab: u32, job: u64, bytes: &[u8]) -> Result<String, Failure> {
-        let (mut image, profile) = decode(bytes)?;
+        let (mut image, profile) = crate::models::decode(bytes).map_err(failed)?;
         let (width, height) = image.dimensions();
         let plane = (SIDE * SIDE) as usize;
         let mut input = vec![0f32; 3 * plane];

@@ -1,7 +1,7 @@
 // Tauri's windows and webviews in Electron, run by the app's Rust process (see src/host.rs).
 // Messages come and go on fd 3, each an 8-byte header (JSON length, body length, both u32
 // little-endian), the JSON and a body. Questions the app must answer before Electron can go
-// on (may this page navigate, open a window, download) go on fd 4, where Electron waits for
+// on (may this page navigate or open a window, does the app take a key) go on fd 4, where Electron waits for
 // the answer, as Tauri's handlers for them answer at once
 'use strict'
 

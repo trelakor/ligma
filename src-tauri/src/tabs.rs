@@ -3,14 +3,14 @@
 //! active one is visible
 //!
 //! Hidden tabs are wound down to save memory, since every loaded Figma file
-//! keeps its whole editor in RAM. On hide (Windows) WebView2 is asked to trim
-//! memory. After `SUSPEND_AFTER` the page is frozen (on macOS that saves
-//! CPU, not memory). After the
-//! user's `sleepTabsAfterMinutes` the webview is closed ("asleep") and
-//! reloads from its last URL when selected. Only the user's
-//! `maxHiddenTabsLoaded` most recently hidden tabs stay loaded, Home counting
-//! as the oldest; the rest go to sleep right away. On macOS and Linux, which have no trimming, tabs go to
-//! sleep sooner while the system is short of memory.
+//! keeps its whole editor in RAM. While Windows is short of RAM they're moved
+//! out of it (`trim_hidden`). After `SUSPEND_AFTER` the page is frozen (on
+//! macOS that saves CPU, not memory). After the user's
+//! `sleepTabsAfterMinutes` the webview is closed ("asleep") and reloads from
+//! its last URL when selected. Only the user's `maxHiddenTabsLoaded` most
+//! recently hidden tabs stay loaded, Home counting as the oldest; the rest go
+//! to sleep right away. On macOS and Linux, which have no trimming, tabs go
+//! to sleep sooner while the system is short of memory.
 //! Freezing and closing only happen when `CAN_REST_JS` says no work would be
 //! lost. With `reloadSnapshots` on macOS, a tab's last image is kept when
 //! it's hidden and shown in its place while it reloads after sleep, until
@@ -41,6 +41,11 @@ use tauri::{
 };
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_opener::OpenerExt;
+
+use crate::preview::Cut;
+
+#[cfg(all(test, windows))]
+mod shuffled;
 
 /// At 100% interface scale; it grows with the scale
 pub const TAB_BAR_HEIGHT: f64 = 38.0;
@@ -208,12 +213,13 @@ const MAIN_MENU_JS: &str = r#"(() => {
       if (parseFloat(value)) next.style.setProperty(`${box}-${side}`, value);
     }
   };
+  const MENU = '[role="menu"]';
   const hide = (root) => {
     // An item, its label as it comes in, or a menu
     const items = [root.closest(ITEM), ...root.querySelectorAll(ITEM)];
     for (const item of items) {
       if (!item || item.hasAttribute("data-ligma-hidden")) continue;
-      if (!item.closest('[role="menu"]') || !HIDE.has(item.textContent.trim())) continue;
+      if (!item.closest(MENU) || !HIDE.has(item.textContent.trim())) continue;
       // Before it's hidden, while its spacing still shows
       const computed = getComputedStyle(item);
       if (!visible(item, "previousElementSibling")) handOver(item, computed, "nextElementSibling", "top");
@@ -222,6 +228,7 @@ const MAIN_MENU_JS: &str = r#"(() => {
     }
   };
   new MutationObserver((records) => {
+    if (!window.__ligmaDom.find(MENU)) return;
     for (const record of records) {
       for (const node of record.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) hide(node);
     }
@@ -349,6 +356,10 @@ struct Tab {
     /// toolbars (see `CROP_JS`), for the preview to show
     #[serde(skip)]
     crop: Option<[f64; 4]>,
+    /// `snapshot` is only what the preview's card shows (see
+    /// `cut_snapshots`)
+    #[serde(skip)]
+    cut: bool,
     /// Reloading behind its snapshot: the webview stays hidden until
     /// `READY_JS` says the file is drawn
     #[serde(skip)]
@@ -360,6 +371,10 @@ struct Tab {
     /// in the page meanwhile: on macOS WebKit would throw and abort Ligma
     #[serde(skip)]
     suspended: bool,
+    /// Moved out of RAM since it was hidden (see `trim_hidden`)
+    #[cfg(windows)]
+    #[serde(skip)]
+    trimmed: bool,
     /// Label of the window it's in
     #[serde(skip)]
     window: String,
@@ -373,6 +388,9 @@ struct TabState {
     actives: HashMap<String, u32>,
     /// Each window's tab that was active before its active one
     previous: HashMap<String, u32>,
+    /// Windows closed with their last tab, which can be found for a moment
+    /// after, though no tab may go there
+    closing: HashSet<String>,
     /// Each window's split view, if any: its tabs in the first and second
     /// half (see split.rs)
     splits: HashMap<String, [u32; 2]>,
@@ -467,6 +485,11 @@ impl TabState {
                 tab.snapshot = None;
             }
         }
+    }
+
+    /// Whether `tab` shows its snapshot, whole, while it wakes from sleep
+    fn wakes_behind(&self, tab: &Tab) -> bool {
+        self.snapshots && tab.file_key.is_some()
     }
 
     /// The focused window's active tab
@@ -603,8 +626,11 @@ pub fn restore(app: &AppHandle, settings: &crate::settings::Settings) -> tauri::
                 url,
                 hidden_since: None,
                 suspended: false,
+                #[cfg(windows)]
+                trimmed: false,
                 snapshot: None,
                 crop: None,
+                cut: false,
                 revealing: false,
                 window: MAIN.to_owned(),
             });
@@ -818,15 +844,291 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
             url: url.clone(),
             hidden_since: None,
             suspended: false,
+            #[cfg(windows)]
+            trimmed: false,
             snapshot: None,
             crop: None,
+            cut: false,
             revealing: false,
             window,
         });
         id
     };
-    create_webview(app, id, url)?;
+    if let Err(error) = create_webview(app, id, url) {
+        // Selecting it tries again
+        with_tab(app, id, |tab| tab.asleep = true);
+        push_state(app);
+        return Err(error);
+    }
     select(app, id)
+}
+
+/// A tab's webview that hasn't started loading this long after it's made
+/// never does: WebView2 leaves one now and then as Ligma starts, and the
+/// tab stays blank
+const START_TIMEOUT: Duration = Duration::from_secs(15);
+/// Times in a row a tab's webview is made again for not starting, or for
+/// WebView2 ending under it
+const REMAKES: u32 = 3;
+
+/// How long after a shown tab's webview couldn't be made it's tried again
+const MAKE_AGAIN: Duration = Duration::from_secs(1);
+
+/// A webview that lasted this long isn't made again in a row with the ones
+/// before. One that starts loading may still end each time it does
+const LASTED: Duration = Duration::from_secs(60);
+
+/// Each tab's last webview: how many have been made for it, when, whether
+/// the last has started loading, and how many times in a row it's been made
+/// again
+#[derive(Default)]
+struct Start {
+    made: u64,
+    at: Option<Instant>,
+    started: bool,
+    remade: u32,
+}
+
+static STARTS: std::sync::LazyLock<Mutex<HashMap<u32, Start>>> = std::sync::LazyLock::new(Default::default);
+
+/// Tab `id`'s webview is being made: which one it is
+fn starting(id: u32) -> u64 {
+    let mut starts = STARTS.lock().unwrap();
+    let start = starts.entry(id).or_default();
+    start.made += 1;
+    start.at = Some(Instant::now());
+    start.started = false;
+    start.made
+}
+
+/// Tab `id`'s webview has started loading
+fn started(id: u32) {
+    if let Some(start) = STARTS.lock().unwrap().get_mut(&id) {
+        start.started = true;
+    }
+}
+
+/// Whether tab `id`'s webview, which can't show anything, is made again,
+/// rather than having been too many times in a row
+fn may_remake(id: u32) -> bool {
+    STARTS.lock().unwrap().get_mut(&id).is_none_or(|start| {
+        if start.started && start.at.is_some_and(|at| at.elapsed() >= LASTED) {
+            start.remade = 0;
+        }
+        start.remade += 1;
+        start.remade <= REMAKES
+    })
+}
+
+/// Makes tab `id`'s webview again if the one made as `made` hasn't
+/// started loading in `START_TIMEOUT`
+fn watch_start(app: &AppHandle, id: u32, made: u64) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(START_TIMEOUT);
+        let stuck = STARTS.lock().unwrap().get(&id).is_some_and(|start| start.made == made && !start.started);
+        if stuck && with_tab(&app, id, |tab| !tab.asleep).unwrap_or(false) {
+            remake(&app, id, "didn't start loading");
+        }
+    });
+}
+
+/// Closes tab `id`'s webview, which can't show anything, and makes it
+/// again as waking the tab from sleep does, now if it's shown, else once
+/// it's selected
+fn remake(app: &AppHandle, id: u32, why: &str) {
+    let app = app.clone();
+    let why = why.to_string();
+    // Off the main thread, where WebView2's events come, as making a
+    // webview there would block on itself
+    std::thread::spawn(move || {
+        let again = may_remake(id);
+        match again {
+            true => log::warn!("tab {id} {why}, so its webview is made again"),
+            false => log::warn!("tab {id} {why} again, so it's asleep till it's selected"),
+        }
+        let url = app.get_webview(&label(id)).and_then(|webview| webview.url().ok()).filter(is_figma);
+        close_webview(&app, &label(id));
+        let window = with_tab(&app, id, |tab| {
+            tab.asleep = true;
+            tab.loading = false;
+            tab.suspended = false;
+            tab.revealing = false;
+            if let Some(url) = url {
+                tab.url = url;
+            }
+            tab.window.clone()
+        });
+        let Some(window) = window else { return };
+        // One at a time, as each half of a split view selects itself and then
+        // the active one again
+        static WAKING: Mutex<()> = Mutex::new(());
+        let _waking = WAKING.lock().unwrap();
+        let (active, shown) = {
+            let state = app.state::<Tabs>();
+            let state = state.inner().0.lock().unwrap();
+            let active = state.active_in(&window);
+            (active, active == id || state.splits.get(&window).is_some_and(|pair| pair.contains(&id)))
+        };
+        if shown && again {
+            let _ = select(&app, id);
+            if active != id {
+                let _ = select(&app, active);
+            }
+        } else {
+            push_state(&app);
+        }
+    });
+}
+
+/// Closes webview `label`, and waits for it to be gone, as its label's taken
+/// till then
+fn close_webview(app: &AppHandle, label: &str) {
+    let Some(webview) = app.get_webview(label) else { return };
+    let _ = webview.close();
+    for _ in 0..50 {
+        if app.get_webview(label).is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Sets up window `label`'s tab bar, `bar`
+fn set_up_bar(app: &AppHandle, label: &str, bar: &Webview) -> tauri::Result<()> {
+    bar.set_auto_resize(false)?;
+    bar.set_zoom(scale(app))?;
+    #[cfg(windows)]
+    {
+        crate::webview2::add_tab_shortcuts(bar);
+        let (app, label) = (app.clone(), label.to_owned());
+        crate::webview2::on_process_failed(bar, move || remake_bar(&app, &label));
+    }
+    #[cfg(not(windows))]
+    let _ = label;
+    Ok(())
+}
+
+/// Makes window `label`'s tab bar again, once WebView2 has ended under it.
+/// Without it there's no moving, closing or using the window
+#[cfg(windows)]
+fn remake_bar(app: &AppHandle, label: &str) {
+    let (app, label) = (app.clone(), label.to_owned());
+    // Off the main thread, as in `remake`
+    std::thread::spawn(move || {
+        log::warn!("window {label} lost WebView2, so its tab bar is made again");
+        if label == MAIN {
+            close_popups(&app);
+        }
+        // Again for as long as it takes, as when it ends each time it starts
+        while app.get_window(&label).is_some() {
+            close_webview(&app, &label);
+            let wait = BARS.lock().unwrap().entry(label.clone()).or_default().wait(Instant::now());
+            std::thread::sleep(wait);
+            let Some(window) = app.get_window(&label) else { break };
+            let made = content_size(&app, &window).and_then(|size| {
+                // `fit_tab_bar` has it as high as it's to be
+                let bounds = tauri::Rect { position: LogicalPosition::new(0.0, 0.0).into(), size: size.into() };
+                let bar = WebviewBuilder::new(&label, WebviewUrl::App("index.html".into())).bounds(bounds);
+                let bar = crate::webview2::add_child(&window, bar)?;
+                // Under the tabs, as the one made with the window is
+                crate::webview2::lower(&bar);
+                set_up_bar(&app, &label, &bar)
+            });
+            BARS.lock().unwrap().entry(label.clone()).or_default().made = Some(Instant::now());
+            match made {
+                Ok(()) => return fit_tab_bar(&app, &label),
+                Err(error) => log::warn!("the tab bar couldn't be made again: {error}"),
+            }
+        }
+        BARS.lock().unwrap().remove(&label);
+    });
+}
+
+/// When a window's tab bar was made again last, and how long that waits
+#[cfg(windows)]
+#[derive(Default)]
+struct Remade {
+    made: Option<Instant>,
+    wait: Duration,
+}
+
+#[cfg(windows)]
+static BARS: Mutex<std::collections::BTreeMap<String, Remade>> = Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(windows)]
+impl Remade {
+    /// How long to wait till it's made again, once it has ended at `now`: not
+    /// at all where it lasted, else longer each time, so one that ends as
+    /// soon as it's there doesn't keep the computer busy
+    fn wait(&mut self, now: Instant) -> Duration {
+        self.wait = match self.made {
+            Some(made) if now.duration_since(made) < LASTED => (self.wait * 2).clamp(Duration::from_secs(1), Duration::from_secs(30)),
+            _ => Duration::ZERO,
+        };
+        self.wait
+    }
+}
+
+/// Closes Ligma's windows other than those with tabs, each made again once
+/// it's next wanted: for when the main window goes, or WebView2 has ended
+/// under them
+pub fn close_popups(app: &AppHandle) {
+    crate::tab_menu::close(app);
+    crate::preview::close(app);
+    crate::launcher::close(app);
+    crate::emoji_picker::close(app);
+    crate::split::close(app);
+    crate::prompt::close_all(app);
+    crate::settings::close(app);
+}
+
+/// A page's script as it's given to the page, which holds on to the text of
+/// it for as long as it's open. In ASCII, as one other character in it has
+/// the browser keep all of it at two bytes a character, 1.4 MB more a tab with
+/// every setting on. And with nothing on the lines that are only a comment,
+/// but the lines still there, for the numbers in errors
+pub fn lean(script: &str) -> String {
+    let mut lean = String::with_capacity(script.len());
+    for line in script.split_inclusive('\n') {
+        let text = line.trim_start();
+        if text.starts_with("//") && !text.starts_with("//#") {
+            lean.push_str(if line.ends_with('\n') { "\n" } else { "" });
+            continue;
+        }
+        for c in line.chars() {
+            if c.is_ascii() {
+                lean.push(c);
+            } else {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    lean.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+    }
+    lean
+}
+
+/// What a tab's page runs as it starts, in order, each `lean`
+#[derive(Default)]
+struct PageScripts(Vec<String>);
+
+impl PageScripts {
+    fn page_script(mut self, script: impl AsRef<str>) -> Self {
+        self.0.push(lean(script.as_ref()));
+        self
+    }
+
+    /// As one on Windows, where each is a round trip to WebView2 the main
+    /// thread waits on, seconds in all on a slow or busy computer. One that
+    /// fails leaves the others be, as it does on its own
+    fn add_to<R: tauri::Runtime>(self, builder: WebviewBuilder<R>) -> WebviewBuilder<R> {
+        #[cfg(windows)]
+        let scripts = [self.0.iter().map(|script| format!("try {{\n{script}\n}} catch (error) {{ reportError(error) }}\n")).collect::<String>()];
+        #[cfg(not(windows))]
+        let scripts = self.0;
+        scripts.into_iter().fold(builder, |builder, script| builder.initialization_script(script))
+    }
 }
 
 /// Loads tab `id`'s webview, for a new tab or one waking from sleep or
@@ -835,16 +1137,22 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     let window = with_tab(app, id, |tab| tab.window.clone())
         .and_then(|label| app.get_window(&label))
         .or_else(|| app.get_window(MAIN))
-        .expect("main window exists");
+        // Gone as Ligma quits
+        .ok_or(tauri::Error::WindowNotFound)?;
+    let made = starting(id);
+    #[cfg(all(test, windows))]
+    let (url, made_up) = shuffled::made_up(url);
     let (nav_app, popup_app, title_app) = (app.clone(), app.clone(), app.clone());
     // Ligma's home page, which Home may load whatever the setting was when
     // it was made, as may a new tab
     let home_page = id == HOME_ID || crate::new_home::is_url(&url);
-    #[allow(unused_mut)]
     let mut builder = WebviewBuilder::new(label(id), WebviewUrl::External(url))
         // Let Figma receive HTML5 drag-and-drop (image/file imports)
         .disable_drag_drop_handler()
-        .on_navigation(move |url| on_navigation(&nav_app, id, url))
+        .on_navigation(move |url| {
+            started(id);
+            on_navigation(&nav_app, id, url)
+        })
         .on_new_window(move |url, _| {
             on_new_window(&popup_app, id, url);
             NewWindowResponse::Deny
@@ -855,6 +1163,8 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         })
         // In case a new page starts at the default zoom
         .on_page_load(move |webview, payload| {
+            started(id);
+            crate::native_renderer::page_loads();
             if let PageLoadEvent::Finished = payload.event() {
                 let _ = webview.set_zoom(scale(webview.app_handle()));
                 crate::plugins::push_to(&webview);
@@ -862,52 +1172,73 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
                 crate::effects::on_page_load(&webview, id);
                 finish_loading(webview.app_handle(), id);
             }
-        })
-        .initialization_script(BEFOREUNLOAD_JS)
-        .initialization_script(crate::file_load::PAGE_JS)
-        .initialization_script(crate::figma_flags::page_js())
-        .initialization_script(crate::auth::PAGE_JS)
-        .initialization_script(NEW_WINDOW_JS)
-        .initialization_script(MAIN_MENU_JS)
-        .initialization_script(DESKTOP_APP_JS)
-        .initialization_script(crate::plugins::page_js())
-        .initialization_script(crate::appearance::page_js(app))
-        .initialization_script(crate::loading_logo::PAGE_JS)
-        .initialization_script(crate::modules::PAGE_JS)
-        .initialization_script(crate::layers::page_js())
-        .initialization_script(crate::frame_colors::page_js())
-        .initialization_script(crate::home::page_js())
-        .initialization_script(crate::new_home::SETTINGS_JS)
-        .initialization_script(crate::toolbar::page_js())
-        .initialization_script(crate::keyboard::page_js())
-        .initialization_script(crate::adjustments::page_js())
-        .initialization_script(crate::color_adjustments::page_js())
-        .initialization_script(crate::ai_actions::page_js())
-        .initialization_script(crate::three_d::page_js())
-        .initialization_script(crate::copy_code::page_js())
-        .initialization_script(crate::lasso::page_js())
-        .initialization_script(crate::effects::page_js(id))
-        .initialization_script(crate::page_avatars::PAGE_JS)
-        .initialization_script(crate::mcp_bridge::PANEL_JS)
-        .initialization_script(crate::split::PAGE_JS)
-        .initialization_script(crate::split::CARRY_JS)
-        .initialization_script(crate::view_state::PAGE_JS);
+        });
+    let mut scripts = PageScripts::default()
+        .page_script(BEFOREUNLOAD_JS)
+        .page_script(crate::dom::PAGE_JS)
+        .page_script(crate::plugin_api::PAGE_JS)
+        .page_script(crate::unfinished::PAGE_JS)
+        // Before those that keep a press for themselves, as the lasso does, as
+        // one focuses its half of a split whoever takes it
+        .page_script(crate::split::PAGE_JS)
+        .page_script(crate::file_load::PAGE_JS)
+        .page_script(crate::figma_flags::page_js())
+        .page_script(crate::auth::PAGE_JS)
+        .page_script(NEW_WINDOW_JS)
+        .page_script(MAIN_MENU_JS)
+        .page_script(DESKTOP_APP_JS)
+        .page_script(crate::plugins::page_js())
+        .page_script(crate::appearance::page_js(app))
+        .page_script(crate::loading_logo::PAGE_JS)
+        .page_script(crate::modules::page_js())
+        .page_script(crate::layers::page_js())
+        .page_script(crate::frame_colors::page_js())
+        .page_script(crate::home::page_js())
+        .page_script(crate::new_home::SETTINGS_JS)
+        .page_script(crate::toolbar::page_js())
+        .page_script(crate::keyboard::page_js())
+        .page_script(crate::adjustments::page_js())
+        .page_script(crate::color_adjustments::page_js())
+        .page_script(crate::ai_actions::page_js())
+        .page_script(crate::three_d::page_js())
+        .page_script(crate::copy_code::page_js())
+        .page_script(crate::lasso::page_js())
+        .page_script(crate::effects::page_js(id))
+        .page_script(crate::page_avatars::PAGE_JS)
+        .page_script(crate::mcp_bridge::PANEL_JS)
+        .page_script(crate::split::CARRY_JS)
+        .page_script(crate::view_state::PAGE_JS)
+        .page_script(crate::image_cache::page_js());
     if home_page {
-        builder = builder.initialization_script(crate::new_home::page_js());
+        scripts = scripts.page_script(crate::new_home::page_js());
+    }
+    // Figma's canvas drawn by Ligma, under a transparent page
+    #[cfg(windows)]
+    if crate::settings::current(app).experimental {
+        scripts = scripts.page_script(crate::native_renderer::GPU_COUNT_JS);
+    }
+    #[cfg(windows)]
+    let hooked = crate::native_renderer::hooks_tabs(app);
+    #[cfg(windows)]
+    if hooked {
+        if crate::native_renderer::leaves_worker_idle() {
+            scripts = scripts.page_script(crate::native_renderer::IDLE_WORKER_JS);
+        }
+        scripts = scripts.page_script(crate::native_renderer::PAGE_HOOK_JS).page_script(crate::native_renderer::OUTLINES_JS);
+        if crate::native_renderer::lets_go_of_image_files() {
+            scripts = scripts.page_script(crate::native_renderer::IMAGE_FILES_JS);
+        }
+        builder = builder.transparent(true);
     }
     #[cfg(target_os = "macos")]
     {
-        builder = builder
-            .user_agent(USER_AGENT)
-            .initialization_script(NEW_TAB_JS)
-            .initialization_script(TEXT_UNDO_JS);
+        builder = builder.user_agent(USER_AGENT);
+        scripts = scripts.page_script(NEW_TAB_JS).page_script(TEXT_UNDO_JS);
     }
     // Chromium on Windows (WebView2) and Linux (Electron)
     #[cfg(not(target_os = "macos"))]
     {
-        builder = builder
-            .initialization_script(LOCAL_NETWORK_ACCESS_JS)
-            .initialization_script(TITLE_EMOJI_JS);
+        scripts = scripts.page_script(LOCAL_NETWORK_ACCESS_JS).page_script(TITLE_EMOJI_JS);
     }
     #[cfg(target_os = "linux")]
     {
@@ -915,7 +1246,21 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         crate::electron::add_tab_drops(builder.runtime_specific_attributes_mut(), app, &label(id));
     }
     let background = page_background(app, with_tab(app, id, |tab| tab.kind).unwrap_or("page"));
-    let webview = window.add_child(builder.background_color(background).bounds(tab_bounds(app, &window)?))?;
+    // Ligma's renderer draws behind the page, so it stays transparent
+    if !crate::native_renderer::hooks_tabs(app) {
+        builder = builder.background_color(background);
+    }
+    let size = content_size(app, &window)?;
+    let builder = scripts.add_to(builder).bounds(tab_bounds(app, &window)?);
+    let webview = add_child(&window, builder)?;
+    crate::split::made_again(id);
+    // The window may have been sized meanwhile, which laid out only those there
+    let (fitted, fitted_app, in_window) = (webview.clone(), app.clone(), window.clone());
+    app.run_on_main_thread(move || {
+        if content_size(&fitted_app, &in_window).is_ok_and(|now| now != size) {
+            let _ = tab_bounds(&fitted_app, &in_window).and_then(|bounds| fitted.set_bounds(bounds));
+        }
+    })?;
     #[cfg(target_os = "macos")]
     crate::wkwebview::set_background(&webview, background);
     webview.set_zoom(scale(app))?;
@@ -926,11 +1271,30 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     }
     #[cfg(windows)]
     {
+        crate::native_renderer::webview_made(webview.label(), hooked);
         crate::webview2::drop_request_filters(&webview);
         crate::three_d::listen(&webview);
         crate::webview2::add_tab_shortcuts(&webview);
         crate::webview2::allow_downloads(&webview);
+        let gone_app = app.clone();
+        crate::webview2::on_process_failed(&webview, move || remake(&gone_app, id, "lost WebView2 or its page"));
     }
+    #[cfg(all(test, windows))]
+    if let Some(page) = made_up {
+        shuffled::load(&webview, page);
+    }
+    // Closed, or moved to another window, while there was no webview to do it
+    // to yet
+    match with_tab(app, id, |tab| tab.window.clone()) {
+        None => return webview.close(),
+        Some(now) if now != window.label() => {
+            if let Some(now) = app.get_window(&now) {
+                put_in(app, &webview, &now)?;
+            }
+        }
+        _ => {}
+    }
+    watch_start(app, id, made);
     Ok(())
 }
 
@@ -1149,7 +1513,6 @@ fn tab_title(title: &str, kind: &str) -> String {
 /// Makes tab `id` the active one of its window, and that window the
 /// focused one
 pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let (window, previous, wake, resume, snapshot, split, unsplit) = {
         let mut state = app.state::<Tabs>().inner().0.lock().unwrap();
         // Previews keep snapshots too; only `reloadSnapshots` shows them here
@@ -1158,6 +1521,10 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
             return Ok(());
         };
         tab.hidden_since = None;
+        #[cfg(windows)]
+        {
+            tab.trimmed = false;
+        }
         // On macOS resuming takes a round trip; `suspended` stays set until
         // the page runs again
         let resume = if cfg!(target_os = "macos") {
@@ -1168,7 +1535,7 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
         let wake = std::mem::take(&mut tab.asleep).then(|| tab.url.clone());
         tab.loading |= wake.is_some();
         // Waking with a snapshot: show it while the page loads
-        tab.revealing |= snapshots && wake.is_some() && tab.snapshot.is_some() && tab.file_key.is_some();
+        tab.revealing |= snapshots && wake.is_some() && tab.snapshot.is_some() && !tab.cut && tab.file_key.is_some();
         // Kept otherwise, for the tab's preview once it's hidden again
         let snapshot = tab.snapshot.clone().filter(|_| tab.revealing);
         let window = tab.window.clone();
@@ -1211,26 +1578,30 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
         fit_tab_bar(app, &window);
     }
     show_snapshot(app, &window, snapshot.as_deref());
+    let woken = wake.is_some();
     if let Some(url) = wake {
-        // Fails if the old webview is still closing. Stay asleep, so
-        // selecting the tab again retries
+        // Fails if the old webview is still closing, or as WebView2 ends.
+        // Stay asleep, so selecting the tab again retries
         if create_webview(app, id, url).is_err() {
             with_tab(app, id, |tab| {
                 tab.asleep = true;
                 tab.loading = false;
                 tab.revealing = false;
             });
+            // It's blank till then, so that's done for it while it's shown
+            let app = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(MAKE_AGAIN);
+                if with_tab(&app, id, |tab| tab.asleep).unwrap_or(false) {
+                    remake(&app, id, "couldn't be made");
+                }
+            });
         } else if snapshot.is_some() {
             reveal_when_ready(app, id);
         }
     }
+    show_or_hide(app, vec![id])?;
     if let Some(webview) = app.get_webview(&label(id)) {
-        if snapshot.is_some() {
-            webview.hide()?;
-        } else {
-            webview.show()?;
-            webview.set_focus()?;
-        }
         #[cfg(windows)]
         crate::webview2::on_shown(&webview);
         #[cfg(target_os = "linux")]
@@ -1267,42 +1638,81 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
         }
     }
     sync_theme(app);
+    // Chromium can't be relied on to capture a webview it's hiding; on Windows
+    // and Linux the tab bar has `capture_active` take it beforehand
+    #[cfg(target_os = "macos")]
     for &previous in &previous {
         if let Some(webview) = app.get_webview(&label(previous)) {
-            // Chromium can't be relied on to capture a webview it's hiding;
-            // on Windows and Linux the tab bar has `capture_active` take it
-            // beforehand
-            #[cfg(target_os = "macos")]
             capture(app, previous, &webview);
-            webview.hide()?;
-            #[cfg(windows)]
-            crate::webview2::on_hidden(&webview);
         }
     }
+    show_or_hide(app, previous.clone())?;
+    crate::native_renderer::tab_shown();
     // A tab past `max_hidden` sleeps now, not at the next timer tick
     if !previous.is_empty() {
         rest_idle(app);
     }
-    if split.is_some() {
+    if let Some(pair) = split {
+        // The other half slept too, as in a game, and would leave this one
+        // over all of the window. Once, so one that can't be had is let be
+        let asleep = |id: u32| with_tab(app, id, |tab| tab.asleep).unwrap_or(false);
+        let other = pair.into_iter().find(|&other| other != id && woken && !asleep(id) && asleep(other));
+        if let Some(other) = other {
+            select(app, other)?;
+            return select(app, id);
+        }
         layout_split(app, &window);
     }
     push_state(app);
     Ok(())
 }
 
+/// Shows the webviews of those of tabs `ids` that are to be on screen and
+/// hides the others, by how it is once the main thread gets to it, so where
+/// two are selected at once the one it ends with is all that shows
+fn show_or_hide(app: &AppHandle, ids: Vec<u32>) -> tauri::Result<()> {
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        for id in ids {
+            let Some(webview) = handle.get_webview(&label(id)) else { continue };
+            let (shown, active) = {
+                let state = handle.state::<Tabs>();
+                let state = state.inner().0.lock().unwrap();
+                let Some(tab) = state.tabs.iter().find(|tab| tab.id == id) else { continue };
+                let (active, split) = (state.is_active(tab), state.splits.get(&tab.window).is_some_and(|pair| pair.contains(&id)));
+                // Its snapshot's in its place till it's drawn
+                let behind = tab.revealing && tab.snapshot.is_some();
+                ((active || split) && !behind, active)
+            };
+            let _ = if shown { webview.show() } else { webview.hide() };
+            if shown && active {
+                let _ = webview.set_focus();
+            }
+        }
+    })
+}
+
 /// Splits window `window` between tabs `first` and `second`, in that
 /// order, and focuses `focus`, one of them. Both must be file tabs in it,
 /// and neither Home
 fn split_pair(app: &AppHandle, window: &str, first: u32, second: u32, focus: u32) -> tauri::Result<()> {
-    {
-        let state = app.state::<Tabs>().inner().0.lock().unwrap();
-        let fits = |id: u32| state.tabs_in(window).any(|tab| tab.id == id && tab.file_key.is_some());
-        if !state.split_view || first == second || first == HOME_ID || second == HOME_ID || !fits(first) || !fits(second) {
-            return Ok(());
-        }
+    let fits = |state: &TabState| {
+        let fits = |id: u32| id != HOME_ID && state.tabs_in(window).any(|tab| tab.id == id && tab.file_key.is_some());
+        state.split_view && first != second && fits(first) && fits(second)
+    };
+    if !fits(&app.state::<Tabs>().inner().0.lock().unwrap()) {
+        return Ok(());
     }
     end_split(app, window);
-    app.state::<Tabs>().inner().0.lock().unwrap().splits.insert(window.to_owned(), [first, second]);
+    {
+        let mut state = app.state::<Tabs>().inner().0.lock().unwrap();
+        // One may have been closed or moved meanwhile
+        if !fits(&state) {
+            return Ok(());
+        }
+        state.splits.insert(window.to_owned(), [first, second]);
+    }
+    crate::split::begun();
     fit_tab_bar(app, window);
     // Each selected in turn, so both are awake and shown
     select(app, if focus == first { second } else { first })?;
@@ -1328,13 +1738,9 @@ fn end_split(app: &AppHandle, window: &str) {
     for tab in pair {
         if let Some(webview) = app.get_webview(&label(tab)) {
             crate::split::unclip(tab, &webview);
-            if Some(tab) == other {
-                let _ = webview.hide();
-                #[cfg(windows)]
-                crate::webview2::on_hidden(&webview);
-            }
         }
     }
+    let _ = show_or_hide(app, other.into_iter().collect());
     crate::split::hide_divider(app, window);
     fit_tab_bar(app, window);
     push_state(app);
@@ -1344,6 +1750,28 @@ fn end_split(app: &AppHandle, window: &str) {
 pub fn split_tabs(app: &AppHandle) -> Vec<u32> {
     let state = app.state::<Tabs>().inner().0.lock().unwrap();
     state.splits.values().flatten().copied().collect()
+}
+
+/// Whether the tab whose webview is `webview_label` is in a split view
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn in_split(app: &AppHandle, webview_label: &str) -> bool {
+    split_tabs(app).into_iter().any(|id| label(id) == webview_label)
+}
+
+/// Whether tab `focused` is its window's active tab, split with `other`, both
+/// under one set of panels or not
+pub fn is_split(app: &AppHandle, focused: u32, other: u32, uniform: bool) -> bool {
+    let state = app.state::<Tabs>().inner().0.lock().unwrap();
+    let pair = |(window, pair): (&String, &[u32; 2])| state.actives.get(window) == Some(&focused) && pair.contains(&focused) && pair.contains(&other);
+    state.uniform_split == uniform && state.splits.iter().any(pair)
+}
+
+/// Whether the tab whose webview is `webview_label` is its window's active
+/// tab, in whichever window
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_active_tab(app: &AppHandle, webview_label: &str) -> bool {
+    let state = app.state::<Tabs>().inner().0.lock().unwrap();
+    state.tabs.iter().any(|tab| label(tab.id) == webview_label && state.is_active(tab))
 }
 
 /// The other tab of the split view tab `id` is in, if any
@@ -1365,8 +1793,14 @@ fn end_splits_of(app: &AppHandle, ids: &[u32]) {
     }
 }
 
-/// Clips window `window`'s split tabs to their halves, for its focused one
+/// Clips window `window`'s split tabs to their halves, for its focused one. On
+/// the main thread, as in `layout`
 fn layout_split(app: &AppHandle, window: &str) {
+    let (handle, window) = (app.clone(), window.to_owned());
+    let _ = app.run_on_main_thread(move || layout_split_now(&handle, &window));
+}
+
+fn layout_split_now(app: &AppHandle, window: &str) {
     let found = {
         let state = app.state::<Tabs>().inner().0.lock().unwrap();
         state.splits.get(window).copied().and_then(|pair| {
@@ -1382,7 +1816,7 @@ fn layout_split(app: &AppHandle, window: &str) {
 }
 
 /// Lays out every split view again, for Figma's toolbar, menus and panels
-/// changing. Call every `split::LAYOUT_EVERY`
+/// changing (see `split::follow`)
 pub fn refresh_splits(app: &AppHandle) {
     let windows: Vec<String> = app.state::<Tabs>().inner().0.lock().unwrap().splits.keys().cloned().collect();
     for window in windows {
@@ -1412,8 +1846,14 @@ fn show_snapshot(app: &AppHandle, window: &str, snapshot: Option<&str>) {
 /// Sizes the tab bar's webview to the bar, or to the whole window while it
 /// shows a snapshot. Kept off the area under the bar otherwise: tab webviews
 /// lie on top of it there, and WebKit would never see the mouse leave the
-/// bar, leaving the last hovered tab highlighted
+/// bar, leaving the last hovered tab highlighted. On the main thread, as in
+/// `layout`
 fn fit_tab_bar(app: &AppHandle, label: &str) {
+    let (handle, label) = (app.clone(), label.to_owned());
+    let _ = app.run_on_main_thread(move || fit_tab_bar_now(&handle, &label));
+}
+
+fn fit_tab_bar_now(app: &AppHandle, label: &str) {
     let (Some(window), Some(bar)) = (app.get_window(label), app.get_webview(label)) else {
         return;
     };
@@ -1434,38 +1874,91 @@ fn fit_tab_bar(app: &AppHandle, label: &str) {
 /// for its preview. Skipped for Home, while frozen (WebKit can't) or
 /// reloading (the old image is better)
 fn capture(app: &AppHandle, id: u32, webview: &Webview) {
-    let wanted = {
+    // Whether it's kept whole, or None if it isn't at all
+    let whole = {
         let state = app.state::<Tabs>().inner().0.lock().unwrap();
-        let wanted = |tab: &Tab| {
-            let kept = state.previews || (state.snapshots && tab.file_key.is_some());
-            kept && tab.id != HOME_ID && !tab.asleep && !tab.suspended && !tab.revealing
-        };
-        state.tabs.iter().find(|tab| tab.id == id).is_some_and(wanted)
+        state.tabs.iter().find(|tab| tab.id == id).and_then(|tab| {
+            let whole = state.wakes_behind(tab);
+            let wanted = tab.id != HOME_ID && !tab.asleep && !tab.suspended && !tab.revealing;
+            (wanted && (state.previews || whole)).then_some(whole)
+        })
     };
-    if !wanted {
+    let Some(whole) = whole else {
         return;
-    }
+    };
     // Measured alongside, not first: on macOS the image must be taken
     // before the webview is hidden
     let crop_app = app.clone();
+    let (measured, crop) = std::sync::mpsc::channel();
     let _ = webview.eval_with_callback(CROP_JS, move |json| {
         let crop = serde_json::from_str::<Option<[f64; 4]>>(&json).ok().flatten();
         with_tab(&crop_app, id, |tab| tab.crop = crop);
+        let _ = measured.send(crop);
     });
-    let app = app.clone();
-    let keep = move |url: String| {
-        with_tab(&app, id, |tab| tab.snapshot = Some(url));
+    let keep_app = app.clone();
+    let keep = move |url: String, cut: bool| {
+        with_tab(&keep_app, id, |tab| {
+            tab.snapshot = Some(url);
+            tab.cut = cut;
+        });
     };
     #[cfg(target_os = "macos")]
     crate::wkwebview::snapshot(webview, move |url| {
         if let Some(url) = url {
-            keep(url);
+            keep(url, false);
         }
     });
     #[cfg(windows)]
-    crate::webview2::capture(webview, keep);
+    {
+        let app = app.clone();
+        let cut = move || {
+            // As it was last, if the page is too busy to say
+            let crop = crop.recv_timeout(Duration::from_secs(1)).unwrap_or_else(|_| with_tab(&app, id, |tab| tab.crop).flatten());
+            Cut { crop, px: sharpest(&app) }
+        };
+        crate::webview2::capture(webview, (!whole).then_some(cut), keep);
+    }
     #[cfg(target_os = "linux")]
-    crate::electron::capture(webview, keep);
+    crate::electron::capture(webview, move |url| keep(url, false));
+    #[cfg(not(windows))]
+    let _ = (crop, whole);
+}
+
+/// Cuts the images of hidden tabs, each as large as its window, down to what
+/// their previews show, unless waking them shows the image whole
+fn cut_snapshots(app: &AppHandle) {
+    let whole: Vec<(u32, String, Option<[f64; 4]>)> = {
+        let state = app.state::<Tabs>().inner().0.lock().unwrap();
+        let due = state.tabs.iter().filter(|tab| tab.hidden_since.is_some() && !tab.cut && !state.wakes_behind(tab));
+        due.filter_map(|tab| Some((tab.id, tab.snapshot.clone()?, tab.crop))).collect()
+    };
+    if whole.is_empty() {
+        return;
+    }
+    let px = sharpest(app);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        for (id, url, crop) in whole {
+            let Some(cut) = (Cut { crop, px }).of_url(&url) else {
+                continue;
+            };
+            with_tab(&app, id, |tab| {
+                // Not one taken since
+                if tab.snapshot.as_ref() == Some(&url) {
+                    tab.snapshot = Some(cut);
+                    tab.cut = true;
+                }
+            });
+        }
+    });
+}
+
+/// Most pixels a CSS pixel of Ligma's can take: on the sharpest screen, at
+/// the interface scale or 100%, whichever's larger. An image with enough for
+/// that will do wherever the card shows next
+fn sharpest(app: &AppHandle) -> f64 {
+    let screens = app.available_monitors().unwrap_or_default();
+    screens.iter().map(|screen| screen.scale_factor()).fold(1.0, f64::max) * scale(app).max(1.0)
 }
 
 /// Finds the open canvas in a Figma editor, as `[left, top, width, height]`
@@ -1540,8 +2033,9 @@ pub struct Preview {
     asleep: bool,
     /// Its last image (see `capture`), as a `data:` URL,
     image: Option<String>,
-    /// and the part of it to show (see `CROP_JS`)
+    /// and the part of it to show (see `CROP_JS`), unless it's cut to that
     crop: Option<[f64; 4]>,
+    cut: bool,
 }
 
 /// The preview of tab `id`, if it may be previewed (see `can_preview`)
@@ -1555,6 +2049,7 @@ pub fn preview(app: &AppHandle, id: u32) -> Option<Preview> {
         asleep: tab.asleep,
         image: tab.snapshot.clone(),
         crop: tab.crop,
+        cut: tab.cut,
     })
 }
 
@@ -1635,10 +2130,7 @@ fn reveal_when_ready(app: &AppHandle, id: u32) {
             state.actives.get(&window).is_some_and(|&active| active == id).then_some(window)
         };
         if let Some(window) = window {
-            if let Some(webview) = app.get_webview(&label(id)) {
-                let _ = webview.show();
-                let _ = webview.set_focus();
-            }
+            let _ = show_or_hide(&app, vec![id]);
             show_snapshot(&app, &window, None);
         }
     });
@@ -1676,8 +2168,16 @@ fn close_tabs(app: &AppHandle, ids: &[u32]) -> tauri::Result<()> {
         for window in &emptied {
             state.actives.remove(window);
         }
+        // At once, so whatever closes or moves it before it's selected has
+        // another selected in its place
+        for &id in &next {
+            let window = state.tabs.iter().find(|tab| tab.id == id).map(|tab| tab.window.clone());
+            state.actives.extend(window.map(|window| (window, id)));
+        }
         (next, emptied)
     };
+    // And any begun meanwhile, before they were gone
+    end_splits_of(app, &ids);
     for next in next {
         select(app, next)?;
     }
@@ -1685,11 +2185,10 @@ fn close_tabs(app: &AppHandle, ids: &[u32]) -> tauri::Result<()> {
         if let Some(webview) = app.get_webview(&label(id)) {
             webview.close()?;
         }
+        crate::native_renderer::tab_closed(&label(id));
     }
-    for window in emptied.iter().filter(|window| *window != MAIN) {
-        if let Some(window) = app.get_window(window) {
-            window.destroy()?;
-        }
+    for window in &emptied {
+        close_if_empty(app, window);
     }
     push_state(app);
     Ok(())
@@ -1736,17 +2235,25 @@ fn move_to_window(app: &AppHandle, id: u32, target: &str, index: usize, back: bo
     let (source, next) = {
         let mut state = app.state::<Tabs>().inner().0.lock().unwrap();
         let Some(from) = state.tabs.iter().position(|tab| tab.id == id && id != HOME_ID) else {
+            drop(state);
+            close_if_empty(app, target);
             return Ok(());
         };
         let source = state.tabs[from].window.clone();
+        if state.closing.contains(target) {
+            return Ok(());
+        }
         if source == target {
             drop(state);
             move_tab(app, id, index);
             return Ok(());
         }
         let next = (state.actives.get(&source) == Some(&id)).then(|| state.without(&source, id, back));
-        if next.is_some() {
-            state.actives.remove(&source);
+        // At once, as in `close_tabs`
+        match next {
+            Some(Some(next)) => _ = state.actives.insert(source.clone(), next),
+            Some(None) => _ = state.actives.remove(&source),
+            None => {}
         }
         let mut tab = state.tabs.remove(from);
         tab.window = target.to_owned();
@@ -1757,29 +2264,17 @@ fn move_to_window(app: &AppHandle, id: u32, target: &str, index: usize, back: bo
         // Hidden while it moves, so `select` shows it afresh in its new
         // window, rather than a stale image of it
         webview.hide()?;
-        // On the main thread: elsewhere `reparent` holds the webview's lock
-        // while it waits for the main thread, which hangs Ligma if the main
-        // thread needs the webview meanwhile (a title change, a move)
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (moving, to) = (webview.clone(), target_window.clone());
-        app.run_on_main_thread(move || {
-            let _ = tx.send(moving.reparent(&to));
-        })?;
-        rx.recv().map_err(|_| tauri::Error::FailedToReceiveMessage)??;
-        webview.set_bounds(tab_bounds(app, &target_window)?)?;
-        #[cfg(windows)]
-        crate::webview2::on_moved(&webview);
+        put_in(app, &webview, &target_window)?;
     }
     match next {
         Some(Some(next)) => select(app, next)?,
-        Some(None) if source != MAIN => {
-            if let Some(window) = app.get_window(&source) {
-                window.destroy()?;
-            }
-        }
-        _ => {}
+        Some(None) => _ = close_if_empty(app, &source),
+        None => {}
     }
     select(app, id)?;
+    if close_if_empty(app, target) {
+        return Ok(());
+    }
     // A new window is shown once it's ready, by `move_to_new_window`
     if target_window.is_visible()? {
         let _ = target_window.unminimize();
@@ -1787,6 +2282,55 @@ fn move_to_window(app: &AppHandle, id: u32, target: &str, index: usize, back: bo
     }
     push_state(app);
     Ok(())
+}
+
+/// Moves tab webview `webview` into `window`
+fn put_in(app: &AppHandle, webview: &Webview, window: &Window) -> tauri::Result<()> {
+    // On the main thread: elsewhere `reparent` holds the webview's lock
+    // while it waits for the main thread, which hangs Ligma if the main
+    // thread needs the webview meanwhile (a title change, a move)
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (moving, to, handle) = (webview.clone(), window.clone(), app.clone());
+    app.run_on_main_thread(move || {
+        let _ = tx.send(moving.reparent(&to).and_then(|()| moving.set_bounds(tab_bounds(&handle, &to)?)));
+    })?;
+    rx.recv().map_err(|_| tauri::Error::FailedToReceiveMessage)??;
+    #[cfg(windows)]
+    crate::webview2::on_moved(webview);
+    Ok(())
+}
+
+/// Closes the webviews of `window`, which is about to go. The runtime closes
+/// those there still with its list of windows held, and WebView2 hands over
+/// what's asked of a page as that goes, which ended Ligma where the answer had
+/// it look in the list
+fn close_webviews(window: &Window) {
+    for webview in window.webviews() {
+        let _ = webview.close();
+    }
+}
+
+/// Closes `window` without a word to it
+fn destroy(window: &Window) {
+    close_webviews(window);
+    let _ = window.destroy();
+}
+
+/// Closes window `label`, and says so, if it has no tabs, as when the one it
+/// was made for was closed on its way there
+fn close_if_empty(app: &AppHandle, label: &str) -> bool {
+    let empty = {
+        let mut state = app.state::<Tabs>().inner().0.lock().unwrap();
+        let empty = label != MAIN && state.tabs_in(label).next().is_none();
+        if empty {
+            state.closing.insert(label.to_owned());
+        }
+        empty
+    };
+    if let Some(window) = app.get_window(label).filter(|_| empty) {
+        destroy(&window);
+    }
+    empty
 }
 
 /// Where a window's first tab is held when it's dragged, in CSS pixels
@@ -1847,6 +2391,9 @@ fn move_to_new_window(
     let window = build_window(app, &label, size, false)?;
     window.set_position(position)?;
     move_to_window(app, id, &label, 0, back)?;
+    if close_if_empty(app, &label) {
+        return Ok(None);
+    }
     window.show()?;
     window.set_focus()?;
     // Fitted again to the size it has now it's shown
@@ -2238,6 +2785,14 @@ fn show_menu(app: &AppHandle, id: u32) -> tauri::Result<()> {
             ("discord-hide", "Hide File on Discord")
         }
     });
+    // While images are kept of chosen files (see image_cache.rs)
+    let images = file_key_of(app, id).and_then(|key| crate::image_cache::chosen(app, &key)).map(|chosen| {
+        if chosen {
+            ("images-drop", "Stop Caching Images")
+        } else {
+            ("images-keep", "Cache Images")
+        }
+    });
     // A file's emoji, picked under its tab (see emoji_picker.rs)
     let emoji = file_key_of(app, id).map(|_| {
         if with_tab(app, id, |tab| has_emoji(&tab.title)).unwrap_or(false) {
@@ -2266,6 +2821,9 @@ fn show_menu(app: &AppHandle, id: u32) -> tauri::Result<()> {
         }
         if discord.is_some() {
             items.extend([None, discord]);
+        }
+        if images.is_some() {
+            items.extend([None, images]);
         }
         items.extend([
             None,
@@ -2341,6 +2899,11 @@ pub fn on_menu(app: &AppHandle, item: &str) -> tauri::Result<()> {
                     origin.y as f64 + (GRIP.1 + 32.0) * px,
                 );
                 move_to_new_window(app, id, at, false)?;
+            }
+        }
+        "images-keep" | "images-drop" => {
+            if let Some(key) = file_key_of(app, id) {
+                crate::image_cache::choose(app, key, action == "images-keep");
             }
         }
         "discord-hide" | "discord-show" => {
@@ -2438,7 +3001,7 @@ pub fn snapshot_active(app: &AppHandle, done: impl FnOnce(Option<String>) + Send
     #[cfg(target_os = "macos")]
     crate::wkwebview::snapshot(&webview, done);
     #[cfg(windows)]
-    crate::webview2::capture(&webview, move |url| done(Some(url)));
+    crate::webview2::capture(&webview, None::<fn() -> Cut>, move |url, _| done(Some(url)));
     #[cfg(target_os = "linux")]
     crate::electron::capture(&webview, move |url| done(Some(url)));
 }
@@ -2527,12 +3090,37 @@ pub struct ActiveFile {
     pub webview: Webview,
 }
 
+/// The files open in tabs, asleep ones too, by key
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn open_files(app: &AppHandle) -> std::collections::HashSet<String> {
+    let state = app.state::<Tabs>().inner().0.lock().unwrap();
+    state.tabs.iter().filter_map(|tab| tab.file_key.clone()).collect()
+}
+
+/// The file open in the tab with webview `label`, by key
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn file_in(app: &AppHandle, webview: &str) -> Option<String> {
+    let state = app.state::<Tabs>().inner().0.lock().unwrap();
+    state.tabs.iter().find(|tab| label(tab.id) == webview)?.file_key.clone()
+}
+
 /// The focused window's active tab's file, if it shows a Figma file and
 /// can run JavaScript (not still resuming)
 pub fn active_file(app: &AppHandle) -> Option<ActiveFile> {
+    active_file_where(app, None)
+}
+
+/// As `active_file`, for window `window`'s active tab
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn active_file_in(app: &AppHandle, window: &str) -> Option<ActiveFile> {
+    active_file_where(app, Some(window))
+}
+
+fn active_file_where(app: &AppHandle, window: Option<&str>) -> Option<ActiveFile> {
     let (id, name, view, key, editor) = {
         let state = app.state::<Tabs>().inner().0.lock().unwrap();
-        let tab = state.tabs.iter().find(|tab| tab.id == state.active() && !tab.suspended)?;
+        let active = window.map_or_else(|| state.active(), |window| state.active_in(window));
+        let tab = state.tabs.iter().find(|tab| tab.id == active && !tab.suspended)?;
         let key = tab.file_key.clone()?;
         let mut name = tab.title.as_str();
         // "Presenter · <name>" and "Audience · <name>" in Slides
@@ -2603,6 +3191,9 @@ fn sleep_after(setting: Option<Duration>) -> Option<Duration> {
 /// Freezes or closes tabs that have been hidden long enough. Call
 /// periodically, and more often while `under_pressure`
 pub fn rest_idle(app: &AppHandle) {
+    #[cfg(windows)]
+    trim_hidden(app);
+    cut_snapshots(app);
     let now = Instant::now();
     let due: Vec<(u32, Instant, Rest, bool)> = {
         let state = app.state::<Tabs>().inner().0.lock().unwrap();
@@ -2659,13 +3250,39 @@ pub fn rest_idle(app: &AppHandle) {
     }
 }
 
-/// True while macOS reports memory pressure, when `rest_idle` should run
+/// True while the system is short of memory, when `rest_idle` should run
 /// more often than usual
 pub fn under_pressure() -> bool {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    return crate::pressure::current() != crate::pressure::Pressure::Normal;
-    #[cfg(windows)]
-    false
+    crate::pressure::current() != crate::pressure::Pressure::Normal
+}
+
+/// Moves hidden tabs out of RAM while the system is short of it. Not
+/// otherwise: it frees next to nothing for good, and a tab trimmed is slower
+/// to come back
+#[cfg(windows)]
+fn trim_hidden(app: &AppHandle) {
+    if !under_pressure() {
+        return;
+    }
+    let due: Vec<(u32, Instant)> = {
+        let state = app.state::<Tabs>().inner().0.lock().unwrap();
+        let due = state.tabs.iter().filter(|tab| !tab.asleep && !tab.suspended && !tab.trimmed);
+        due.filter_map(|tab| Some((tab.id, tab.hidden_since?))).collect()
+    };
+    for (id, since) in due {
+        let handle = app.clone();
+        // Where tabs are shown too, so one just selected isn't trimmed after
+        let _ = app.run_on_main_thread(move || {
+            let hidden = with_tab(&handle, id, |tab| {
+                let hidden = tab.hidden_since == Some(since) && !tab.asleep;
+                tab.trimmed |= hidden;
+                hidden
+            });
+            if let Some(webview) = handle.get_webview(&label(id)).filter(|_| hidden == Some(true)) {
+                crate::webview2::trim(&webview);
+            }
+        });
+    }
 }
 
 /// Applies `rest` to tab `id`, unless it was shown again after `since`
@@ -2874,6 +3491,15 @@ fn page_background(app: &AppHandle, kind: &str) -> Color {
 
 /// `page_background` for every tab, after the theme changed
 fn repaint_page_backgrounds(app: &AppHandle) {
+    if crate::native_renderer::hooks_tabs(app) {
+        return;
+    }
+    paint_page_backgrounds(app);
+}
+
+/// `page_background` for every tab, as the theme changes or Ligma's
+/// renderer, which they're see-through for, is turned off
+pub fn paint_page_backgrounds(app: &AppHandle) {
     let tabs: Vec<(u32, &'static str)> =
         app.state::<Tabs>().inner().0.lock().unwrap().tabs.iter().map(|tab| (tab.id, tab.kind)).collect();
     for (id, kind) in tabs {
@@ -2932,8 +3558,14 @@ pub fn apply_scale(app: &AppHandle) {
     layout(app);
 }
 
-/// Refits tab webviews to their windows. Call on resize
+/// Refits tab webviews to their windows. Call on resize. On the main thread,
+/// or a window sized meanwhile would be fitted to how it was
 pub fn layout(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || layout_now(&handle));
+}
+
+fn layout_now(app: &AppHandle) {
     for window in tab_windows(app) {
         let Ok(bounds) = tab_bounds(app, &window) else {
             continue;
@@ -2943,9 +3575,10 @@ pub fn layout(app: &AppHandle) {
                 let _ = webview.set_bounds(bounds);
             }
         }
-        fit_tab_bar(app, window.label());
+        fit_tab_bar_now(app, window.label());
     }
     crate::split::forget_placed();
+    crate::native_renderer::tabs_placed();
     refresh_splits(app);
     push_state(app);
 }
@@ -3004,10 +3637,24 @@ fn window_background(app: &AppHandle) -> tauri::window::Color {
     }
 }
 
+#[cfg(windows)]
+pub use crate::webview2::{add_child, make_webview};
+
+/// Runs `make`, which makes a webview. Only on Windows is there a limit on how
+/// long it's waited for (see webview2.rs)
+#[cfg(not(windows))]
+pub fn make_webview<T>(_: &AppHandle, make: impl FnOnce() -> tauri::Result<T>) -> tauri::Result<T> {
+    make()
+}
+
+#[cfg(not(windows))]
+fn add_child(window: &Window, builder: WebviewBuilder<tauri::DynRuntime>) -> tauri::Result<Webview> {
+    window.add_child(builder)
+}
+
 /// Makes a window for tabs, `size` within. Its own webview is the tab bar;
 /// tabs are added as child webviews below it
 pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visible: bool) -> tauri::Result<Window> {
-    #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
         .title("Ligma")
         .inner_size(size.width, size.height)
@@ -3039,7 +3686,7 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
             builder = builder.shadow(true);
         }
     }
-    let window = builder.build()?;
+    let window = make_webview(app, || builder.build())?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
     #[cfg(any(windows, target_os = "linux"))]
     crate::app_icon::apply_to(&window);
@@ -3061,15 +3708,13 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
     }
     // `layout` sizes the tab bar's webview from here on
     if let Some(bar) = app.get_webview(label) {
-        bar.set_auto_resize(false)?;
-        bar.set_zoom(scale(app))?;
-        #[cfg(windows)]
-        crate::webview2::add_tab_shortcuts(&bar);
+        set_up_bar(app, label, &bar)?;
     }
     let handle = app.clone();
     let label = label.to_owned();
     window.on_window_event(move |event| match event {
-        WindowEvent::Resized(_) => {
+        // On a screen of another scale it may be as many pixels as before
+        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
             crate::preview::hide(&handle);
             layout(&handle);
         }
@@ -3090,6 +3735,11 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
             };
             if changed {
                 sync_theme(&handle);
+            }
+        }
+        WindowEvent::CloseRequested { .. } => {
+            if let Some(window) = handle.get_window(&label) {
+                close_webviews(&window);
             }
         }
         WindowEvent::Destroyed => forget_window(&handle, &label),
@@ -3124,7 +3774,7 @@ fn forget_window(app: &AppHandle, label: &str) {
 /// Closes every window with tabs but the main one, for when that goes
 pub fn close_other_windows(app: &AppHandle) {
     for window in tab_windows(app).into_iter().filter(|window| window.label() != MAIN) {
-        let _ = window.destroy();
+        destroy(&window);
     }
 }
 
@@ -3321,7 +3971,6 @@ impl TabDrag {
 /// where it would go (`tabDragging` in index.html). A tab that wasn't
 /// `was_active` was only selected by pressing it
 #[tauri::command]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub async fn drag_tab_started(app: AppHandle, webview: Webview, id: u32, was_active: bool) {
     if !from_tab_bar(&webview) {
         return;
@@ -3346,7 +3995,6 @@ pub async fn drag_tab_started(app: AppHandle, webview: Webview, id: u32, was_act
 /// Dragged tab `id` was dropped in the tab bar of `webview`'s window, at
 /// `index` among its group
 #[tauri::command]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub async fn drop_tab_on_bar(app: AppHandle, webview: Webview, id: u32, index: usize) {
     if !from_tab_bar(&webview) {
         return;
@@ -3367,7 +4015,6 @@ pub async fn drop_tab_on_bar(app: AppHandle, webview: Webview, id: u32, index: u
 /// A drop on a tab's page comes from that page's renderer, so it may be
 /// heard after this, and ends the drag itself
 #[tauri::command]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub async fn drag_tab_ended(app: AppHandle, webview: Webview, id: u32, dropped: bool) {
     if !from_tab_bar(&webview) {
         return;
@@ -3437,14 +4084,8 @@ fn tear_off_dropped(app: &AppHandle, id: u32, was_active: bool) {
 /// Over a half of a window's canvas, a hint marks where it would go
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn tab_dragged_over(app: &AppHandle, label: &str, at: Option<(String, PhysicalPosition<f64>)>) {
-    let mut drag = TAB_DRAG.lock().unwrap();
-    let Some(drag) = drag.as_mut() else {
-        return;
-    };
-    if at.is_some() && !drag.out {
-        drag.out = true;
-        let (app, serial, id, was_active) = (app.clone(), drag.serial, drag.id, drag.was_active);
-        let zones = drag.zones.clone();
+    let left = |serial, id, was_active, zones: Arc<OnceLock<Vec<Zone>>>| {
+        let app = app.clone();
         std::thread::spawn(move || {
             zones.get_or_init(|| zones_out(&app, id, was_active));
             // It may have stayed where it was meanwhile
@@ -3456,6 +4097,28 @@ pub fn tab_dragged_over(app: &AppHandle, label: &str, at: Option<(String, Physic
                 tab_dragged_over(&app, &from, Some(last));
             }
         });
+    };
+    drag_over(label, at, left, |zone| match zone.and_then(|(window, rect)| Some((rect, app.get_window(window)?))) {
+        Some((rect, owner)) => crate::split::show_hint(app, &owner, rect),
+        None => crate::split::hide_hint(app),
+    });
+}
+
+/// `tab_dragged_over`, which has `left` find the zones once the tab's off its
+/// bar and `mark` the one it's over
+fn drag_over(
+    label: &str,
+    at: Option<(String, PhysicalPosition<f64>)>,
+    left: impl FnOnce(u64, u32, bool, Arc<OnceLock<Vec<Zone>>>),
+    mark: impl FnOnce(Option<(&str, crate::split::Rect)>),
+) {
+    let mut held = TAB_DRAG.lock().unwrap();
+    let Some(drag) = held.as_mut() else {
+        return;
+    };
+    if at.is_some() && !drag.out {
+        drag.out = true;
+        left(drag.serial, drag.id, drag.was_active, drag.zones.clone());
     }
     let now = match at {
         Some((window, at)) => {
@@ -3480,11 +4143,11 @@ pub fn tab_dragged_over(app: &AppHandle, label: &str, at: Option<(String, Physic
         // The hint shows under the pointer, as the zone it marks has it
         drag.from = Some(crate::split::HINT.to_owned());
     }
-    let zone = now.and_then(|index| drag.zones.get()?.get(index));
-    match zone.and_then(|zone| Some((zone.rect, app.get_window(&zone.window)?))) {
-        Some((rect, owner)) => crate::split::show_hint(app, &owner, rect),
-        None => crate::split::hide_hint(app),
-    }
+    let (over, zones) = (drag.over, drag.zones.clone());
+    // Showing the hint waits on the main thread, which hears of the drag
+    drop(held);
+    let zone = over.and_then(|index| zones.get()?.get(index));
+    mark(zone.map(|zone| (zone.window.as_str(), zone.rect)));
 }
 
 /// Dragged tab `id` was dropped on a tab's page in `window` at `at`, in
@@ -3538,4 +4201,400 @@ pub async fn window_control(webview: Webview, action: String) {
         "settings" => crate::settings::open_window(window.app_handle()),
         _ => Ok(()),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_s_script_is_ascii_with_no_lines_of_comments() {
+        let script = "a = \"…\"; // …\n  // It's gone\n\nb = /[−😀]/u;\n//# sourceURL=c.js\n// Last";
+        let expected = "a = \"\\u2026\"; // \\u2026\n\n\nb = /[\\u2212\\ud83d\\ude00]/u;\n//# sourceURL=c.js\n";
+        assert_eq!(lean(script), expected);
+    }
+
+    /// `\\…` would become a backslash and then "u2026"
+    #[test]
+    fn no_page_s_script_escapes_what_lean_does() {
+        let mut folders = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|kind| kind == "rs" || kind == "js") && !path.ends_with("tabs.rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let escaped = text.char_indices().find(|&(at, c)| !c.is_ascii() && text[..at].ends_with('\\'));
+                    assert!(escaped.is_none(), "{}: {escaped:?}", path.display());
+                }
+            }
+        }
+    }
+
+    /// As a page that takes WebView2 with it each time it loads
+    #[test]
+    fn a_tab_that_keeps_ending_is_not_made_again_forever() {
+        let id = u32::MAX;
+        let made: Vec<bool> = (0..6)
+            .map(|_| {
+                starting(id);
+                started(id);
+                may_remake(id)
+            })
+            .collect();
+        STARTS.lock().unwrap().remove(&id);
+        assert_eq!(made, [true, true, true, false, false, false]);
+    }
+
+    /// The hint's window waits on the main thread, where the next move over a
+    /// page is heard
+    #[test]
+    fn nothing_waits_on_the_drag_while_the_hint_moves() {
+        let zones: Arc<OnceLock<Vec<Zone>>> = Arc::default();
+        let _ = zones.set(vec![Zone { window: "window-1".into(), partner: 2, rect: [0.0, 0.0, 100.0, 100.0], first: true }]);
+        *TAB_DRAG.lock().unwrap() =
+            Some(TabDrag { serial: 0, id: 1, was_active: true, out: true, zones, last: None, over: None, from: None, moved: Instant::now() });
+        let mut marked = None;
+        drag_over("tab-2", Some(("window-1".into(), PhysicalPosition::new(5.0, 5.0))), |_, _, _, _| {}, |zone| {
+            marked = Some((zone.map(|(window, _)| window.to_owned()), TAB_DRAG.try_lock().is_ok()));
+        });
+        *TAB_DRAG.lock().unwrap() = None;
+        assert_eq!(marked, Some((Some("window-1".into()), true)));
+    }
+
+    /// As one a click opens while Ligma's quitting, which would be reported as
+    /// a crash the next time it starts
+    #[cfg(windows)]
+    #[test]
+    fn a_tab_opened_with_no_window_left() {
+        let app = crate::test_app::build(|_| {});
+        assert!(open(app.handle(), HOME_URL.parse().unwrap()).is_err());
+        let state = app.state::<Tabs>();
+        let state = state.inner().0.lock().unwrap();
+        assert!(state.tabs[0].asleep, "it would stay blank when selected");
+    }
+
+    /// Tests that end WebView2 run one at a time, as they share it
+    #[cfg(windows)]
+    static ENDS_WEBVIEW2: Mutex<()> = Mutex::new(());
+
+    /// Alone, with the tab bar made again at once the first time it ends
+    #[cfg(windows)]
+    fn ends_webview2() -> std::sync::MutexGuard<'static, ()> {
+        let alone = ENDS_WEBVIEW2.lock().unwrap_or_else(|held| held.into_inner());
+        BARS.lock().unwrap().clear();
+        alone
+    }
+
+    #[cfg(windows)]
+    /// Unless it's ending already
+    pub fn end(process: u32) {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        unsafe {
+            let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, process) else { return };
+            let _ = TerminateProcess(process, 1);
+            let _ = CloseHandle(process);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_tab_bar_that_keeps_ending_waits_longer_each_time() {
+        let mut bar = Remade::default();
+        let mut now = Instant::now();
+        let mut ends_after = |seconds: u64| {
+            now += Duration::from_secs(seconds);
+            let wait = bar.wait(now);
+            now += wait;
+            bar.made = Some(now);
+            wait.as_secs()
+        };
+        assert_eq!([3000, 0, 0, 1, 0, 0, 0, 0].map(&mut ends_after), [0, 1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!([59, 60, 5, 61].map(ends_after), [30, 0, 1, 0]);
+    }
+
+    /// The process WebView2 itself runs in under `webview`, if it's there
+    #[cfg(windows)]
+    pub fn browser_of(app: &AppHandle, webview: &str) -> Option<u32> {
+        let (send, receive) = std::sync::mpsc::channel();
+        app.get_webview(webview)?
+            .with_webview(move |platform| unsafe {
+                let mut browser = 0;
+                let platform = platform.downcast_ref::<tauri_runtime_wry::Webview>().unwrap();
+                if platform.controller().CoreWebView2().and_then(|core| core.BrowserProcessId(&mut browser)).is_ok() {
+                    let _ = send.send(browser);
+                }
+            })
+            .ok()?;
+        receive.recv_timeout(Duration::from_secs(5)).ok()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn both_halves_back_after_webview2_ends() {
+        let _alone = ends_webview2();
+        let app = crate::test_app::build(|_| {});
+        build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
+        let handle = app.handle().clone();
+        let said = std::thread::spawn(move || {
+            // Home, and a tab for each half
+            for _ in 0..3 {
+                open(&handle, "about:blank".parse().unwrap()).unwrap();
+            }
+            let pair: [u32; 2] = {
+                let state = handle.state::<Tabs>();
+                let mut state = state.inner().0.lock().unwrap();
+                let pair: Vec<u32> = state.tabs.iter().map(|tab| tab.id).filter(|&id| id != HOME_ID).collect();
+                let pair = pair.try_into().unwrap();
+                state.splits.insert(MAIN.into(), pair);
+                pair
+            };
+            select(&handle, pair[0]).unwrap();
+            let browser = browser_of(&handle, &label(pair[0])).unwrap();
+            end(browser);
+            let until = Instant::now() + Duration::from_secs(20);
+            let back = || pair.map(|id| browser_of(&handle, &label(id)).is_some_and(|now| now != browser));
+            while back() != [true, true] && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            // The other half's still to be selected, and then this one again
+            std::thread::sleep(Duration::from_secs(1));
+            let active = handle.state::<Tabs>().inner().0.lock().unwrap().active_in(MAIN);
+            let said = (back(), active == pair[0]);
+            handle.exit(0);
+            said
+        });
+        app.run_return(|_, _| {});
+        assert_eq!(said.join().unwrap(), ([true, true], true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn gives_up_on_a_webview_that_never_comes_after_webview2_ends() {
+        let _alone = ends_webview2();
+        let app = crate::test_app::build(|_| {});
+        build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
+        let handle = app.handle().clone();
+        let said = std::thread::spawn(move || {
+            let browser = browser_of(&handle, MAIN).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                end(browser);
+            });
+            let (_answer, answered) = std::sync::mpsc::channel::<()>();
+            let began = Instant::now();
+            // As wry waits for WebView2
+            let gave_up = make_webview(&handle, || webview2_com::wait_with_pump(answered).map_err(|_| tauri::Error::WebviewNotFound)).is_err();
+            let took = began.elapsed();
+            // And Ligma goes on
+            let opened = open(&handle, "about:blank".parse().unwrap()).is_ok();
+            handle.exit(0);
+            (gave_up, took < Duration::from_secs(10), opened)
+        });
+        app.run_return(|_, _| {});
+        assert_eq!(said.join().unwrap(), (true, true, true));
+    }
+
+    /// The WebView2 started after one ended has longer, as it's to start, but
+    /// not as long as a first
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn gives_up_on_a_webview_the_next_webview2_never_makes() {
+        use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+        let _alone = ends_webview2();
+        let app = crate::test_app::build(|_| {});
+        build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
+        let handle = app.handle().clone();
+        let said = std::thread::spawn(move || {
+            let browser = browser_of(&handle, MAIN).unwrap();
+            // Open, as WebView2 may have it, it can still be found by its id
+            let _open = unsafe {
+                let open = windows_core::Owned::new(OpenProcess(PROCESS_SYNCHRONIZE, false, browser).unwrap());
+                end(browser);
+                WaitForSingleObject(*open, 5000);
+                std::mem::ManuallyDrop::new(open).0 as usize
+            };
+            let (_answer, answered) = std::sync::mpsc::channel::<()>();
+            let began = Instant::now();
+            let gave_up = make_webview(&handle, || webview2_com::wait_with_pump(answered).map_err(|_| tauri::Error::WebviewNotFound)).is_err();
+            let took = began.elapsed().as_secs();
+            handle.exit(0);
+            (gave_up, took)
+        });
+        app.run_return(|_, _| {});
+        let (gave_up, took) = said.join().unwrap();
+        assert!(gave_up && (25..40).contains(&took), "gave up {gave_up} after {took} s");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn a_shown_tab_that_couldnt_be_made_is_tried_again() {
+        let _alone = ends_webview2();
+        let app = crate::test_app::build(|_| {});
+        let window = build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
+        let handle = app.handle().clone();
+        let said = std::thread::spawn(move || {
+            for _ in 0..2 {
+                open(&handle, "about:blank".parse().unwrap()).unwrap();
+            }
+            let id = handle.state::<Tabs>().inner().0.lock().unwrap().active_in(MAIN);
+            select(&handle, HOME_ID).unwrap();
+            close_webview(&handle, &label(id));
+            with_tab(&handle, id, |tab| tab.asleep = true);
+            // Its label's taken, as it is by one that's still closing
+            let blank = WebviewUrl::External("about:blank".parse().unwrap());
+            window.add_child(WebviewBuilder::new(label(id), blank).bounds(tab_bounds(&handle, &window).unwrap())).unwrap();
+            let asleep = || with_tab(&handle, id, |tab| tab.asleep).unwrap();
+            select(&handle, id).unwrap();
+            let failed = asleep();
+            let until = Instant::now() + Duration::from_secs(10);
+            let back = || !asleep() && handle.get_webview(&label(id)).is_some();
+            while !back() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let said = (failed, back());
+            handle.exit(0);
+            said
+        });
+        app.run_return(|_, _| {});
+        assert_eq!(said.join().unwrap(), (true, true));
+    }
+
+    /// Pages are asked things as their window closes, and each answer has the
+    /// size of one asked for, as split view's has
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn a_window_closes_with_its_pages_still_to_answer() {
+        let _alone = ends_webview2();
+        let app = crate::test_app::build(|_| {});
+        build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
+        let handle = app.handle().clone();
+        std::thread::spawn(move || {
+            for number in 0..6 {
+                let name = format!("{WINDOW_PREFIX}{number}");
+                let window = build_window(&handle, &name, LogicalSize::new(900.0, 700.0), false).unwrap();
+                let bar = handle.get_webview(&name).unwrap();
+                for _ in 0..200 {
+                    let asked = bar.clone();
+                    bar.eval_with_callback("1", move |_| drop(asked.size())).unwrap();
+                }
+                // By Ligma, and as someone does
+                match number % 2 {
+                    0 => destroy(&window),
+                    _ => window.close().unwrap(),
+                }
+                while handle.get_window(&name).is_some() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            handle.exit(0);
+        });
+        app.run_return(|_, _| {});
+    }
+
+    /// Windows webviews are in, in window `MAIN`
+    #[cfg(windows)]
+    fn holders(app: &AppHandle) -> usize {
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+        let parent = app.get_window(MAIN).unwrap().hwnd().unwrap();
+        let mut found = 0;
+        let mut last = None;
+        while let Ok(holder) = unsafe { FindWindowExW(Some(parent), last, windows_core::w!("WRY_WEBVIEW"), None) } {
+            last = Some(holder);
+            found += 1;
+        }
+        found
+    }
+
+    /// WebView2 ends at one moment after another of a tab being made, one of
+    /// which it never answers after
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn app_goes_on_after_webview2_ends_as_a_tab_is_made() {
+        let _alone = ends_webview2();
+        let app = crate::test_app::build(|_| {});
+        build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
+        let handle = app.handle().clone();
+        std::thread::spawn(move || {
+            // The main thread may be stuck, so nothing else would end the test
+            let fail = |why: String| -> ! {
+                eprintln!("{why}");
+                std::process::exit(1)
+            };
+            for after in (80..160).step_by(8) {
+                BARS.lock().unwrap().clear();
+                let until = Instant::now() + Duration::from_secs(20);
+                let browser = loop {
+                    if let Some(browser) = browser_of(&handle, MAIN) {
+                        break browser;
+                    }
+                    if Instant::now() > until {
+                        fail("no tab bar".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                };
+                let (send, receive) = std::sync::mpsc::channel();
+                let opening = handle.clone();
+                let began = Instant::now();
+                std::thread::spawn(move || send.send(open(&opening, "about:blank".parse().unwrap()).is_ok()));
+                std::thread::sleep(Duration::from_millis(after));
+                end(browser);
+                let Ok(opened) = receive.recv_timeout(Duration::from_secs(15)) else {
+                    fail(format!("Ligma stopped as WebView2 ended {after} ms into making a tab"));
+                };
+                println!("{after} ms: opened {opened} after {} ms", began.elapsed().as_millis());
+                // No window's left without its webview, once each is made again
+                let until = Instant::now() + Duration::from_secs(20);
+                while browser_of(&handle, MAIN).is_none_or(|now| now == browser) || holders(&handle) != handle.webviews().len() {
+                    if Instant::now() > until {
+                        fail(format!("{} windows for {} webviews", holders(&handle), handle.webviews().len()));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            handle.exit(0);
+        });
+        app.run_return(|_, _| {});
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn tab_bar_back_after_webview2_ends() {
+        let _alone = ends_webview2();
+        static READY: AtomicU64 = AtomicU64::new(0);
+        let app = crate::test_app::build(|command| {
+            if command == "tab_bar_ready" {
+                READY.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
+        let handle = app.handle().clone();
+        let said = std::thread::spawn(move || {
+            let ready = |times: u64| {
+                let until = Instant::now() + Duration::from_secs(20);
+                while READY.load(Ordering::SeqCst) < times && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                READY.load(Ordering::SeqCst) >= times
+            };
+            let mut said = vec![ready(1)];
+            for times in 2..4 {
+                end(browser_of(&handle, MAIN).unwrap());
+                said.push(ready(times));
+            }
+            handle.exit(0);
+            said
+        });
+        app.run_return(|_, _| {});
+        assert_eq!(said.join().unwrap(), [true, true, true]);
+    }
 }

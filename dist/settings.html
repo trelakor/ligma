@@ -1310,6 +1310,29 @@
         <input type="checkbox" class="switch" id="copy-as-code">
       </label>
     </section>
+    <section id="experimental">
+      <h2>Experimental</h2>
+      <label class="row">
+        <span class="label">Show experimental features
+          <div class="hint">These may be slow, look wrong or break</div>
+        </span>
+        <input type="checkbox" class="switch" id="experimental-features">
+      </label>
+      <label class="row nested" id="renderer-row" hidden>
+        <span class="label">Renderer</span>
+        <button type="button" class="picker" id="renderer" aria-haspopup="listbox" aria-expanded="false" data-options='[["figma","Figma"],["ligma","Ligma (experimental)"]]'><span class="picker-label"></span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      </label>
+      <label class="row nested deeper" id="overlay-sync-row" hidden data-keywords="comments cursors pins lag latency delay behind">
+        <span class="label">Keep overlays in step
+          <div class="hint">Comments and cursors move together with the canvas</div>
+        </span>
+        <input type="checkbox" class="switch" id="overlay-sync">
+      </label>
+      <label class="row nested deeper" id="renderer-stats-row" hidden data-keywords="fps frame time gpu memory vram graph debug performance">
+        <span class="label">Show stats</span>
+        <input type="checkbox" class="switch" id="renderer-stats">
+      </label>
+    </section>
   </div>
 
   <div role="tabpanel" id="images" aria-labelledby="tab-images" hidden>
@@ -1397,6 +1420,23 @@
         </span>
         <input type="checkbox" class="switch" id="local-upscale">
       </label>
+    </section>
+    <section data-keywords="download storage disk network offline speed">
+      <h2>Image cache</h2>
+      <label class="row" data-keywords="faster loading">
+        <span class="label">Keep images for faster loading
+          <div class="hint" id="image-cache-hint" hidden>Right-click a file's tab to choose it</div>
+        </span>
+        <button type="button" class="picker" id="image-cache" aria-haspopup="listbox" aria-expanded="false" data-options='[["off","Off"],["all","All files"],["chosen","Only files I choose"]]'><span class="picker-label"></span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      </label>
+      <label class="row nested" id="image-cache-limit-row" data-keywords="maximum limit size">
+        <span class="label">Storage limit</span>
+        <span class="field scrub"><input type="number" id="image-cache-limit" min="1" step="1">GB</span>
+      </label>
+      <div class="row nested" id="image-cache-used-row" data-keywords="clear delete empty" hidden>
+        <span class="label" id="image-cache-used"></span>
+        <button class="button" id="image-cache-clear">Clear</button>
+      </div>
     </section>
     <section class="models" data-keywords="download models storage disk">
       <h2>Models</h2>
@@ -1801,7 +1841,7 @@
     });
   }
   for (const el of document.querySelectorAll(".picker[data-options]")) picker(el);
-  const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "color-adjustments", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp"];
+  const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "color-adjustments", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp", "experimental-features", "renderer", "overlay-sync", "renderer-stats"];
   // Where you are in the file, per product: switch and setting
   const whereFields = {
     "discord-page": "discordShowPage",
@@ -1826,6 +1866,8 @@
   document.documentElement.classList.toggle("linux", navigator.userAgent.includes("Linux"));
   // Snapshots only exist on macOS
   $("snapshots-row").hidden = !macos;
+  // The native renderer is Windows only for now
+  $("experimental").hidden = !navigator.userAgent.includes("Windows");
   // Only Linux has a choice of title bars
   $("system-title-bar-row").hidden = !navigator.userAgent.includes("Linux");
   // Removing backgrounds uses macOS's Vision, or on Windows and Linux a
@@ -1884,6 +1926,7 @@
     localStorage.setItem("settingsPage", tab.id);
     // Once the page's script has run
     if (tab.id === "tab-flags") setTimeout(loadFlags);
+    if (tab.id === "tab-images") setTimeout(loadImageCache);
   };
   // Picking a page during a search opens it at its first result
   const openPage = (tab, focus = false) => {
@@ -2567,6 +2610,9 @@
     $("local-heal").checked = settings.localHeal;
     $("local-upscale").checked = settings.localUpscale;
     $("image-bar-icons").checked = settings.imageBarIcons;
+    $("image-cache").value = settings.imageCache;
+    $("image-cache-limit").value = settings.imageCacheLimitGb;
+    showImageCache();
     $("copy-as-code").checked = settings.copyAsCode;
     $("lasso-fill").checked = settings.lassoFill;
     $("effects-library").checked = settings.effectsLibrary;
@@ -2575,6 +2621,13 @@
     $("new-home-start").value = settings.ligmaHomeStart;
     $("new-home-tab-search").checked = settings.ligmaHomeNewTabSearch;
     $("ligma-mcp").checked = settings.ligmaMcp;
+    $("experimental-features").checked = settings.experimental;
+    $("renderer-row").hidden = !settings.experimental;
+    $("renderer").value = settings.nativeRenderer ? "ligma" : "figma";
+    $("overlay-sync").checked = settings.overlaySync;
+    $("overlay-sync-row").hidden = !settings.experimental || !settings.nativeRenderer;
+    $("renderer-stats").checked = settings.rendererStats;
+    $("renderer-stats-row").hidden = !settings.experimental;
     // Without sleep nothing is unloaded, so the other memory options do nothing
     for (const [id, enabled] of [
       ["sleep-after-row", sleeping],
@@ -2589,6 +2642,7 @@
       ["local-select-object-row", settings.hideFreeAiActions],
       ["local-heal-row", settings.hideFreeAiActions],
       ["local-upscale-row", settings.hideFreeAiActions],
+      ["image-cache-limit-row", settings.imageCache !== "off"],
       ["mcp-status-row", settings.ligmaMcp],
       ["new-home-start-row", settings.ligmaHome],
       ["new-home-tab-search-row", settings.ligmaHome],
@@ -2677,6 +2731,8 @@
       localHeal: $("local-heal").checked,
       localUpscale: $("local-upscale").checked,
       imageBarIcons: $("image-bar-icons").checked,
+      imageCache: $("image-cache").value,
+      imageCacheLimitGb: Math.min(1000, whole($("image-cache-limit"), 1, settings.imageCacheLimitGb)),
       copyAsCode: $("copy-as-code").checked,
       lassoFill: $("lasso-fill").checked,
       effectsLibrary: $("effects-library").checked,
@@ -2685,6 +2741,10 @@
       ligmaHomeStart: $("new-home-start").value,
       ligmaHomeNewTabSearch: $("new-home-tab-search").checked,
       ligmaMcp: $("ligma-mcp").checked,
+      experimental: $("experimental-features").checked,
+      nativeRenderer: $("renderer").value === "ligma",
+      overlaySync: $("overlay-sync").checked,
+      rendererStats: $("renderer-stats").checked,
       ...changes,
     };
     show();
@@ -2799,6 +2859,49 @@
     "upscale-art": { what: "Real-ESRGAN anime 6B" },
     "upscale-fast": { what: "Real-ESRGAN" },
   };
+  // The image cache (image_cache.rs)
+  const storage = (bytes) => (bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.ceil(bytes / 1024 ** 2)} MB`);
+  let imageCache = null;
+  let imageCacheLoads = 0;
+  let imageCacheTimer = 0;
+  function showImageCache() {
+    $("image-cache-used-row").hidden = settings.imageCache === "off" || !imageCache;
+    $("image-cache-clear").hidden = !imageCache?.bytes;
+    $("image-cache-used").textContent = `${storage(imageCache?.bytes ?? 0)} used`;
+    $("image-cache-hint").hidden = settings.imageCache !== "chosen";
+  }
+  async function loadImageCache() {
+    if (current?.id !== "tab-images" || (settings?.imageCache ?? "off") === "off") return;
+    const load = ++imageCacheLoads;
+    const read = await invoke("get_image_cache");
+    if (load !== imageCacheLoads) return;
+    // Again while it's shown, as it grows while files load
+    clearTimeout(imageCacheTimer);
+    imageCacheTimer = setTimeout(() => document.visibilityState === "visible" && loadImageCache(), 2000);
+    if (!read || read.bytes === imageCache?.bytes) return;
+    imageCache = read;
+    showImageCache();
+    refreshSearch();
+  }
+  for (const id of ["image-cache", "image-cache-limit"])
+    $(id).addEventListener("change", async (event) => {
+      await save(undefined, {}, event.target);
+      loadImageCache();
+    });
+  $("image-cache-clear").addEventListener("click", async () => {
+    $("image-cache-clear").disabled = true;
+    imageCache = (await invoke("clear_image_cache")) ?? imageCache;
+    // One asked for before it was cleared is out of date
+    imageCacheLoads++;
+    clearTimeout(imageCacheTimer);
+    imageCacheTimer = setTimeout(loadImageCache, 2000);
+    $("image-cache-clear").disabled = false;
+    showImageCache();
+    refreshSearch();
+  });
+  // A file opened meanwhile
+  addEventListener("focus", loadImageCache);
+
   const megabytes = (bytes) => `${Math.round(bytes / 1e6)} MB`;
   window.applyModel = (name, state) => {
     models[name] = state;
@@ -3843,6 +3946,7 @@
   invoke("get_theme").then(window.applyTheme);
   invoke("get_settings").then((loaded) => {
     settings = applied = loaded;
+    setTimeout(loadImageCache);
     show();
   });
   // From Ligma, when settings change elsewhere (the toolbar's menu of modes)

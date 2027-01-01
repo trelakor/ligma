@@ -50,7 +50,8 @@ pub const PAGE_JS: &str = r##"(() => {
   const CSS = `
     @keyframes ${SEEN} { from { opacity: 1; } to { opacity: 1; } }
     ${FIGMA_LOGO} { animation: ${SEEN} 1s infinite; }
-    ${FIGMA_LOGO} > :not([data-ligma-logo]) { display: none !important; }
+    ${FIGMA_LOGO}:not([data-ligma-logo-in]) { visibility: hidden; }
+    [data-ligma-logo-in] > :not([data-ligma-logo]) { display: none !important; }
     [data-ligma-logo] { position: relative; width: 22px; height: 32px; margin: -1px auto; color: var(--color-icon); pointer-events: none; }
     [data-ligma-logo] div { position: absolute; box-sizing: border-box; }
     ${PIECES} { animation: 4s infinite; will-change: transform; }
@@ -133,6 +134,7 @@ pub const PAGE_JS: &str = r##"(() => {
     lastSeen = now;
     if (figmaLogo.querySelector("[data-ligma-logo]")) return;
     figmaLogo.insertAdjacentHTML("beforeend", LOGO);
+    figmaLogo.setAttribute("data-ligma-logo-in", "");
     shown = figmaLogo.lastElementChild;
     sync(shown);
   };
@@ -143,8 +145,7 @@ pub const PAGE_JS: &str = r##"(() => {
   let settling = false;
   const settle = () => {
     settling = false;
-    if (document.querySelector(FIGMA_LOGO)) return;
-    loading.disconnect();
+    if (!document.querySelector(FIGMA_LOGO)) finish();
   };
   const loading = new MutationObserver((records) => {
     if (shown && !shown.isConnected && !settling) {
@@ -159,8 +160,13 @@ pub const PAGE_JS: &str = r##"(() => {
       }
     }
   });
+  // The logo isn't kept once it's gone, nor what Figma had it in
+  const finish = () => {
+    loading.disconnect();
+    shown = null;
+  };
   loading.observe(document, { childList: true, subtree: true });
-  setTimeout(() => loading.disconnect(), 60000);
+  setTimeout(finish, 60000);
   addEventListener("animationstart", (event) => {
     if (event.animationName === SEEN) show(event.target);
     // A piece's animation starts over when Figma hides the logo and shows it again

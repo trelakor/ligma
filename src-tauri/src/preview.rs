@@ -60,7 +60,6 @@ fn show(app: &AppHandle, tab: u32, left: f64) -> tauri::Result<()> {
     }
     // The page fetches the card once it has loaded
     let main = owner;
-    #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("preview.html".into()))
         .title(TITLE)
         .inner_size(264.0, 220.0)
@@ -96,20 +95,13 @@ fn show(app: &AppHandle, tab: u32, left: f64) -> tauri::Result<()> {
     }
     #[cfg(not(windows))]
     let _ = main;
-    let window = builder.build()?;
+    let window = crate::tabs::make_webview(app, || builder.build())?;
     // Clicks and hovers go to whatever is under the card
     window.set_ignore_cursor_events(true)?;
     #[cfg(windows)]
     crate::frame::refresh(&window);
     #[cfg(target_os = "macos")]
-    {
-        let ns_window = window.clone();
-        window.run_on_main_thread(move || {
-            if let Ok(ns_window) = ns_window.ns_window() {
-                unsafe { crate::tab_menu::round_corners(ns_window.cast()) };
-            }
-        })?;
-    }
+    crate::tab_menu::round_corners(&window)?;
     Ok(())
 }
 
@@ -171,6 +163,104 @@ pub struct Card {
     #[serde(flatten)]
     tab: crate::tabs::Preview,
     theme: Option<serde_json::Value>,
+}
+
+/// The card's image in CSS pixels, as preview.html lays it out
+const IMAGE: (f64, f64) = (248.0, 139.5);
+
+/// What a card shows of a tab's image: the part `draw` in preview.html
+/// would take of it whole, at twice the pixels that fills on the screen, so
+/// it looks the same
+pub struct Cut {
+    /// The image's open canvas (see `CROP_JS` in tabs.rs)
+    pub crop: Option<[f64; 4]>,
+    /// Pixels to a CSS pixel of the card's
+    pub px: f64,
+}
+
+impl Cut {
+    /// The part of an image `size` pixels large, whose rows of RGB `row`
+    /// writes, as a JPEG `data:` URL
+    pub fn of(&self, size: (u32, u32), mut row: impl FnMut(u32, &mut [u8])) -> Option<String> {
+        // The image's outermost rows, as in preview.html
+        const EDGE: f64 = 2.0;
+        let (width, height) = (f64::from(size.0), f64::from(size.1));
+        let [x, y, w, h] = self.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        let (mut x, mut y) = (x * width + EDGE, y * height + EDGE);
+        let (mut w, mut h) = (w * width - 2.0 * EDGE, h * height - 2.0 * EDGE);
+        let fit = IMAGE.0 / IMAGE.1;
+        if w / h > fit {
+            x += (w - h * fit) / 2.0;
+            w = h * fit;
+        } else {
+            y += (h - w / fit) / 2.0;
+            h = w / fit;
+        }
+        if !(w >= 1.0 && h >= 1.0 && x >= 0.0 && y >= 0.0 && x + w <= width && y + h <= height) {
+            return None;
+        }
+        let across = (IMAGE.0 * self.px * 2.0).min(w).round() as usize;
+        let down = (IMAGE.1 * self.px * 2.0).min(h).round() as usize;
+        let (columns, rows) = (shares(x, w, across), shares(y, h, down));
+        let mut from = vec![0; size.0 as usize * 3];
+        let mut sums = vec![0f32; across * 3];
+        let mut small = Vec::with_capacity(across * down * 3);
+        // The last row read, which two rows made can share
+        let mut narrow = (usize::MAX, vec![0f32; across * 3]);
+        for (first, parts) in rows {
+            sums.fill(0.0);
+            for (y, part) in (first..).zip(parts) {
+                if narrow.0 != y {
+                    row(y as u32, &mut from);
+                    for ((first, parts), to) in columns.iter().zip(narrow.1.chunks_exact_mut(3)) {
+                        let mut sum = [0f32; 3];
+                        for (pixel, part) in from[first * 3..].chunks_exact(3).zip(parts) {
+                            for nth in 0..3 {
+                                sum[nth] += f32::from(pixel[nth]) * part;
+                            }
+                        }
+                        to.copy_from_slice(&sum);
+                    }
+                    narrow.0 = y;
+                }
+                sums.iter_mut().zip(&narrow.1).for_each(|(sum, value)| *sum += value * part);
+            }
+            small.extend(sums.iter().map(|sum| sum.round() as u8));
+        }
+        let mut jpeg = Vec::new();
+        let encoder = &mut image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90);
+        encoder.encode(&small, across as u32, down as u32, image::ExtendedColorType::Rgb8).ok()?;
+        Some(data_url(&jpeg))
+    }
+
+    /// The part of the image at `url`, a JPEG `data:` URL, as another
+    pub fn of_url(&self, url: &str) -> Option<String> {
+        use base64::Engine;
+        let jpeg = base64::engine::general_purpose::STANDARD.decode(url.strip_prefix(DATA_URL)?).ok()?;
+        let whole = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg).ok()?.into_rgb8();
+        let wide = whole.width() as usize * 3;
+        self.of(whole.dimensions(), |y, to| to.copy_from_slice(&whole.as_raw()[y as usize * wide..][..wide]))
+    }
+}
+
+const DATA_URL: &str = "data:image/jpeg;base64,";
+
+pub fn data_url(jpeg: &[u8]) -> String {
+    use base64::Engine;
+    format!("{DATA_URL}{}", base64::engine::general_purpose::STANDARD.encode(jpeg))
+}
+
+/// For each of `count` pixels made of `length` ones from `start`, the first
+/// it's made of and how much each from there counts
+fn shares(start: f64, length: f64, count: usize) -> Vec<(usize, Vec<f32>)> {
+    let step = length / count as f64;
+    let share = |nth: usize| {
+        let (from, to) = (start + nth as f64 * step, start + (nth + 1) as f64 * step);
+        let first = from.floor() as usize;
+        let part = |pixel: usize| ((to.min((pixel + 1) as f64) - from.max(pixel as f64)) / step) as f32;
+        (first, (first..((to - 1e-6).ceil() as usize).max(first + 1)).map(part).collect())
+    };
+    (0..count).map(share).collect()
 }
 
 /// The card to draw, if one is being opened
@@ -263,4 +353,57 @@ fn over_tab_bar(app: &AppHandle, main: &Window) -> bool {
     let px = scale * crate::tabs::scale(app);
     let (x, y) = (at.x - origin.x as f64, at.y - origin.y as f64);
     x >= 0.0 && x < size.width as f64 && y >= 0.0 && y < crate::tabs::TAB_BAR_HEIGHT * px
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Red across, green down
+    fn ramp(width: u32) -> impl FnMut(u32, &mut [u8]) {
+        move |y, to| {
+            for (x, to) in (0..width).zip(to.chunks_exact_mut(3)) {
+                to.copy_from_slice(&[(x * 255 / width) as u8, (y * 255 / 900) as u8, 40]);
+            }
+        }
+    }
+
+    fn decoded(url: &str) -> image::RgbImage {
+        use base64::Engine;
+        let jpeg = base64::engine::general_purpose::STANDARD.decode(url.strip_prefix(DATA_URL).unwrap()).unwrap();
+        image::load_from_memory(&jpeg).unwrap().into_rgb8()
+    }
+
+    #[test]
+    fn a_cut_is_what_the_card_shows() {
+        // As wide as the canvas allows, from its middle down
+        let crop = Some([0.25, 0.0, 0.5, 1.0]);
+        let made = decoded(&Cut { crop, px: 1.0 }.of((1600, 900), ramp(1600)).unwrap());
+        assert_eq!(made.dimensions(), (496, 279));
+        let near = |x: u32, y: u32, is: [i32; 3]| {
+            let pixel = made.get_pixel(x, y).0;
+            assert!(pixel.iter().zip(is).all(|(&a, b)| (i32::from(a) - b).abs() <= 3), "{pixel:?} at {x}, {y}, not {is:?}");
+        };
+        // 796 pixels of the canvas's 800, and the 448 rows that go with them
+        near(0, 0, [64, 64, 40]);
+        near(495, 278, [191, 190, 40]);
+        near(248, 139, [127, 127, 40]);
+    }
+
+    #[test]
+    fn a_small_image_is_not_made_larger() {
+        let made = decoded(&Cut { crop: None, px: 3.0 }.of((400, 300), ramp(400)).unwrap());
+        assert_eq!(made.dimensions(), (396, 223));
+        assert!(Cut { crop: Some([0.0; 4]), px: 1.0 }.of((400, 300), ramp(400)).is_none());
+    }
+
+    #[test]
+    fn shares_make_a_whole() {
+        for (start, length, count) in [(2.5, 700.3, 496), (0.0, 10.0, 10), (3.0, 7.0, 3)] {
+            for (nth, (first, parts)) in shares(start, length, count).into_iter().enumerate() {
+                assert!((parts.iter().sum::<f32>() - 1.0).abs() < 1e-3 && parts.iter().all(|&part| part >= 0.0), "{nth}: {parts:?}");
+                assert_eq!(first, (start + nth as f64 * length / count as f64).floor() as usize);
+            }
+        }
+    }
 }

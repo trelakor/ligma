@@ -16,6 +16,24 @@ fn main() {
         println!("cargo:rustc-link-lib=delayimp");
         copy_msvc_runtime(&arch);
     }
+    // Which DXC's linked in, as what it's compiled is only good for the same
+    // one (src/native_renderer/dxc_cache.rs)
+    if os == "windows" {
+        let lock = std::fs::read_to_string("Cargo.lock").unwrap_or_default();
+        let version = lock.replace('\r', "").split_once("name = \"mach-dxcompiler-rs\"\nversion = \"").and_then(|(_, rest)| Some(rest.split_once('"')?.0.to_string()));
+        println!("cargo:rustc-env=LIGMA_DXC={}", version.expect("mach-dxcompiler-rs in Cargo.lock"));
+        println!("cargo:rerun-if-changed=Cargo.lock");
+    }
+    // The commit built, for dev traces
+    if let Ok(out) = std::process::Command::new("git").args(["rev-parse", "--short", "HEAD"]).output() {
+        if out.status.success() {
+            println!("cargo:rustc-env=LIGMA_COMMIT={}", String::from_utf8_lossy(&out.stdout).trim());
+            // Built again once the commit changes: HEAD's log moves with each
+            if let Ok(log) = std::process::Command::new("git").args(["rev-parse", "--git-path", "logs/HEAD"]).output() {
+                println!("cargo:rerun-if-changed={}", String::from_utf8_lossy(&log.stdout).trim());
+            }
+        }
+    }
     if os == "linux" {
         copy_electron();
     }

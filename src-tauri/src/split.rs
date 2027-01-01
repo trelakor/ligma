@@ -44,7 +44,7 @@
 //! is carried between them. With `splitView` off, no window is split
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use tauri::{
     AppHandle, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Webview, WebviewUrl, WebviewWindowBuilder,
@@ -110,13 +110,7 @@ pub const PAGE_JS: &str = r#"(() => {
 /// `focus-target` input, which its copy and paste listen on
 pub const CARRY_JS: &str = r#"(() => {
   if (window.top !== window) return;
-  const api = () => {
-    try {
-      return window.figma?.currentPage && window.figma.editorType === "figma" ? window.figma : null;
-    } catch {
-      return null;
-    }
-  };
+  const api = () => window.__ligmaFigma?.design() ?? null;
   const inside = (r, x, y) => r && x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
   const canvasMiddle = () => {
     let best = null;
@@ -132,10 +126,18 @@ pub const CARRY_JS: &str = r#"(() => {
     const { center, zoom } = figma.viewport;
     return middle && { x: center.x + (x - middle[0]) / zoom, y: center.y + (y - middle[1]) / zoom };
   };
+  const spot = (n) => n.absoluteBoundingBox ?? { x: n.x, y: n.y };
   const box = (nodes) => {
-    const boxes = nodes.map((n) => n.absoluteBoundingBox ?? { x: n.x, y: n.y, width: n.width, height: n.height });
-    return { x: Math.min(...boxes.map((b) => b.x)), y: Math.min(...boxes.map((b) => b.y)) };
+    const spots = nodes.map(spot);
+    return { x: Math.min(...spots.map((b) => b.x)), y: Math.min(...spots.map((b) => b.y)) };
   };
+  // Where each of `nodes` is from the corner of them all
+  const spread = (nodes) => {
+    const corner = box(nodes);
+    return new Map(nodes.map((n) => [n, { x: spot(n).x - corner.x, y: spot(n).y - corner.y }]));
+  };
+  // The main components in `nodes`, which Figma may paste instances of
+  const mains = (nodes) => nodes.map((n) => window.__ligmaFigma.of(n)).flatMap((n) => [n, ...(n.findAll?.(() => true) ?? [])]).filter((n) => n.type === "COMPONENT").length;
   const clipboard = (type, data) => {
     const target = document.querySelector("input.focus-target");
     if (!target) return false;
@@ -148,13 +150,21 @@ pub const CARRY_JS: &str = r#"(() => {
   // pointer first moves, once Figma has selected what was pressed on and
   // before it moves it
   let press = null;
+  // What's in a layer that someone else may change while it's carried, but
+  // for where it is, which the drag does, and what color a variable has
+  // there. Only the first of it for one with very many layers
+  const contents = (layer) => {
+    const nodes = [window.__ligmaFigma.of(layer)].flatMap((node) => [node, ...(node.findAll?.(() => true) ?? [])]);
+    const looks = (n) => (nodes.length > 1000 ? [] : [n.name, n.visible, n.opacity, n.fills, n.strokes, n.effects]);
+    return JSON.stringify(nodes.map((n) => [n.id, n.characters, n.width, n.height, ...looks(n)]), (_, value) => (Object.keys(value?.boundVariables ?? {}).length ? value.boundVariables : value));
+  };
   let out = null;
   let held = false;
   addEventListener("pointerdown", (e) => {
-    const figma = api();
     press = null;
     held = e.button === 0;
-    if (e.button !== 0 || !figma || !inside(window.__ligmaSplitHalves?.mine, e.clientX, e.clientY)) return;
+    const figma = held && inside(window.__ligmaSplitHalves?.mine, e.clientX, e.clientY) && api();
+    if (!figma) return;
     const pointer = world(figma, e.clientX, e.clientY);
     if (pointer) press = { pointer, nodes: null };
   }, true);
@@ -168,14 +178,17 @@ pub const CARRY_JS: &str = r#"(() => {
     });
   };
   addEventListener("pointermove", (e) => {
+    if (!press || !(e.buttons & 1)) return;
     const figma = api();
     const halves = window.__ligmaSplitHalves;
-    if (!press || !figma || !halves || !(e.buttons & 1)) return;
+    if (!figma || !halves) return;
     if (!press.nodes) {
       const selection = figma.currentPage.selection;
       if (!selection.length) return (press = null);
       press.nodes = selection;
       press.at = box(selection);
+      press.spread = spread(selection);
+      press.from = selection.map((node) => ({ node, parent: node.parent, index: node.parent?.children?.indexOf(node), at: node.relativeTransform }));
       press.on = under(figma, selection, press.pointer);
     }
     if (!inside(halves.theirs, e.clientX, e.clientY)) return;
@@ -186,7 +199,7 @@ pub const CARRY_JS: &str = r#"(() => {
     const data = new DataTransfer();
     if (!clipboard("copy", data) || !data.getData("text/html")) return;
     // Where it was grabbed, from where it was when pressed
-    out = { nodes, html: data.getData("text/html"), offset: { x: press.at.x - press.pointer.x, y: press.at.y - press.pointer.y } };
+    out = { nodes, spread: press.spread, from: press.from, was: nodes.map(contents), mains: mains(nodes), html: data.getData("text/html"), offset: { x: press.at.x - press.pointer.x, y: press.at.y - press.pointer.y }, at: [e.clientX, e.clientY] };
     press = null;
     window.__ligmaSplitAsk?.("carry");
   }, true);
@@ -195,39 +208,52 @@ pub const CARRY_JS: &str = r#"(() => {
     held = false;
   }, true);
   Object.defineProperty(window, "__ligmaCarryOut", {
-    value: () => out && { html: out.html, offset: out.offset },
+    value: () => out && { html: out.html, offset: out.offset, count: out.nodes.length, at: out.at, mains: out.mains, file: location.pathname },
   });
-  // Puts `nodes` with `offset` from the point of the canvas at `x`, `y`
-  const follow = (figma, nodes, offset, x, y) => {
+  // Puts `nodes` with `offset` from the point of the canvas at `x`, `y`, as
+  // they were `spread`. Each goes to its own place, not as far as the rest,
+  // so one Figma moves itself or won't have moved, as a connector may be,
+  // doesn't take the others along. True if they're all there
+  const follow = (figma, { nodes, spread, offset }, x, y) => {
     const pointer = world(figma, x, y);
-    nodes = nodes.filter((n) => !n.removed);
-    if (!pointer || !nodes.length) return;
-    const now = box(nodes);
-    const dx = pointer.x + offset.x - now.x;
-    const dy = pointer.y + offset.y - now.y;
-    if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return;
-    for (const node of nodes) {
-      node.x += dx;
-      node.y += dy;
+    if (!pointer) return true;
+    const away = (node) => {
+      const [at, from] = [spot(node), spread.get(node)];
+      return { x: pointer.x + offset.x + from.x - at.x, y: pointer.y + offset.y + from.y - at.y };
+    };
+    const there = nodes.filter((n) => !n.removed);
+    for (const node of there) {
+      try {
+        const by = away(node);
+        if (Math.abs(by.x) > 1e-6) node.x += by.x;
+        if (Math.abs(by.y) > 1e-6) node.y += by.y;
+      } catch {}
     }
+    return there.every((node) => {
+      const by = away(node);
+      return Math.abs(by.x) < 1 && Math.abs(by.y) < 1;
+    });
   };
   // Keeps what's carried out under the pointer too, for it coming back
   Object.defineProperty(window, "__ligmaCarryFollow", {
     value: (x, y) => {
       const figma = api();
-      if (figma && out) follow(figma, out.nodes, out.offset, x, y);
+      if (figma && out) follow(figma, out, x, y);
     },
   });
   // Once they're in the other file, after Figma has finished the drag here:
-  // it won't take them away mid-drag
+  // it won't take them away mid-drag. Where only a copy came in, they go
+  // back where they were instead
   Object.defineProperty(window, "__ligmaCarryDone", {
     value: (moved) => {
-      const nodes = out?.nodes ?? [];
+      const { nodes = [], was = [], from = [] } = out ?? {};
       out = null;
       if (!moved) {
-        const figma = api();
+        // On the page they're on, as another may be shown since
         const kept = nodes.filter((n) => !n.removed);
-        if (figma && kept.length) figma.currentPage.selection = kept;
+        let page = kept[0];
+        while (page && page.type !== "PAGE") page = page.parent;
+        if (page) page.selection = kept;
         return;
       }
       // Tried until they're gone: once the drag here has ended, or after a
@@ -235,12 +261,22 @@ pub const CARRY_JS: &str = r#"(() => {
       const started = performance.now();
       const remove = () => {
         const waiting = held && performance.now() - started < 1500;
-        if (!waiting) {
-          for (const node of nodes) {
+        if (!waiting && moved === "copied") {
+          for (const { node, parent, index, at } of from.sort((a, b) => a.index - b.index)) {
             try {
-              if (!node.removed) node.remove();
+              if (node.parent.id !== parent.id) parent.insertChild(Math.min(index, parent.children.length), node);
+              node.relativeTransform = at;
             } catch {}
           }
+          return;
+        }
+        if (!waiting) {
+          nodes.forEach((node, i) => {
+            try {
+              // One changed since it was copied stays, as that's only here
+              if (!node.removed && contents(node) === was[i]) node.remove();
+            } catch {}
+          });
         }
         if (nodes.some((n) => !n.removed) && performance.now() - started < 5000) setTimeout(remove, 100);
       };
@@ -248,11 +284,29 @@ pub const CARRY_JS: &str = r#"(() => {
     },
   });
 
-  // In: pasted at the top level, then kept under the pointer. What came
-  // in is what's new at the top level
+  // In: pasted, then kept under the pointer at the top level. What came in
+  // is as many as were carried that are selected, as Figma selects what it
+  // pastes, and weren't there before. Others may add layers meanwhile, so
+  // with any doubt nothing on the page is touched. Figma pastes into the
+  // page that's shown by then, so each one shown meanwhile is looked at
   let carried = null;
+  // The ids in the page and in each layer Figma may paste into, those at
+  // one of `points`
+  const within = (page, points) => {
+    const known = new Map();
+    const look = (parent) => {
+      known.set(parent.id, new Set(parent.children.map((n) => n.id)));
+      for (const n of parent.children) {
+        if (!("children" in n) || n.type === "INSTANCE") continue;
+        const b = n.absoluteBoundingBox;
+        if (!b || points.some((p) => p && p.x >= b.x && p.x <= b.x + b.width && p.y >= b.y && p.y <= b.y + b.height)) look(n);
+      }
+    };
+    look(window.__ligmaFigma.of(page));
+    return known;
+  };
   Object.defineProperty(window, "__ligmaCarryIn", {
-    value: ({ html, offset }) => {
+    value: ({ html, offset, count, at, mains, file }) => {
       const figma = api();
       carried = null;
       if (!figma) return;
@@ -260,17 +314,41 @@ pub const CARRY_JS: &str = r#"(() => {
       const data = new DataTransfer();
       data.setData("text/html", html);
       data.setData("text/plain", "");
-      const before = new Set(figma.currentPage.children.map((n) => n.id));
+      const page = figma.currentPage;
+      const pages = new Map([[page, within(page, [figma.viewport.center, world(figma, ...at)])]]);
       // Figma doesn't always mark the paste as handled: what lands tells
       clipboard("paste", data);
-      carried = { offset, before, nodes: null, at: null, started: performance.now() };
+      const now = (carried = { offset, page, pages, count, mains, file, nodes: null, at: null, started: performance.now() });
+      const look = () => {
+        if (carried !== now || now.nodes) return;
+        if (api()) landed();
+        requestAnimationFrame(look);
+      };
+      look();
     },
   });
-  // Pasting can take a moment
-  const landed = (figma) => {
+  // Pasting can take a moment, and another page can be shown meanwhile
+  const landed = () => {
     if (!carried.nodes) {
-      const fresh = figma.currentPage.children.filter((n) => !carried.before.has(n.id));
-      if (fresh.length) carried.nodes = fresh;
+      const { pages, count } = carried;
+      const { currentPage: shown, viewport } = api();
+      if (![...pages.keys()].some(({ id }) => id === shown.id)) pages.set(shown, within(shown, [viewport.center]));
+      let fresh = [];
+      let page;
+      for (const [each, before] of pages) {
+        page = each;
+        fresh = page.selection.filter((n) => before.has(n.parent?.id) && !before.get(n.parent.id).has(n.id));
+        if (fresh.length === count) break;
+      }
+      if (fresh.length !== count) return null;
+      Object.assign(carried, { page, nodes: fresh });
+      for (const node of fresh) {
+        if (node.parent.id === page.id) continue;
+        try {
+          page.appendChild(node);
+        } catch {}
+      }
+      carried.spread = spread(fresh);
     }
     return carried.nodes;
   };
@@ -279,29 +357,44 @@ pub const CARRY_JS: &str = r#"(() => {
       const figma = api();
       if (!figma || !carried) return;
       carried.at = [x, y];
-      if (landed(figma)) follow(figma, carried.nodes, carried.offset, x, y);
+      if (landed()) carried.there = follow(figma, carried, x, y);
     },
   });
-  // With `keep`, true if what was carried came in, false if not; without,
-  // it's deleted again. Null while the paste is still landing, for a while
+  // With `keep`, true if what was carried came in, false if not, and
+  // "copied" if the main components in it are still only where they were,
+  // as deleting them there would leave their instances without, or if some
+  // of it couldn't be put where it was dropped; without,
+  // it's deleted again, not undone, as the last to undo may be the user's.
+  // Null while the paste is still landing, for a while
   Object.defineProperty(window, "__ligmaCarryEnd", {
     value: (keep) => {
       const figma = api();
       if (!carried) return false;
+      // Its layers may be selected a moment after they're there, and
       // Figma's API can be out of reach for a moment while it pastes
-      if (!figma) return performance.now() - carried.started < 3000 ? null : ((carried = null), false);
-      if (!landed(figma)) {
-        if (performance.now() - carried.started < 3000) return null;
+      carried.ended ??= performance.now();
+      const waiting = performance.now() - carried.started < 3000 || performance.now() - carried.ended < 500;
+      if (!figma) return waiting ? null : ((carried = null), false);
+      if (!landed()) {
+        if (waiting) return null;
       } else if (carried.at) {
         window.__ligmaCarryMove(...carried.at);
       }
+      const { page, file, there = true } = carried;
+      const had = carried.mains;
       const nodes = carried.nodes?.filter((n) => !n.removed) ?? [];
       carried = null;
       if (!keep) {
-        for (const node of nodes) node.remove();
+        for (const node of nodes) {
+          try {
+            node.remove();
+          } catch {}
+        }
         return false;
       }
-      if (nodes.length) figma.currentPage.selection = nodes;
+      if (nodes.length) page.selection = nodes;
+      if (nodes.length && !there) return "copied";
+      if (nodes.length && had && (file === location.pathname || mains(nodes) < had)) return "copied";
       return nodes.length > 0;
     },
   });
@@ -442,11 +535,11 @@ pub fn halves(canvas: Rect, ratio: f64, gap: f64) -> ([Rect; 2], Rect) {
     let ratio = ratio.clamp(RATIO.0, RATIO.1);
     if side_by_side(canvas) {
         let mid = l + (r - l) * ratio;
-        let (a, z) = (mid - gap / 2.0, mid + gap / 2.0);
+        let (a, z) = ((mid - gap / 2.0).max(l), (mid + gap / 2.0).min(r));
         ([[l, t, a, b], [z, t, r, b]], [a, t, z, b])
     } else {
         let mid = t + (b - t) * ratio;
-        let (a, z) = (mid - gap / 2.0, mid + gap / 2.0);
+        let (a, z) = ((mid - gap / 2.0).max(t), (mid + gap / 2.0).min(b));
         ([[l, t, r, a], [l, z, r, b]], [l, a, r, z])
     }
 }
@@ -469,27 +562,32 @@ fn regions(size: (f64, f64), geometry: Option<Geometry>, zoom: f64, ratio: f64, 
 
 /// Regions last applied, by tab, so an unchanged one isn't set again: that
 /// repaints the page
-static APPLIED: Mutex<Option<HashMap<u32, Option<Region>>>> = Mutex::new(None);
+static APPLIED: Mutex<Option<HashMap<u32, Region>>> = Mutex::new(None);
 
 /// Clips tab `id`'s `webview` to `region`, or unclips it. On Windows and
-/// Linux with its rounded corners; on macOS square
-fn clip(id: u32, webview: &Webview, region: Option<Region>) {
-    {
-        let mut applied = APPLIED.lock().unwrap();
-        let applied = applied.get_or_insert_with(HashMap::new);
-        if applied.get(&id) == Some(&region) || (region.is_none() && !applied.contains_key(&id)) {
-            return;
-        }
-        match &region {
-            Some(_) => applied.insert(id, region.clone()),
-            None => applied.remove(&id),
-        };
-    }
+/// Linux with its rounded corners; on macOS square. Only if it's `still` to
+/// be, asked with the regions held, as the split may be ended meanwhile,
+/// which unclips it
+fn clip(id: u32, webview: &Webview, region: Option<Region>, still: impl Fn() -> bool) {
+    // In pixels, for one that's the same on a screen of another scale to be
+    // set again
     #[cfg(windows)]
-    {
-        let factor = webview.window().scale_factor().unwrap_or(1.0);
-        crate::webview2::clip(webview, region.map(|region| region.scaled(factor)));
+    let region = {
+        let factor = if region.is_some() { webview.window().scale_factor().unwrap_or(1.0) } else { 1.0 };
+        region.map(|region| region.scaled(factor))
+    };
+    // Held till it's asked for, so two threads' come in the order they're kept
+    let mut applied = APPLIED.lock().unwrap();
+    let applied = applied.get_or_insert_with(HashMap::new);
+    if applied.get(&id) == region.as_ref() || !still() {
+        return;
     }
+    match &region {
+        Some(region) => applied.insert(id, region.clone()),
+        None => applied.remove(&id),
+    };
+    #[cfg(windows)]
+    crate::webview2::clip(webview, region);
     #[cfg(target_os = "macos")]
     crate::wkwebview::clip(webview, region.map(|region| region.rects()));
     #[cfg(target_os = "linux")]
@@ -501,31 +599,34 @@ fn clip(id: u32, webview: &Webview, region: Option<Region>) {
 static PLACED: Mutex<Option<HashMap<u32, Rect>>> = Mutex::new(None);
 
 /// Places tab `id`'s webview in `half` of where tabs go, or back over all
-/// of it
-fn place(id: u32, webview: &Webview, half: Option<Rect>) {
+/// of it, if it's `still` to be (see `clip`)
+fn place(id: u32, webview: &Webview, half: Option<Rect>, still: impl Fn() -> bool) {
     {
         let mut placed = PLACED.lock().unwrap();
         let placed = placed.get_or_insert_with(HashMap::new);
-        if placed.get(&id) == half.as_ref() || (half.is_none() && !placed.contains_key(&id)) {
+        if placed.get(&id) == half.as_ref() || !still() {
             return;
         }
         match half {
             Some(half) => placed.insert(id, half),
             None => placed.remove(&id),
         };
+        let app = webview.app_handle();
+        let _ = match half {
+            Some([l, t, r, b]) => webview.set_bounds(tauri::Rect {
+                position: LogicalPosition::new(l, crate::tabs::bar_height(app) + t).into(),
+                size: LogicalSize::new(r - l, b - t).into(),
+            }),
+            // As large as the window is by then, see `tabs::layout`
+            None => {
+                let webview = webview.clone();
+                app.run_on_main_thread(move || {
+                    let _ = crate::tabs::tab_bounds(webview.app_handle(), &webview.window()).and_then(|bounds| webview.set_bounds(bounds));
+                })
+            }
+        };
     }
-    let app = webview.app_handle();
-    let bounds = match half {
-        Some([l, t, r, b]) => tauri::Rect {
-            position: LogicalPosition::new(l, crate::tabs::bar_height(app) + t).into(),
-            size: LogicalSize::new(r - l, b - t).into(),
-        },
-        None => match crate::tabs::tab_bounds(app, &webview.window()) {
-            Ok(bounds) => bounds,
-            Err(_) => return,
-        },
-    };
-    let _ = webview.set_bounds(bounds);
+    crate::native_renderer::tabs_placed();
 }
 
 /// Forgets where tab webviews were placed, once they've all been fit to
@@ -534,11 +635,22 @@ pub fn forget_placed() {
     PLACED.lock().unwrap().take();
 }
 
+/// Forgets what tab `id`'s webview was clipped to and where it was placed, as
+/// it has another, which fills where tabs go
+pub fn made_again(id: u32) {
+    if let Some(applied) = APPLIED.lock().unwrap().as_mut() {
+        applied.remove(&id);
+    }
+    if let Some(placed) = PLACED.lock().unwrap().as_mut() {
+        placed.remove(&id);
+    }
+}
+
 /// Unclips tab `id`, which left a split, and stops treating its page as
 /// the other half
 pub fn unclip(id: u32, webview: &Webview) {
-    clip(id, webview, None);
-    place(id, webview, None);
+    clip(id, webview, None, || true);
+    place(id, webview, None, || true);
     let _ = webview.eval("window.__ligmaSplit?.(false)");
 }
 
@@ -557,8 +669,10 @@ pub fn layout(app: &AppHandle, focused: u32, other: u32, other_first: bool, rati
         layout_whole(app, (focused, &focused_view), (other, &other_view), other_first, ratio);
         return;
     }
-    place(focused, &focused_view, None);
-    place(other, &other_view, None);
+    let handle = app.clone();
+    let still = move || crate::tabs::is_split(&handle, focused, other, uniform);
+    place(focused, &focused_view, None, &still);
+    place(other, &other_view, None, &still);
     let zoom = crate::tabs::scale(app);
     let _ = focused_view.clone().eval_with_callback(GEOMETRY_JS, move |json| {
         let geometry = serde_json::from_str::<Option<Geometry>>(&json).ok().flatten();
@@ -567,10 +681,14 @@ pub fn layout(app: &AppHandle, focused: u32, other: u32, other_first: bool, rati
         };
         let factor = focused_view.window().scale_factor().unwrap_or(1.0);
         let size = size.to_logical::<f64>(factor);
+        // Ended, or its other half focused, while the page was asked
+        if !still() {
+            return;
+        }
         let other_half = if other_first { 0 } else { 1 };
         let (mine, theirs, gap, canvas) = regions((size.width, size.height), geometry, zoom, ratio, other_half);
-        clip(focused, &focused_view, Some(mine));
-        clip(other, &other_view, Some(theirs));
+        clip(focused, &focused_view, Some(mine), &still);
+        clip(other, &other_view, Some(theirs), &still);
         // Each page's half and the other's, in its CSS pixels: the same for
         // both, as both fill where tabs go
         let (both, _) = halves(canvas, ratio, GAP * zoom);
@@ -601,9 +719,10 @@ fn layout_whole(app: &AppHandle, focused: (u32, &Webview), other: (u32, &Webview
     let area = [0.0, 0.0, size.width, size.height];
     let (both, gap) = halves(area, ratio, GAP * crate::tabs::scale(app));
     let other_half = if other_first { 0 } else { 1 };
+    let still = || crate::tabs::is_split(app, focused.0, other.0, false);
     for ((id, webview), half, is_other) in [(focused, both[1 - other_half], false), (other, both[other_half], true)] {
-        clip(id, webview, None);
-        place(id, webview, Some(half));
+        clip(id, webview, None, &still);
+        place(id, webview, Some(half), &still);
         if let Some(halves) = HALVES.lock().unwrap().as_mut() {
             halves.remove(&id);
         }
@@ -661,7 +780,6 @@ pub fn show_hint(app: &AppHandle, owner: &Window, rect: Rect) {
     let window = match app.get_webview_window(HINT) {
         Some(window) => window,
         None => {
-            #[allow(unused_mut)]
             let mut builder = WebviewWindowBuilder::new(app, HINT, WebviewUrl::App("split-hint.html".into()))
                 .title("Split View")
                 .visible(false)
@@ -685,7 +803,7 @@ pub fn show_hint(app: &AppHandle, owner: &Window, rect: Rect) {
                 let brand = crate::tabs::theme(app).and_then(|theme| crate::settings::theme_color(&theme, "brand"));
                 builder = builder.background_color(brand.unwrap_or(tauri::window::Color(13, 153, 255, 255)));
             }
-            let Ok(window) = builder.build() else {
+            let Ok(window) = crate::tabs::make_webview(app, || builder.build()) else {
                 return;
             };
             let _ = window.set_ignore_cursor_events(true);
@@ -737,6 +855,49 @@ pub fn close(app: &AppHandle) {
     }
 }
 
+/// Splits begun so far, which what follows them waits on while no window is
+/// split, rather than ask over and over
+struct Begun {
+    count: Mutex<u64>,
+    changed: Condvar,
+}
+
+static BEGUN: Begun = Begun::new();
+
+impl Begun {
+    const fn new() -> Self {
+        Begun { count: Mutex::new(0), changed: Condvar::new() }
+    }
+
+    fn tell(&self) {
+        *self.count.lock().unwrap() += 1;
+        self.changed.notify_all();
+    }
+
+    /// Waits till `split`, asked again each time one's begun. Counted before
+    /// it's asked, so one begun meanwhile isn't missed
+    fn wait(&self, mut split: impl FnMut() -> bool) {
+        let mut seen = *self.count.lock().unwrap();
+        while !split() {
+            seen = *self.changed.wait_while(self.count.lock().unwrap(), |count| *count == seen).unwrap();
+        }
+    }
+}
+
+/// A window was split
+pub fn begun() {
+    BEGUN.tell();
+}
+
+/// Lays out every split view again each `LAYOUT_EVERY`. Runs for good
+pub fn follow(app: AppHandle) {
+    loop {
+        BEGUN.wait(|| !crate::tabs::split_tabs(&app).is_empty());
+        std::thread::sleep(LAYOUT_EVERY);
+        crate::tabs::refresh_splits(&app);
+    }
+}
+
 /// Takes what split tabs' pages ask (see `PAGE_JS`): focusing a half, or
 /// carrying what was dragged out of it. Every 16ms while a mouse button is
 /// held and once more as it's let go, and every 96ms otherwise, in case
@@ -744,6 +905,7 @@ pub fn close(app: &AppHandle) {
 pub fn watch(app: AppHandle) {
     let mut was_down = false;
     for tick in 0u64.. {
+        BEGUN.wait(|| !crate::tabs::split_tabs(&app).is_empty());
         std::thread::sleep(std::time::Duration::from_millis(16));
         let down = crate::tabs::mouse_down(&app);
         if !down && !was_down && tick % 6 != 0 {
@@ -842,12 +1004,12 @@ fn carry(app: &AppHandle, from: u32) {
         });
         match rx.recv_timeout(std::time::Duration::from_secs(2)).as_deref() {
             Ok("null") => std::thread::sleep(std::time::Duration::from_millis(50)),
-            Ok(answer) => break answer == "true",
-            Err(_) => break false,
+            Ok(answer @ ("true" | "\"copied\"")) => break answer.to_owned(),
+            _ => break "false".to_owned(),
         }
     };
     let _ = source.eval(format!("window.__ligmaCarryDone?.({moved})"));
-    let _ = crate::tabs::select(app, if moved { to } else { from });
+    let _ = crate::tabs::select(app, if moved == "false" { from } else { to });
 }
 
 /// Where tab `id`'s half of its split was last laid out, in logical pixels
@@ -858,3 +1020,62 @@ fn half_of(id: u32) -> Option<Rect> {
 
 /// Each split tab's half, as `layout` last placed it
 static HALVES: Mutex<Option<HashMap<u32, Rect>>> = Mutex::new(None);
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    use super::Begun;
+
+    /// With no window split, whether one is isn't asked again till one's
+    /// begun, and then at once
+    #[test]
+    fn nothing_split_is_waited_out() {
+        let shared = Arc::new((Begun::new(), AtomicBool::new(false), AtomicUsize::new(0)));
+        let (done, split) = mpsc::channel();
+        let theirs = shared.clone();
+        std::thread::spawn(move || {
+            let (begun, split, asked) = &*theirs;
+            begun.wait(|| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                split.load(Ordering::SeqCst)
+            });
+            done.send(()).unwrap();
+        });
+        let since = std::time::Instant::now();
+        while shared.2.load(Ordering::SeqCst) == 0 && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let asked = shared.2.load(Ordering::SeqCst);
+        assert_eq!(asked, 1, "asked {asked} times in 300 ms with nothing split");
+        // One that's ended again by the time it's looked at
+        shared.0.tell();
+        assert!(split.recv_timeout(Duration::from_millis(100)).is_err());
+        shared.1.store(true, Ordering::SeqCst);
+        shared.0.tell();
+        split.recv_timeout(Duration::from_secs(5)).expect("a split begun is seen");
+        assert_eq!(shared.2.load(Ordering::SeqCst), 3);
+    }
+
+    /// One begun as it's asked whether any window is split isn't missed
+    #[test]
+    fn a_split_begun_meanwhile_is_seen() {
+        let begun = Arc::new(Begun::new());
+        let (done, seen) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut asked = 0;
+            begun.wait(|| {
+                asked += 1;
+                if asked == 1 {
+                    begun.tell();
+                }
+                asked > 1
+            });
+            done.send(()).unwrap();
+        });
+        seen.recv_timeout(Duration::from_secs(5)).expect("the split begun is seen");
+    }
+}

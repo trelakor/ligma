@@ -12,6 +12,7 @@ mod copy_code;
 #[cfg(target_os = "linux")]
 mod desktop_entry;
 mod discord_ipc;
+mod dom;
 mod downloads;
 mod effects;
 mod figma_flags;
@@ -28,6 +29,7 @@ mod game_mode;
 mod handoff;
 mod heal;
 mod home;
+mod image_cache;
 mod interface_font;
 mod keyboard;
 mod lasso;
@@ -38,14 +40,17 @@ mod mcp_bridge;
 mod mcp_clients;
 mod models;
 mod modules;
+mod native_renderer;
 mod new_home;
 mod notifications;
 mod objects;
 mod page_avatars;
+#[cfg(windows)]
+mod patient;
+mod plugin_api;
 mod plugins;
 mod presence;
 mod preview;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod pressure;
 mod prompt;
 mod report;
@@ -57,6 +62,7 @@ mod three_d;
 #[cfg(target_os = "macos")]
 mod titlebar;
 mod toolbar;
+mod unfinished;
 mod updater;
 mod upscale;
 mod vectorize;
@@ -66,6 +72,7 @@ mod webview2;
 #[cfg(target_os = "macos")]
 mod web_auth;
 mod whats_new;
+mod whole;
 #[cfg(target_os = "macos")]
 mod wkwebview;
 #[cfg(target_os = "linux")]
@@ -75,6 +82,11 @@ use std::process::Child;
 use std::sync::Mutex;
 
 use tauri::{Manager, RunEvent, WindowEvent};
+
+// The tests count what's asked for with one of their own
+#[cfg(all(windows, not(test)))]
+#[global_allocator]
+static MEMORY: patient::Patient = patient::Patient(std::alloc::System);
 
 /// Font agent process started by Ligma, killed again on exit
 struct FontAgent(Mutex<Option<Child>>);
@@ -229,11 +241,16 @@ pub fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tau
 /// Undoes what Ligma started or borrowed, before it quits. Also run when an
 /// update's installer quits Ligma
 fn shut_down(app: &tauri::AppHandle) {
+    #[cfg(windows)]
+    report::got_by();
     if let Some(mut agent) = app.state::<FontAgent>().0.lock().unwrap().take() {
         let _ = agent.kill();
     }
     #[cfg(windows)]
-    figma_scheme::restore();
+    {
+        figma_scheme::restore();
+        native_renderer::quit();
+    }
     #[cfg(target_os = "linux")]
     desktop_entry::restore();
 }
@@ -249,6 +266,118 @@ fn engine() -> tauri_runtime_electron::Electron {
 #[cfg(not(target_os = "linux"))]
 fn engine() -> tauri_runtime_wry::Wry {
     tauri_runtime_wry::Wry::default()
+}
+
+/// Runs `work`, for as long as Ligma does, on a thread named `name`, to tell
+/// which takes what of the processor
+pub fn thread(name: &str, work: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new().name(name.into()).spawn(work).expect("a thread can't be started");
+}
+
+fn context() -> tauri::Context {
+    tauri::generate_context!()
+}
+
+/// Ligma without its windows, under a name of its own so it has a data folder
+/// of its own, as does each run of the tests: some end the WebView2 that all
+/// who share a folder have, and another run's tests then waited on it for good
+#[cfg(all(test, windows))]
+mod test_app {
+    use std::time::Duration;
+
+    use tauri::Manager;
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+
+    const NAME: &str = "dev.ligma.tests.";
+
+    /// Removes the folders of runs of the tests, other than of those `kept`
+    fn remove(kept: impl Fn(u32) -> bool) {
+        for root in ["LOCALAPPDATA", "APPDATA"].iter().filter_map(std::env::var_os) {
+            for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+                let run = entry.file_name().to_str().and_then(|name| name.strip_prefix(NAME)?.parse().ok());
+                if run.is_some_and(|run| !kept(run)) && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    // WebView2's other processes end a moment after it
+                    for _ in 0..50 {
+                        if std::fs::remove_dir_all(entry.path()).is_ok() || !entry.path().exists() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        }
+    }
+
+    fn runs(process: u32) -> bool {
+        unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, process) }.is_ok_and(|process| {
+            let process = unsafe { windows_core::Owned::new(process) };
+            unsafe { WaitForSingleObject(*process, 0) }.0 != 0
+        })
+    }
+
+    /// Ends the WebView2 this run started, which else only ends after it
+    fn end_webview2() {
+        let mut process = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let Ok(all) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else { return };
+        let all = unsafe { windows_core::Owned::new(all) };
+        let mut more = unsafe { Process32FirstW(*all, &mut process) }.is_ok();
+        while more {
+            let name = String::from_utf16_lossy(&process.szExeFile);
+            if process.th32ParentProcessID == std::process::id() && name.trim_end_matches('\0') == "msedgewebview2.exe" {
+                if let Ok(browser) = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, process.th32ProcessID) } {
+                    let browser = unsafe { windows_core::Owned::new(browser) };
+                    unsafe {
+                        let _ = TerminateProcess(*browser, 0);
+                        WaitForSingleObject(*browser, 5000);
+                    }
+                }
+            }
+            more = unsafe { Process32NextW(*all, &mut process) }.is_ok();
+        }
+    }
+
+    /// As the tests are done. A run where one failed doesn't come here, and
+    /// has its folder removed by the next
+    extern "C" fn done() {
+        end_webview2();
+        remove(|run| run != std::process::id());
+    }
+
+    extern "C" {
+        fn atexit(done: extern "C" fn()) -> i32;
+    }
+
+    /// `asked` hears each command a page of Ligma's runs
+    pub fn build(asked: impl Fn(&str) + Send + Sync + 'static) -> tauri::App {
+        static TIDY: std::sync::Once = std::sync::Once::new();
+        TIDY.call_once(|| {
+            remove(runs);
+            unsafe { atexit(done) };
+        });
+        named(&format!("{NAME}{}", std::process::id()), asked)
+    }
+
+    /// With a data folder of its own by that name
+    pub fn named(name: &str, asked: impl Fn(&str) + Send + Sync + 'static) -> tauri::App {
+        let mut context = crate::context();
+        context.config_mut().identifier = name.into();
+        let app = tauri::Builder::default()
+            .runtime(crate::engine())
+            .any_thread()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .invoke_handler(move |invoke| {
+                asked(invoke.message.command());
+                false
+            })
+            .build(context)
+            .unwrap();
+        let settings = crate::settings::load(app.handle());
+        crate::appearance::init(app.handle(), &settings);
+        app.manage(crate::tabs::Tabs::new(&settings));
+        app.manage(crate::updater::Pending::default());
+        app
+    }
 }
 
 fn main() {
@@ -347,6 +476,7 @@ fn main() {
             mcp_bridge::get_mcp_config,
             mcp_clients::get_mcp_clients,
             mcp_clients::set_mcp_client,
+            native_renderer::native_action,
             plugins::import_plugin,
             plugins::set_plugin_enabled,
             plugins::remove_plugin,
@@ -368,6 +498,8 @@ fn main() {
             prompt::prompt_answer,
             prompt::prompt_open_setting,
             whats_new::get_releases,
+            image_cache::get_image_cache,
+            image_cache::clear_image_cache,
             keyboard::get_keyboard,
             keyboard::set_keyboard_recording,
         ])
@@ -375,7 +507,15 @@ fn main() {
             report::catch_panics(app.handle());
             #[cfg(target_os = "macos")]
             wkwebview::disable_screen_time();
-            app.manage(FontAgent(Mutex::new(start_font_agent())));
+            app.manage(FontAgent(Mutex::new(None)));
+            // Not waited on, as finding that none answers takes a while. Held
+            // locked till it's started, for `shut_down` to find it
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let agent = handle.state::<FontAgent>();
+                let mut agent = agent.0.lock().unwrap();
+                *agent = start_font_agent();
+            });
             app.manage(auth::Pending::default());
             // A sign-in cut short by a crash may still have Figma's
             // `figma://` borrowed
@@ -387,10 +527,12 @@ fn main() {
             // Before settings::load writes the settings file on first launch
             whats_new::init(app.handle());
             let settings = settings::load(app.handle());
+            native_renderer::open_gpu_ahead(&settings);
             appearance::init(app.handle(), &settings);
             app_icon::init(app.handle(), &settings);
             #[cfg(target_os = "linux")]
             desktop_entry::register(app.handle());
+            image_cache::init(&settings);
             layers::init(&settings);
             frame_colors::init(&settings);
             home::init(&settings);
@@ -423,18 +565,13 @@ fn main() {
                 // would keep the app running
                 if let WindowEvent::Destroyed = event {
                     tabs::close_other_windows(&handle);
-                    tab_menu::close(&handle);
-                    preview::close(&handle);
-                    launcher::close(&handle);
-                    emoji_picker::close(&handle);
-                    split::close(&handle);
-                    prompt::close_all(&handle);
-                    settings::close(&handle);
+                    tabs::close_popups(&handle);
                 }
             });
 
             tabs::apply_scale(app.handle());
             tabs::restore(app.handle(), &settings)?;
+            native_renderer::init(app.handle(), &settings);
             // Once there's a window to show it over
             report::offer_last_crash(app.handle());
             updater::offer_last_failure(app.handle());
@@ -447,15 +584,12 @@ fn main() {
             }
 
             let handle = app.handle().clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(split::LAYOUT_EVERY);
-                tabs::refresh_splits(&handle);
-            });
+            thread("split-layout", move || split::follow(handle));
             let handle = app.handle().clone();
-            std::thread::spawn(move || split::watch(handle));
+            thread("split-watch", move || split::watch(handle));
 
             let handle = app.handle().clone();
-            std::thread::spawn(move || {
+            thread("each-second", move || {
                 for second in 1u64.. {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     tabs::sync_theme(&handle);
@@ -472,7 +606,7 @@ fn main() {
             });
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context())
         .expect("error while building Ligma")
         .run(|app, event| match event {
             RunEvent::Exit => {

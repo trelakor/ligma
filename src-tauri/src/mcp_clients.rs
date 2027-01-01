@@ -182,13 +182,17 @@ fn servers_key(format: Format) -> &'static str {
     }
 }
 
+/// The file's text, or none if there's no file yet
+fn read_text(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        text => text.map_err(|error| format!("Couldn't read {}: {error}", path.display())),
+    }
+}
+
 /// The file's JSON, or an empty object if there's no file yet
 fn read_json(path: &Path) -> Result<Value, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(json!({})),
-        Err(error) => return Err(format!("Couldn't read {}: {error}", path.display())),
-    };
+    let text = read_text(path)?;
     if text.trim().is_empty() {
         return Ok(json!({}));
     }
@@ -201,7 +205,7 @@ fn read_json(path: &Path) -> Result<Value, String> {
 /// The entry named `name` in the file, if it has one
 fn current(client: &Client, path: &Path, name: &str) -> Result<Option<String>, String> {
     if let Format::Toml = client.format {
-        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let text = read_text(path)?;
         return Ok(toml_section(&text, name).map(|(start, end)| text[start..end].to_string()));
     }
     let config = read_json(path)?;
@@ -259,18 +263,23 @@ pub async fn set_mcp_client(webview: Webview, id: String, on: bool) -> Result<Cl
     }
     let client = CLIENTS.iter().find(|client| client.id == id).ok_or("No such AI tool")?;
     let path = (client.find)().ok_or_else(|| format!("{} isn't installed", client.name))?;
+    set(client, &path, on)?;
+    Ok(state(client, &path))
+}
+
+fn set(client: &Client, path: &Path, on: bool) -> Result<(), String> {
     // Nothing to remove, and no file made for it
-    if !on && current(client, &path, NAME)?.is_none() && current(client, &path, OLD_NAME)?.is_none() {
-        return Ok(state(client, &path));
+    if !on && current(client, path, NAME)?.is_none() && current(client, path, OLD_NAME)?.is_none() {
+        return Ok(());
     }
     let text = match client.format {
         Format::ClaudeCode => return Err("Add it with the command instead".into()),
-        Format::Toml => set_toml(&std::fs::read_to_string(&path).unwrap_or_default(), on),
-        format => set_json(&path, format, on)?,
+        Format::Toml => set_toml(&read_text(path)?, on),
+        format => set_json(path, format, on)?,
     };
-    write(&path, &text)?;
+    write(path, &text)?;
     log::info!("{} {NAME} for {}", if on { "added" } else { "removed" }, client.name);
-    Ok(state(client, &path))
+    Ok(())
 }
 
 fn set_json(path: &Path, format: Format, on: bool) -> Result<String, String> {
@@ -368,18 +377,12 @@ fn set_toml(text: &str, on: bool) -> String {
     text
 }
 
-/// Writes the file whole or not at all
 fn write(path: &Path, text: &str) -> Result<(), String> {
     let fail = |error: std::io::Error| format!("Couldn't save {}: {error}", path.display());
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(fail)?;
     }
-    let temp = path.with_extension("ligma-tmp");
-    std::fs::write(&temp, text).map_err(fail)?;
-    std::fs::rename(&temp, path).map_err(|error| {
-        let _ = std::fs::remove_file(&temp);
-        fail(error)
-    })
+    crate::whole::write(path, text).map_err(fail)
 }
 
 #[cfg(test)]
@@ -417,5 +420,19 @@ mod tests {
         let config: Value = serde_json::from_str(&text).unwrap();
         let names: Vec<&String> = config["mcpServers"].as_object().unwrap().keys().collect();
         assert_eq!(names, ["a", "figwright", "b"]);
+    }
+
+    /// As one saved in another encoding than UTF-8
+    #[test]
+    fn toml_it_cannot_read_is_left_as_it_is() {
+        let path = std::env::temp_dir().join(format!("ligma-mcp-test-{}.toml", std::process::id()));
+        let before = b"# caf\xe9\nmodel = \"o3\"\n\n[mcp_servers.other]\ncommand = \"x\"\n";
+        std::fs::write(&path, before).unwrap();
+        let codex = CLIENTS.iter().find(|client| client.id == "codex").unwrap();
+        let result = set(codex, &path, true);
+        let after = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(String::from_utf8_lossy(&after), String::from_utf8_lossy(before));
+        assert!(result.is_err());
     }
 }

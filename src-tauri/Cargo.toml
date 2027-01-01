@@ -21,7 +21,8 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tauri-plugin-opener = "=3.0.0-alpha.3"
 tauri-plugin-window-state = "=3.0.0-alpha.2"
 discord-rich-presence = "1.1"
-tauri-plugin-updater = "=3.0.0-alpha.3"
+# Its TLS is picked by platform, below
+tauri-plugin-updater = { version = "=3.0.0-alpha.3", default-features = false, features = ["system-proxy", "zip"] }
 tauri-plugin-clipboard-manager = "=3.0.0-alpha.3"
 # On Windows a figma:// link starts a second Ligma, which hands it to the
 # running one (src/figma_scheme.rs)
@@ -36,12 +37,13 @@ zip = { version = "4", default-features = false, features = ["deflate"] }
 # ligma.log, for problem reports in src/report.rs
 tauri-plugin-log = "=3.0.0-alpha.3"
 log = "0.4"
-# Vectorize in src/vectorize.rs: reading the image and tracing it
-image = { version = "0.25", default-features = false, features = ["png"] }
+# Vectorize in src/vectorize.rs: reading the image and tracing it, and
+# cutting tab preview images in src/preview.rs
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 visioncortex = "0.9"
 # Images sent back to the page (Remove background, Select object, Spot
-# healing, Upscale), and tab preview images as `data:` URLs on Windows
-# (src/webview2.rs)
+# healing, Upscale), and tab preview images as `data:` URLs
+# (src/preview.rs)
 base64 = "0.22"
 # The WebSocket to Figwright's MCP server, on this computer only, and the
 # MessagePack it speaks, in
@@ -64,6 +66,16 @@ reqwest = { version = "0.13", default-features = false, features = ["native-tls"
 sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
+# Updates come over the system's TLS, as model downloads do (src/models.rs).
+# With rustls on beside it reqwest takes the system's all the same, so rustls
+# would only be built in and never used. Macs with Intel download no models,
+# and have rustls alone
+[target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
+tauri-plugin-updater = { version = "=3.0.0-alpha.3", default-features = false, features = ["native-tls"] }
+
+[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
+tauri-plugin-updater = { version = "=3.0.0-alpha.3", default-features = false, features = ["rustls-tls"] }
+
 # The system webview on macOS and Windows
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tauri-runtime-wry = { version = "=3.0.0-alpha.7", features = ["unstable", "common-controls-v6"] }
@@ -82,7 +94,41 @@ windows-core = "0.62"
 # Ligma's shortcuts (src/app_icon.rs), and checking and loading Windows'
 # DirectML for Upscale (src/upscale.rs), and the installed fonts
 # (src/interface_font.rs)
-windows = { version = "0.62", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_System_Com_StructuredStorage", "Win32_Graphics_Gdi", "Win32_Graphics_DirectWrite", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_UI_Shell", "UI_Notifications", "Data_Xml_Dom", "Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader"] }
+windows = { version = "0.62", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_System_Com_StructuredStorage", "Win32_Graphics_Gdi", "Win32_Graphics_DirectWrite", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_UI_Shell", "UI_Notifications", "Data_Xml_Dom", "Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Performance", "Wdk_Graphics_Direct3D", "Win32_System_SystemInformation", "Win32_System_Registry", "Win32_System_Power", "Win32_System_Diagnostics_ToolHelp", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Dxc", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_DirectComposition", "Win32_Security"] }
+# The native renderer draws the view with Vello, on wgpu's D3D12 device,
+# its shaders compiled with DXC built in (src/native_renderer/vello.rs)
+vello = { version = "=0.11.0", default-features = false, features = ["wgpu"] }
+# Blurs' sources hashed as bytes, to draw each again only once it changes
+# (src/native_renderer/vello.rs)
+bytemuck = "1"
+# The experimental native renderer (src/native_renderer): Skia on D3D12,
+# and the GPU memory counters it shows (PDH, above)
+# Maps of images and nodes looked in thousands of times a frame
+rustc-hash = "2"
+skia-safe = { version = "0.157", features = ["d3d"] }
+# Figma's interface font, which comes as WOFF2, for what the native
+# renderer draws over the canvas (src/native_renderer/overlay.rs)
+wuff = { version = "0.2", default-features = false, features = ["brotli"] }
+# Custom effects, the file's own code, run natively: QuickJS for their
+# code, wgpu on D3D12 for their WebGPU (src/native_renderer/effect_host.rs)
+rquickjs = "0.14"
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl", "static-dxc"] }
+# The DXC wgpu has built in, whose programs are kept
+# (src/native_renderer/dxc_cache.rs)
+mach-dxcompiler-rs = "0.1"
+pollster = "0.4"
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
+# Programs the app has compiled already (src/native_renderer/packed.rs), as
+# Tauri has it for its own pages
+brotli = "9"
+# JPEG images decoded straight to an eighth, a quarter or half their size
+# where that's all the view needs (src/native_renderer/run.rs)
+jpeg-decoder = { version = "0.3", default-features = false }
+# Photos' colors as they are in sRGB (src/native_renderer/told.rs), which the
+# image crate has along already
+moxcms = "0.8"
+# PNG images halved as they're decoded (src/native_renderer/shrink.rs)
+png = "0.18"
 # figma:// registration in src/figma_scheme.rs
 windows-registry = "0.6"
 # Remove background in src/background.rs: ONNX Runtime, linked in, to run
@@ -120,7 +166,7 @@ block2 = "0.6"
 # unoptimized, so debug builds optimize the crates that do it, and
 # Ligma itself a little
 [profile.dev]
-opt-level = 1
+opt-level = 3
 
 [profile.dev.package."*"]
 opt-level = 3
@@ -132,3 +178,74 @@ lto = "thin"
 opt-level = "s"
 panic = "abort"
 strip = true
+
+# The native renderer and what it draws with, which made at "s" took a tenth
+# to a fifth longer a tile, for 4MB more
+[profile.release.package.ligma]
+opt-level = 3
+
+[profile.release.package.vello]
+opt-level = 3
+
+[profile.release.package.vello_encoding]
+opt-level = 3
+
+[profile.release.package.wgpu]
+opt-level = 3
+
+[profile.release.package.wgpu-core]
+opt-level = 3
+
+[profile.release.package.wgpu-hal]
+opt-level = 3
+
+[profile.release.package.kurbo]
+opt-level = 3
+
+[profile.release.package.peniko]
+opt-level = 3
+
+[profile.release.package.gpu-allocator]
+opt-level = 3
+
+# Decoding images, most of what the renderer takes of the processor as a
+# file's images come, took 40 to 50% longer at "s"
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.jpeg-decoder]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.zune-core]
+opt-level = 3
+
+[profile.release.package.image-webp]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[patch.crates-io]
+# Vello's shaders with Figma's blend modes, image sampling and layers
+# that start as a copy of what's under them, see vendor/vello_shaders. Its
+# encoding packs images afresh each frame and counts any left out, and
+# Vello sizes its GPU buffers to what scenes take, drawing a scene again
+# where one ran out rather than leaving it undrawn
+vello = { path = "vendor/vello" }
+vello_shaders = { path = "vendor/vello_shaders" }
+vello_encoding = { path = "vendor/vello_encoding" }

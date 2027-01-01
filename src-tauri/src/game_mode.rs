@@ -69,7 +69,7 @@ struct Game {
 /// Checks the app in front every `CHECK_EVERY`, on a thread of its own
 pub fn start(app: &AppHandle) {
     let app = app.clone();
-    std::thread::spawn(move || watch(&app));
+    crate::thread("game-mode", move || watch(&app));
 }
 
 fn watch(app: &AppHandle) {

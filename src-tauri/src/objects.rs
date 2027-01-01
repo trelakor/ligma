@@ -399,13 +399,12 @@ fn despeckle(logits: &mut [f32], side: usize, least: usize) {
 #[cfg(birefnet)]
 mod sam {
     use std::collections::HashMap;
-    use std::io::Cursor;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
 
     use base64::Engine;
     use image::imageops::{self, FilterType};
-    use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageReader, RgbaImage};
+    use image::{ImageEncoder, RgbaImage};
     use ort::session::builder::AutoDevicePolicy;
     use ort::session::{RunOptions, Session};
     use ort::value::TensorRef;
@@ -489,7 +488,7 @@ mod sam {
             Missing::Cancelled => "cancelled",
             Missing::Failed => "failed",
         })?;
-        let picture = decode(bytes)?;
+        let (picture, _) = crate::models::decode(bytes).map_err(failed)?;
         let (width, height) = (picture.width() as usize, picture.height() as usize);
         let plane = SIDE * SIDE;
         let mut input = vec![0f32; 3 * plane];
@@ -552,19 +551,6 @@ mod sam {
             .map_err(failed)?
             .commit_from_file(folder.join(file))
             .map_err(failed)
-    }
-
-    /// The image in `bytes`, turned as its orientation says
-    fn decode(bytes: &[u8]) -> Result<RgbaImage, &'static str> {
-        let mut decoder = ImageReader::new(Cursor::new(bytes))
-            .with_guessed_format()
-            .map_err(failed)?
-            .into_decoder()
-            .map_err(failed)?;
-        let orientation = decoder.orientation().map_err(failed)?;
-        let mut image = DynamicImage::from_decoder(decoder).map_err(failed)?;
-        image.apply_orientation(orientation);
-        Ok(image.into_rgba8())
     }
 
     /// The picks over an image `width` by `height`, each added to those
@@ -716,7 +702,7 @@ mod sam {
     /// picked, its edge moved and softened as `edge` says, cropped to it.
     /// The edge is antialiased, however large the image
     fn isolate(loaded: &mut Loaded, picks: &[Pick], edge: Edge, bytes: &[u8]) -> Result<String, &'static str> {
-        let mut picture = decode(bytes)?;
+        let (mut picture, _) = crate::models::decode(bytes).map_err(failed)?;
         let (width, height) = (picture.width() as usize, picture.height() as usize);
         let distances = picked(loaded, picks, width, height)?.distances();
         let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
@@ -746,7 +732,7 @@ mod sam {
     /// picked cut out, its edge moved and softened as `edge` says, as
     /// Isolate keeps it
     fn erase(loaded: &mut Loaded, picks: &[Pick], edge: Edge, bytes: &[u8]) -> Result<String, &'static str> {
-        let mut picture = decode(bytes)?;
+        let (mut picture, _) = crate::models::decode(bytes).map_err(failed)?;
         let (width, height) = (picture.width() as usize, picture.height() as usize);
         let distances = picked(loaded, picks, width, height)?.distances();
         for (pixel, &distance) in picture.pixels_mut().zip(&distances) {

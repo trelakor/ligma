@@ -61,23 +61,18 @@ const PAGE_JS: &str = r##"(() => {
     if (stored?.rev > state.rev) state = stored;
   } catch {}
 
+  const dom = window.__ligmaDom;
+  // All there are, without going over the page when there's none
+  const every = (selector) => (dom.find(selector) ? document.querySelectorAll(selector) : []);
   const BADGE = '[data-onboarding-key="file_paid_status_badge_onboarding_key"]';
   const fileKey = () => /^\/(?:design|file|board|slides|proto)\/([^/]+)/.exec(location.pathname)?.[1];
   const free = () => {
     const file = window.INITIAL_OPTIONS?.editing_file;
     if (file?.key && file.key === fileKey()) return window.INITIAL_OPTIONS.plan_tier === "starter";
-    return /^free$/i.test(document.querySelector(BADGE)?.textContent.trim() ?? "");
+    return /^free$/i.test(dom.find(BADGE)?.textContent.trim() ?? "");
   };
 
-  // The plugin API, if the file can be edited
-  const api = () => {
-    const figma = window.figma;
-    try {
-      return figma?.currentPage && figma.editorType === "figma" ? figma : null;
-    } catch {
-      return null;
-    }
-  };
+  const api = window.__ligmaFigma.design;
   // Text with mixed fills has none to change
   const fillsOf = (node) => {
     try {
@@ -154,7 +149,7 @@ const PAGE_JS: &str = r##"(() => {
         },
         done: (result) => {
           finish();
-          resolve(result ?? parts.join(""));
+          window.__ligmaFigma.back().then(() => resolve(result ?? parts.join("")));
         },
         failed: (reason) => {
           finish();
@@ -173,12 +168,7 @@ const PAGE_JS: &str = r##"(() => {
   // For Color Lookup (color_adjustments.rs), to ask for Photoshop's tables
   window.__ligmaHandOff = handOff;
 
-  // Figma's canvas, the largest
-  const mainCanvas = () =>
-    [...document.querySelectorAll("canvas")].reduce(
-      (best, canvas) => (canvas.offsetWidth * canvas.offsetHeight > (best ? best.offsetWidth * best.offsetHeight : 0) ? canvas : best),
-      null,
-    );
+  const mainCanvas = window.__ligmaDom.canvas;
 
   // A shimmer over each of `nodes` on the canvas, as Figma shows while its
   // own AI actions work, white for Remove background and blue for
@@ -293,7 +283,7 @@ const PAGE_JS: &str = r##"(() => {
       try {
         const bytes = await figma.getImageByHash(hash).getBytesAsync();
         const base64 = await handOff("background", bytes, show, "", controller.signal);
-        cut.set(hash, figma.createImage(Uint8Array.from(atob(base64), (char) => char.charCodeAt(0))).hash);
+        cut.set(hash, Uint8Array.from(atob(base64), (char) => char.charCodeAt(0)));
       } catch (reason) {
         if (reason === "cancelled") {
           cancelled = true;
@@ -314,10 +304,12 @@ const PAGE_JS: &str = r##"(() => {
         if (fills[index]?.imageHash !== hash) continue;
         // The original stays, hidden, under the cut-out
         const original = fills[index];
+        // Made only now, as Figma forgets one not yet used once a plugin runs
+        const { hash: imageHash } = figma.createImage(cut.get(hash));
         node.fills = [
           ...fills.slice(0, index),
           { ...original, visible: false },
-          { ...original, imageHash: cut.get(hash), visible: true },
+          { ...original, imageHash, visible: true },
           ...fills.slice(index + 1),
         ];
         images++;
@@ -368,6 +360,7 @@ const PAGE_JS: &str = r##"(() => {
     if (!fillsOnly && Math.abs(b) < 1e-6 && Math.abs(c) < 1e-6 && a > 0 && d > 0) return node.exportAsync(settings);
     // Turned or flipped, here or by a parent: a copy that isn't
     const copy = node.clone();
+    window.__ligmaUnfinished?.keep(copy, { temp: [copy.id] });
     try {
       figma.currentPage.appendChild(copy);
       copy.relativeTransform = [
@@ -397,6 +390,7 @@ const PAGE_JS: &str = r##"(() => {
       return await copy.exportAsync(settings);
     } finally {
       copy.remove();
+      window.__ligmaUnfinished?.done(copy);
     }
   };
 
@@ -437,6 +431,13 @@ const PAGE_JS: &str = r##"(() => {
     }
   };
 
+  // What there is to see of a frame of vectors, and where it is
+  const looks = (frame) => {
+    const whole = window.__ligmaFigma.of(frame);
+    const all = [whole, ...whole.findAll(() => true)];
+    return JSON.stringify([whole.parent.id, all.map((node) => [node.id, node.name, node.visible, node.opacity, node.width, node.height, node.relativeTransform, node.fills, node.strokes, node.effects])]);
+  };
+
   // Traces each selected layer with an image into vectors, as one undo
   // step, and opens the recolor bar for them
   const vectorize = async () => {
@@ -456,8 +457,9 @@ const PAGE_JS: &str = r##"(() => {
     const { show, hide } = toast(figma, () => controller.abort());
     show("Vectorizing…");
     let frames = [];
-    // The layers traced, for each frame
+    // The layers traced, for each frame, and how it was as it was made
     const traced = [];
+    const asMade = [];
     // How many pixels of each fill show, for the recolor bar
     const areas = new Map();
     let empty = 0;
@@ -471,6 +473,8 @@ const PAGE_JS: &str = r##"(() => {
         if (node.removed) continue;
         frames.push(place(figma, node, result.svg));
         traced.push(node);
+        // The last can't be cancelled any more
+        asMade.push(node === nodes.at(-1) ? "" : looks(frames.at(-1)));
         for (const [fill, area] of Object.entries(result.areas)) areas.set(fill, (areas.get(fill) ?? 0) + area);
       } catch (reason) {
         if (reason === "cancelled") {
@@ -481,29 +485,36 @@ const PAGE_JS: &str = r##"(() => {
         else failed++;
       }
     }
-    // Cancelled, the layers already traced are put back
+    // Cancelled, the layers already traced are put back, but for those
+    // someone's done something with since
     if (cancelled) {
-      frames.forEach((frame, i) => {
+      frames = frames.filter((frame, i) => {
         try {
+          if (looks(frame) !== asMade[i]) return true;
           frame.remove();
           traced[i].visible = true;
         } catch {}
+        return false;
       });
-      frames = [];
     }
+    // Not those undone while the rest were traced
+    frames = frames.filter((frame) => !frame.removed);
     if (frames.length) {
       try {
         figma.commitUndo();
       } catch {}
-      figma.currentPage.selection = frames;
+      // Not if another page is shown since
+      try {
+        figma.currentPage.selection = frames;
+      } catch {}
     }
     busy = false;
     stopShimmer();
     tidy();
     hide();
     // The recolor bar says it worked, where Figma's toast would cover it
-    if (frames.length) openRecolor(figma, frames, areas);
-    if (cancelled || frames.length === nodes.length) return;
+    if (frames.length && !cancelled) openRecolor(figma, frames, areas);
+    if (cancelled || (!empty && !failed)) return;
     const message = frames.length
       ? `Vectorized ${plural(frames.length)}${empty ? `, nothing to trace in ${empty}` : ""}${failed ? `, ${failed} failed` : ""}`
       : empty && !failed
@@ -601,7 +612,7 @@ const PAGE_JS: &str = r##"(() => {
         const paint = fillsOf(node).find((fill) => fill.type === "SOLID");
         if (!paint) continue;
         const key = colorKey(paint.color);
-        paints.push({ node, paint, key, shown: key });
+        paints.push({ node, key, shown: key, given: new Set([key]) });
         if (!palette.has(key)) palette.set(key, { key, color: paint.color, area: areas.get(`#${key}`) ?? 0 });
       }
     }
@@ -676,7 +687,7 @@ const PAGE_JS: &str = r##"(() => {
       slider.value = state.count;
       for (const button of modes.children) button.setAttribute("aria-checked", String(button.dataset.mode === state.mode));
       if (commit) {
-        apply();
+        apply(true);
         try {
           figma.commitUndo();
         } catch {}
@@ -689,7 +700,9 @@ const PAGE_JS: &str = r##"(() => {
         apply();
       });
     };
-    const apply = () => {
+    // What each shows is as it was left, but for `afresh`, as it may have
+    // been undone since
+    const apply = (afresh = false) => {
       state.maps ??= reductions(state.palette);
       const map = state.maps[state.count];
       for (const entry of paints) {
@@ -699,9 +712,13 @@ const PAGE_JS: &str = r##"(() => {
           color = { r: gray, g: gray, b: gray };
         }
         const key = colorKey(color);
-        if (key === entry.shown || entry.node.removed) continue;
+        if ((key === entry.shown && !afresh) || entry.node.removed) continue;
         try {
-          entry.node.fills = [{ ...entry.paint, color }];
+          // Left alone once it's been colored by hand
+          const fills = fillsOf(entry.node);
+          if (fills.length !== 1 || fills[0].type !== "SOLID" || !entry.given.has(colorKey(fills[0].color))) continue;
+          entry.given.add(key);
+          if (colorKey(fills[0].color) !== key) entry.node.fills = [{ ...fills[0], color }];
           entry.shown = key;
         } catch {}
       }
@@ -716,7 +733,7 @@ const PAGE_JS: &str = r##"(() => {
   // Keeps the recolor bar above the toolbar, where Figma shows its bars,
   // and closes it once its vectors aren't what's selected
   const placeRecolor = () => {
-    if (!recolor) return;
+    if (!recolor || window.__ligmaFigma.away()) return;
     const figma = api();
     const selection = figma?.currentPage.selection ?? [];
     if (!selection.length || recolor.frames.some((frame) => frame.removed) || !selection.every((node) => recolor.ids.has(node.id))) {
@@ -1054,7 +1071,7 @@ const PAGE_JS: &str = r##"(() => {
   // Keeps the bar above the toolbar, and closes it once the image isn't
   // what's selected
   const placePicking = () => {
-    if (!picking) return;
+    if (!picking || window.__ligmaFigma.away()) return;
     const selection = api()?.currentPage.selection ?? [];
     if (!state.objects || picking.node.removed || selection.length !== 1 || selection[0] !== picking.node) {
       if (!picking.working) closePicking();
@@ -1262,15 +1279,17 @@ const PAGE_JS: &str = r##"(() => {
     let layer = null;
     try {
       const { full } = current.scales;
+      const was = JSON.stringify(fillsOf(node));
       const bytes = await drawn(figma, node, full, erase);
       const result = JSON.parse(await handOff("object", request({ op, session, picks, edge: edgeAt(full) }, bytes)));
       if (node.removed) throw "failed";
+      if (erase && JSON.stringify(fillsOf(node)) !== was) throw "changed";
       layer = erase ? placeErased(figma, node, result) : placeIsolated(figma, node, result);
       try {
         figma.commitUndo();
       } catch {}
     } catch (reason) {
-      const message = reason === "empty" ? `Nothing picked to ${op}` : erase ? "Couldn't erase the object" : "Couldn't isolate the object";
+      const message = reason === "empty" ? `Nothing picked to ${op}` : reason === "changed" ? "The image changed while erasing, erase it again" : erase ? "Couldn't erase the object" : "Couldn't isolate the object";
       figma.notify(message, { timeout: 3000 });
     }
     stopShimmer();
@@ -1278,7 +1297,9 @@ const PAGE_JS: &str = r##"(() => {
     if (picking !== current) return;
     if (layer) {
       closePicking();
-      figma.currentPage.selection = [layer];
+      try {
+        figma.currentPage.selection = [layer];
+      } catch {}
     } else showPicks();
   };
 
@@ -1727,7 +1748,7 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   const placeHealing = () => {
-    if (!healing) return;
+    if (!healing || window.__ligmaFigma.away()) return;
     const selection = api()?.currentPage.selection ?? [];
     if (!state.heal || healing.node.removed || selection.length !== 1 || selection[0] !== healing.node) {
       closeHealing();
@@ -2258,7 +2279,7 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   const placeUpscaling = () => {
-    if (!upscaling) return;
+    if (!upscaling || window.__ligmaFigma.away()) return;
     const selection = api()?.currentPage.selection ?? [];
     if (!state.upscale || upscaling.node.removed || selection.length !== 1 || selection[0] !== upscaling.node) {
       if (!upscaling.working) closeUpscaling();
@@ -2296,16 +2317,17 @@ const PAGE_JS: &str = r##"(() => {
       const bytes = await current.bytes;
       const reply = JSON.parse(await handOff("upscale", request({ scale: upscaleOptions.scale, quality: current.quality }, bytes), show, "", controller.signal));
       if (node.removed || upscaling !== current) throw "cancelled";
+      const beforeBytes = await before;
       const fills = fillsOf(node);
       if (fills[index]?.imageHash !== paint.imageHash) throw "failed";
-      const beforeBytes = await before;
       const hash = figma.createImage(Uint8Array.from(atob(reply.png), (char) => char.charCodeAt(0))).hash;
       const original = fills[index];
       const larger = { ...original, imageHash: hash, visible: true };
       // Tiles keep their size on the canvas
       if (original.scaleMode === "TILE") larger.scalingFactor = (original.scalingFactor ?? 1) * (size.width / reply.width);
       node.fills = [...fills.slice(0, index), { ...original, visible: false }, larger, ...fills.slice(index + 1)];
-      openCompare(current, fills, beforeBytes, reply.width, reply.height);
+      window.__ligmaUnfinished?.keep(current, { upscaled: node.id, image: original.imageHash, larger: hash });
+      openCompare(current, [original, larger], beforeBytes, reply.width, reply.height);
       // Not needed again, as the bar closes after comparing
       current.bytes = null;
       shown = true;
@@ -2322,7 +2344,7 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   // The image as it was over the upscaled one, up to the divider
-  const openCompare = (current, fills, beforeBytes, width, height) => {
+  const openCompare = (current, images, beforeBytes, width, height) => {
     const layer = document.createElement("div");
     layer.setAttribute(UPSCALE, "compare");
     current.canvas.after(layer);
@@ -2336,7 +2358,7 @@ const PAGE_JS: &str = r##"(() => {
     handle.setAttribute("aria-label", "Compare before and after");
     handle.setAttribute("aria-valuemin", "0");
     handle.setAttribute("aria-valuemax", "100");
-    current.comparing = { fills, layer, frame, before, labels, line, handle, url, width, height, split: 1, drag: false, raf: 0 };
+    current.comparing = { images, layer, frame, before, labels, line, handle, url, width, height, split: 1, drag: false, raf: 0 };
     document.documentElement.setAttribute(UPSCALING, "comparing");
     // The divider sweeps in from the right to the middle, so it's seen
     const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -2394,14 +2416,28 @@ const PAGE_JS: &str = r##"(() => {
     const current = upscaling;
     const compare = current?.comparing;
     if (!compare) return;
+    window.__ligmaUnfinished?.done(current);
     const { figma, node } = current;
     if (!keep && !node.removed) {
+      // Only its image taken out again, as the rest may have changed since
+      const [original, larger] = compare.images;
+      const fills = fillsOf(node);
+      const at = fills.findIndex((fill) => fill.imageHash === larger.imageHash);
       try {
-        node.fills = compare.fills;
+        if (at >= 0) node.fills = fills.map((fill, i) => (i === at - 1 && fill.imageHash === original.imageHash ? { ...fill, visible: true } : fill)).filter((_, i) => i !== at);
       } catch {}
     }
-    if (keep) {
+    // Undone while it was compared, it's put there again
+    let kept = keep && !node.removed;
+    if (kept) {
       try {
+        const [original, larger] = compare.images;
+        const fills = fillsOf(node);
+        if (!fills.some((fill) => fill.imageHash === larger.imageHash)) {
+          const at = [current.index, ...fills.keys()].find((i) => fills[i]?.imageHash === original.imageHash);
+          if (at === undefined) kept = false;
+          else node.fills = [...fills.slice(0, at), { ...original, visible: false }, larger, ...fills.slice(at + 1)];
+        }
         figma.commitUndo();
       } catch {}
     }
@@ -2413,7 +2449,7 @@ const PAGE_JS: &str = r##"(() => {
     // where the layer was, as nothing moves the pointer to clear it
     document.documentElement.removeAttribute("data-ligma-compare-pointer");
     closeUpscaling();
-    if (keep) figma.notify(`Upscaled to ${compare.width} × ${compare.height} px`, { timeout: 2000 });
+    if (keep) figma.notify(kept ? `Upscaled to ${compare.width} × ${compare.height} px` : "Couldn't upscale the image", { timeout: 2000 });
     tidy();
   };
 
@@ -2579,13 +2615,13 @@ const PAGE_JS: &str = r##"(() => {
     const on = !!state.icons;
     document.documentElement.toggleAttribute(ICONS, on);
     if (!on) {
-      for (const button of document.querySelectorAll(`[${ICON_TIP}]`)) {
+      for (const button of every(`[${ICON_TIP}]`)) {
         button.removeAttribute(ICON_TIP);
         for (const key of ["tooltip", "tooltipType", "tooltipShowAbove"]) delete button.dataset[key];
       }
       return;
     }
-    for (const button of document.querySelectorAll(`${BAR} > button`)) {
+    for (const button of every(`${BAR} > button`)) {
       if (button.dataset.tooltip || !button.querySelector(":scope > svg")) continue;
       const name = button.querySelector(":scope > span")?.textContent.trim();
       if (!name) continue;
@@ -2606,11 +2642,11 @@ const PAGE_JS: &str = r##"(() => {
       if (!picking?.working) closePicking();
       closeHealing();
       closeUpscaling();
-      for (const node of document.querySelectorAll(`[${HIDDEN}]`)) node.removeAttribute(HIDDEN);
-      for (const { attribute } of BUTTONS) for (const node of document.querySelectorAll(`[${attribute}]`)) node.remove();
+      for (const node of every(`[${HIDDEN}]`)) node.removeAttribute(HIDDEN);
+      for (const { attribute } of BUTTONS) for (const node of every(`[${attribute}]`)) node.remove();
       return;
     }
-    for (const bar of document.querySelectorAll(BAR)) {
+    for (const bar of every(BAR)) {
       const crop = bar.querySelector(CROP)?.closest("button");
       if (!crop || crop.parentElement !== bar) continue;
       for (const child of bar.children) {
@@ -2628,20 +2664,20 @@ const PAGE_JS: &str = r##"(() => {
     [${SHIMMER}] { position: absolute; overflow: hidden; pointer-events: none; transition: opacity 200ms ease-out; }
     [${SHIMMER}].done { opacity: 0; }
     [${SHIMMER}] > div { position: absolute; left: 0; top: 0; overflow: hidden; transform-origin: 0 0; background: rgb(255 255 255 / 0.12); }
-    :is([${SHIMMER}="vectorize"], [${SHIMMER}="objects"]) > div { background: rgb(24 160 251 / 0.16); }
+    [${SHIMMER}="vectorize"] > div, [${SHIMMER}="objects"] > div { background: rgb(24 160 251 / 0.16); }
     [${SHIMMER}] > div::after {
       content: ""; position: absolute; inset: 0;
       background: linear-gradient(100deg, transparent 20%, rgb(255 255 255 / 0.45) 50%, transparent 80%);
       animation: ligma-shimmer 1.6s ease-in-out infinite;
     }
-    :is([${SHIMMER}="vectorize"], [${SHIMMER}="objects"]) > div::after { background: linear-gradient(100deg, transparent 20%, rgb(190 226 255 / 0.4) 50%, transparent 80%); }
+    [${SHIMMER}="vectorize"] > div::after, [${SHIMMER}="objects"] > div::after { background: linear-gradient(100deg, transparent 20%, rgb(190 226 255 / 0.4) 50%, transparent 80%); }
     @keyframes ligma-shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
     @media (prefers-reduced-motion: reduce) { [${SHIMMER}] > div::after { animation: none; opacity: 0; } }
     html[${ICONS}] ${BAR} > button:has(> svg) > span { display: none; }
     html[${ICONS}] ${BAR} > button:has(> svg) { padding-left: 4px; padding-right: 4px; }
     :is(html[${RECOLORING}], html[${PICKING}], html[${HEALING}], html[${UPSCALING}]) [data-secondary-toolbelt] { display: none !important; }
     :is([${RECOLOR}], ${BARS}).floating { position: fixed; left: 50%; bottom: 72px; transform: translateX(-50%); z-index: 10; }
-    :is([${RECOLOR}], ${BARS}) > div {
+    [${RECOLOR}] > div, [${OBJECTS}=""] > div, [${HEAL}=""] > div, [${UPSCALE}=""] > div {
       display: flex; align-items: center; gap: 4px; height: 40px; box-sizing: border-box; padding: 8px; border-radius: 13px;
       background: var(--color-bg-toolbar, var(--color-bg, #2c2c2c)); color: var(--color-text, #fff);
       box-shadow: var(--elevation-200-canvas, 0 3px 8px rgb(0 0 0 / 0.35)); font: 500 11px/16px var(--ligma-font, Inter), system-ui, sans-serif;
@@ -2664,7 +2700,7 @@ const PAGE_JS: &str = r##"(() => {
     ${BARS} .field input:focus { border-color: var(--color-border-selected, #0d99ff); }
     [${OBJECTS}="overlay"] { position: absolute; overflow: hidden; pointer-events: none; }
     [${OBJECTS}="overlay"] svg { position: absolute; left: 0; top: 0; overflow: visible; transform-origin: 0 0; }
-    [${OBJECTS}="overlay"] :is(path, rect) { vector-effect: non-scaling-stroke; fill-rule: evenodd; stroke-linejoin: round; }
+    [${OBJECTS}="overlay"] path, [${OBJECTS}="overlay"] rect { vector-effect: non-scaling-stroke; fill-rule: evenodd; stroke-linejoin: round; }
     [${OBJECTS}="overlay"] .hover { fill: color-mix(in srgb, var(--color-border-selected, #0d99ff) 18%, transparent); stroke: var(--color-border-selected, #0d99ff); stroke-width: 1.5px; }
     [${OBJECTS}="overlay"] .picked { fill: color-mix(in srgb, var(--color-border-selected, #0d99ff) 30%, transparent); stroke: #fff; stroke-width: 1.5px; }
     [${OBJECTS}="overlay"] .ants { fill: none; stroke: var(--color-border-selected, #0d99ff); stroke-width: 1.5px; stroke-dasharray: 4 4; animation: ligma-ants 400ms linear infinite; }
@@ -2756,16 +2792,7 @@ const PAGE_JS: &str = r##"(() => {
   };
   if (!mount()) new MutationObserver((_, observer) => mount() && observer.disconnect()).observe(document, { childList: true });
 
-  // `document`, not its <html>: WebView2 runs this before there is one
-  let queued = false;
-  new MutationObserver(() => {
-    if (queued) return;
-    queued = true;
-    requestAnimationFrame(() => {
-      queued = false;
-      tidy();
-    });
-  }).observe(document, { childList: true, subtree: true });
+  dom.changed(tidy);
 
   // From Ligma, when the setting changes
   window.__ligmaFreeAiActions = (next) => {
@@ -2775,18 +2802,12 @@ const PAGE_JS: &str = r##"(() => {
     state = next;
     tidy();
   };
-  // From another tab, or while this one was frozen and missed it
-  const sync = () => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(KEY));
-      if (stored?.rev > state.rev) {
-        state = stored;
-        tidy();
-      }
-    } catch {}
-  };
-  addEventListener("storage", (event) => event.key === KEY && sync());
-  document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && sync());
+  window.__ligmaDom.follow(KEY, (stored) => {
+    if (stored.rev > state.rev) {
+      state = stored;
+      tidy();
+    }
+  });
 })()"##;
 
 /// The settings: hide the AI actions,

@@ -1,0 +1,141 @@
+# Checks what Ligma's renderer draws for regressions on pull requests that
+# change it, see docs/DEVELOPMENT.md. GitHub's machines have no GPU, so it's
+# drawn by Windows' software renderer, and compared a little less closely.
+# The pictures of what's off are the run's artifact
+name: Renderer
+
+on:
+  pull_request:
+    paths:
+      - src-tauri/src/native_renderer/**
+      - src-tauri/vendor/vello*/**
+      - src-tauri/tests/visual/**
+      - src-tauri/Cargo.toml
+      - src-tauri/Cargo.lock
+      - src-tauri/src/modules.rs
+      - scripts/test-renderer.mjs
+      - scripts/test-page.mjs
+      - scripts/test-images.mjs
+      - .github/workflows/renderer.yml
+  workflow_dispatch:
+
+concurrency:
+  group: renderer-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Once for all the parts, which would each take as long over it
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # All of the machine's, which the script would leave half of
+      CARGO_BUILD_JOBS: 4
+      # Lines are all a crash is told with, and the cache is far smaller
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: renderer
+          cache-on-failure: true
+
+      - run: node scripts/test-renderer.mjs --software --no-run
+
+      # With the symbols where the tests look for them
+      - uses: actions/upload-artifact@v4
+        with:
+          name: renderer-tests
+          path: |
+            src-tauri/target/visual/bin
+            src-tauri/target/debug/deps/ligma-*.pdb
+          if-no-files-found: error
+          retention-days: 1
+
+  pictures:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: renderer-tests
+          path: src-tauri/target
+
+      # Newer than what was just checked out, which is what it's built from
+      - run: touch src-tauri/target/visual/bin/renderer-tests.exe
+        shell: bash
+
+      - run: node scripts/test-renderer.mjs --software --no-build --part ${{ matrix.part }}/8
+
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: renderer-report-${{ matrix.part }}
+          path: |
+            src-tauri/target/visual
+            !src-tauri/target/visual/bin
+
+  # The renderer's only on Windows, but shares modules with the rest of
+  # Ligma, which has to go on building for the others. The scripts it runs
+  # in Figma's page are checked on Linux, as there's an hour to spare there
+  others:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdbus-1-dev libssl-dev
+
+      # Which downloads the Electron the Linux build takes along
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - run: npm ci
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: others
+          cache-on-failure: true
+
+      - run: cargo check --manifest-path src-tauri/Cargo.toml --bin ligma
+
+      - if: runner.os == 'Linux' && !cancelled()
+        run: npm run test:page
+
+      # In the machine's Chrome
+      - if: runner.os == 'Linux' && !cancelled()
+        run: npm run test:images

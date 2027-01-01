@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
 use tauri_plugin_opener::OpenerExt;
-use tauri_plugin_updater::{Update, UpdaterExt};
+use tauri_plugin_updater::{Update, UpdaterBuilder, UpdaterExt};
 
 const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 
@@ -65,7 +65,7 @@ pub fn start(app: &AppHandle) {
     }
     let app = app.clone();
     let launched = Instant::now();
-    std::thread::spawn(move || loop {
+    crate::thread("updates", move || loop {
         // Once one is downloaded, wait for it to be installed
         if !std::mem::take(&mut skip_check) && app.state::<Pending>().0.lock().unwrap().is_none() {
             // Offline or no release reachable: try again next time
@@ -81,15 +81,25 @@ pub fn start(app: &AppHandle) {
     });
 }
 
+/// Whether this is a build run from cargo's `target` folder rather than
+/// an installed Ligma
+fn built_here() -> bool {
+    std::env::current_exe().is_ok_and(|exe| exe.components().any(|part| part.as_os_str() == "target"))
+}
+
 /// Why this build doesn't update itself, if it doesn't. A debug build would
-/// replace itself with the release build, and on Linux a build that isn't a
-/// package (`tauri build --no-bundle`, say) is taken for an AppImage, which
-/// the update would overwrite it with
+/// replace itself with the release build. So would one that isn't a package
+/// (`tauri build --no-bundle`, say), wherever it's run from: on Linux it's
+/// taken for an AppImage, which the update would overwrite it with, and on
+/// Windows the installer would go over the Ligma that's installed. On macOS
+/// a build doesn't say whether it's packaged, only where it's run from does
 fn updates_off() -> Option<&'static str> {
     if cfg!(debug_assertions) {
         Some("Updates are off in debug builds")
-    } else if cfg!(target_os = "linux") && tauri::utils::platform::bundle_type().is_none() {
+    } else if cfg!(not(target_os = "macos")) && tauri::utils::platform::bundle_type().is_none() {
         Some("Updates are off in builds that aren't installed from a package")
+    } else if built_here() {
+        Some("Updates are off in builds run from where they were built")
     } else {
         None
     }
@@ -161,6 +171,15 @@ pub fn check_now(app: &AppHandle) {
     });
 }
 
+/// The longest nothing comes while checking or downloading, however long
+/// it takes in all. Without one, a check cut off as the computer slept would
+/// never end, nor any after it
+const SILENT_FOR: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
+fn builder(app: &AppHandle) -> UpdaterBuilder {
+    app.updater_builder().configure_client(|client| client.connect_timeout(SILENT_FOR).read_timeout(SILENT_FOR))
+}
+
 /// Downloads a newer version, if there is one. True once one is pending
 async fn check(app: &AppHandle) -> tauri_plugin_updater::Result<bool> {
     let _checking = CHECKING.lock().unwrap();
@@ -170,7 +189,7 @@ async fn check(app: &AppHandle) -> tauri_plugin_updater::Result<bool> {
     // On Windows the installer quits Ligma without the usual exit, so this
     // does its cleanup first
     let handle = app.clone();
-    let mut updater = app.updater_builder().on_before_exit(move || {
+    let mut updater = builder(app).on_before_exit(move || {
         WOUND_DOWN.store(true, Ordering::SeqCst);
         crate::shut_down(&handle);
         handle.cleanup_before_exit();
@@ -190,6 +209,18 @@ async fn check(app: &AppHandle) -> tauri_plugin_updater::Result<bool> {
     *app.state::<Pending>().0.lock().unwrap() = Some((update, bytes));
     crate::tabs::refresh_bars(app);
     Ok(true)
+}
+
+/// Has the version `url` tells of be there to install, or none
+#[cfg(all(test, windows))]
+pub fn offer(app: &AppHandle, url: Option<tauri::Url>) -> tauri_plugin_updater::Result<()> {
+    let update = match url {
+        Some(url) => tauri::async_runtime::block_on(builder(app).endpoints(vec![url])?.build()?.check())?,
+        None => None,
+    };
+    *app.state::<Pending>().0.lock().unwrap() = update.map(|update| (update, Vec::new()));
+    crate::tabs::refresh_bars(app);
+    Ok(())
 }
 
 fn ask_to_restart(app: &AppHandle) {
@@ -360,4 +391,22 @@ fn take_failure(app: &AppHandle) -> Option<String> {
     let version = app.package_info().version.to_string();
     let this_version = [" ", ":"].iter().any(|end| error.contains(&format!("Ligma {version}{end}")));
     (!this_version).then_some(error)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// As after the computer slept or the network changed: nothing more
+    /// comes, and nothing says so. Every check after waits on `CHECKING`
+    #[test]
+    fn a_check_that_gets_no_answer_ends() {
+        let app = crate::test_app::build(|_| {});
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/latest.json", silent.local_addr().unwrap()).parse().unwrap();
+        let updater = builder(app.handle()).endpoints(vec![url]).unwrap().build().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(tauri::async_runtime::block_on(updater.check()).is_err()));
+        assert_eq!(receive.recv_timeout(Duration::from_secs(10)), Ok(true));
+    }
 }

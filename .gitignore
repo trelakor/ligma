@@ -4,3 +4,5 @@ src-tauri/gen/
 .DS_Store
 site/logo.png
 site/themes.js
+scripts/feel/out/
+__pycache__/

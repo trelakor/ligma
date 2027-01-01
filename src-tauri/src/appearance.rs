@@ -142,6 +142,7 @@ const PAGE_JS: &str = r##"(() => {
     }
   };
   const menuObserver = new MutationObserver((records) => {
+    if (window.__ligmaDom && !window.__ligmaDom.find(MENU)) return;
     for (const record of records) {
       for (const node of record.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) markMenus(node);
     }
@@ -477,11 +478,11 @@ const PAGE_JS: &str = r##"(() => {
   // differently, leaving a pixel-wide gap at a panel's edge. Behind it is
   // the canvas's own black background or, past it, the transparent page
   // and the webview's white or black. Both take the panels' color
-  const SEAM = "body:has(.gpu-view-content), .gpu-view-content, .gpu-view-content > canvas { background-color: var(--color-bg) !important; }";
+  const SEAM = "body[data-ligma-editor], .gpu-view-content, .gpu-view-content > canvas { background-color: var(--color-bg) !important; }";
   // Home's Design, FigJam and Slides buttons draw their icons, white on the
   // product's color, in the menus' icon color, which light menus above
   // turn dark. They stay white, as in Figma
-  const PRODUCT_ICONS = '[data-preferred-theme="light"] :is([data-testid="file-icon"], [data-testid="plus-icon"]) { --color-icon: #ffffff !important; }';
+  const PRODUCT_ICONS = '[data-preferred-theme="light"] [data-testid="file-icon"], [data-preferred-theme="light"] [data-testid="plus-icon"] { --color-icon: #ffffff !important; }';
   const render = () => {
     if (current) style.textContent = [css("light", current.light), css("dark", current.dark), ...menuRules, SEAM, PRODUCT_ICONS].join("\n");
   };
@@ -538,10 +539,10 @@ const PAGE_JS: &str = r##"(() => {
     // After Figma's observer has seen it
     queueMicrotask(() => {
       toggle(contrast);
-      setTimeout(() => {
-        contrast = null;
-        repaintCanvas();
-      });
+      // Not in the timer, late in a hidden tab, or a theme picked by then
+      // would be left out
+      contrast = null;
+      setTimeout(repaintCanvas);
     });
   };
   // The canvas then has the new colors but draws its rulers again only when

@@ -11,10 +11,6 @@
 //! wrapped. Hiding one in a file already open otherwise reloads it, when
 //! its tab is shown and its edits have been saved
 //!
-//! Accounts without Draw get Figma's older switch instead, a single Dev
-//! Mode toggle. A stylesheet hides it, with no reload, when the mode it
-//! goes to is hidden
-//!
 //! Hiding the mode a file is in switches it to the first one shown, in the
 //! switch's order, or the next if Figma doesn't take it. Only then: Figma
 //! puts some accounts in a mode on its own, and would put them back
@@ -69,12 +65,12 @@ const PAGE_JS: &str = r##"(() => {
   // t,activeMode:n,onModeSwitch:l,...}=e;...}`, its only export. Each mode
   // is `{ mode, icon, label }`, `mode` one of "illustration" (Draw),
   // "design", "metronome" (Motion) and "handoff" (Dev Mode)
-  const MODULE = (source) => source.includes('"toolbelt-mode-segmented-control"');
+  const MODULE = ['"toolbelt-mode-segmented-control"'];
   // The quick toggle's module: atoms, among them the modes the picker
   // lists, most recently used first (so the one you're in first), derived
   // from the others: `(0,r.eU)(e=>{...return e(a).filter(e=>"metronome"===
   // e?t:...)})`
-  const QUICK_TOGGLE = (source) => source.includes('"design","illustration","handoff"') && source.includes("visibleModeCount");
+  const QUICK_TOGGLE = ['"design","illustration","handoff"', "visibleModeCount"];
 
   let patched = false;
   const install = () => {
@@ -131,39 +127,24 @@ const PAGE_JS: &str = r##"(() => {
     ]);
   };
 
-  // Figma's older switch, by the shortcut its tooltip names: to Design
-  // when in Dev Mode, to Dev Mode otherwise. The divider before it goes
-  // with it
-  const TOGGLE = '[class*="mode_switcher_toggle--toggleWrapper"]';
-  const TO_DESIGN = '[data-tooltip-shortcut-key="enter-design-mode"]';
-
   // Switches out of the mode the file is in if it's one of `hidden`, to
   // the first one shown. Figma doesn't always take a switch (Motion from
   // Design wants something to animate), so if the file is still in a
   // hidden mode a while later, to the one after it, and so on
   const leave = (hidden, tried = 0) => {
-    if (shown) {
-      const { modes, activeMode, onModeSwitch } = shown;
-      if (!hidden.includes(activeMode) || !Array.isArray(modes) || typeof onModeSwitch !== "function") return;
-      const next = modes.filter((item) => !item.disabled && !state.hidden.includes(item.mode))[tried];
-      if (!next) return;
-      onModeSwitch(next.mode);
-      setTimeout(() => leave(hidden, tried + 1), 3000);
-      return;
-    }
-    if (tried) return;
-    // The older switch has only the other mode to go to
-    const toggle = document.querySelector(TOGGLE);
-    if (!toggle) return;
-    const inDev = toggle.matches(TO_DESIGN);
-    const [from, to] = inDev ? ["handoff", "design"] : ["design", "handoff"];
-    if (hidden.includes(from) && !state.hidden.includes(to)) toggle.querySelector('button, [role="switch"], input')?.click();
+    if (!shown) return;
+    const { modes, activeMode, onModeSwitch } = shown;
+    if (!hidden.includes(activeMode) || !Array.isArray(modes) || typeof onModeSwitch !== "function") return;
+    const next = modes.filter((item) => !item.disabled && !state.hidden.includes(item.mode))[tried];
+    if (!next) return;
+    onModeSwitch(next.mode);
+    setTimeout(() => leave(hidden, tried + 1), 3000);
   };
 
   // Right-clicking the switch asks Ligma for its menu (see `on_signal`):
   // through `window.open` on Windows and Linux, and on macOS as an iframe load,
   // which WKWebView reports to `on_navigation`
-  const SWITCH = `[class*="toolbelt_mode_segmented_control--container"], [data-testid="toolbelt-mode-segmented-control"], ${TOGGLE}`;
+  const SWITCH = '[data-testid="toolbelt-mode-segmented-control"]';
   addEventListener(
     "contextmenu",
     (event) => {
@@ -183,25 +164,6 @@ const PAGE_JS: &str = r##"(() => {
     },
     true,
   );
-  const style = document.createElement("style");
-  const restyle = () => {
-    const toggles = [];
-    if (state.hidden.includes("handoff")) toggles.push(`${TOGGLE}:not(${TO_DESIGN})`);
-    if (state.hidden.includes("design")) toggles.push(`${TOGGLE}${TO_DESIGN}`);
-    const hidden = toggles.join(", ");
-    style.textContent = hidden
-      ? `:is(${hidden}), [class*="mode_toggle_switch_divider--hideIfLast"]:has(+ :is(${hidden})) { display: none !important; }`
-      : "";
-  };
-  restyle();
-  const mount = () => {
-    if (style.isConnected) return true;
-    const parent = document.head ?? document.documentElement;
-    parent?.append(style);
-    return !!parent;
-  };
-  if (!mount()) new MutationObserver((_, observer) => mount() && observer.disconnect()).observe(document, { childList: true });
-
   // Hid one after the switch loaded: reload, once the tab is shown and
   // Figma has no edits still saving
   let reloading = false;
@@ -224,7 +186,6 @@ const PAGE_JS: &str = r##"(() => {
     const newly = next.hidden.filter((mode) => !state.hidden.includes(mode));
     state = next;
     if (!changed) return;
-    restyle();
     for (const listener of listeners) listener();
     if (newly.length) {
       if (patched || !window.__ligmaModules.arrived(MODULE)) leave(newly);
@@ -241,18 +202,9 @@ const PAGE_JS: &str = r##"(() => {
     } catch {}
     apply(next);
   };
-  // From another tab, or while this one was frozen and missed it
-  const sync = () => {
-    try {
-      const stored = JSON.parse(localStorage.getItem(KEY));
-      if (stored?.rev > state.rev) apply(stored);
-    } catch {}
-  };
-  addEventListener("storage", (event) => event.key === KEY && sync());
+  window.__ligmaDom.follow(KEY, (stored) => stored.rev > state.rev && apply(stored));
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible") return;
-    sync();
-    if (state.hidden.length && !patched && window.__ligmaModules.arrived(MODULE)) reloadWhenReady();
+    if (document.visibilityState === "visible" && state.hidden.length && !patched && window.__ligmaModules.arrived(MODULE)) reloadWhenReady();
   });
   if (state.hidden.length) install();
 })()"##;

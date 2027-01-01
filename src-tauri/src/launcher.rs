@@ -98,7 +98,6 @@ pub fn show(app: &AppHandle) -> tauri::Result<()> {
 
 fn build(app: &AppHandle, owner: &tauri::Window) -> tauri::Result<WebviewWindow> {
     let (nav_app, popup_app) = (app.clone(), app.clone());
-    #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::External(crate::new_home::launcher_url()))
         .title("New Tab")
         .inner_size(880.0, 560.0)
@@ -126,7 +125,7 @@ fn build(app: &AppHandle, owner: &tauri::Window) -> tauri::Result<WebviewWindow>
     }
     #[cfg(not(windows))]
     let _ = owner;
-    let window = builder.build()?;
+    let window = crate::tabs::make_webview(app, || builder.build())?;
     #[cfg(windows)]
     {
         crate::frame::refresh(&window);
@@ -173,6 +172,7 @@ pub fn hide(app: &AppHandle, refocus: bool) {
         }
         crate::tab_menu::release(&window);
         let _ = window.hide();
+        let _ = window.eval("window.__ligmaHidden?.()");
         if refocus {
             crate::tabs::refocus(&handle);
         }

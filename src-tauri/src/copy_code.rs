@@ -38,15 +38,7 @@ const PAGE_JS: &str = r##"(() => {
     if (stored?.rev > state.rev) state = stored;
   } catch {}
 
-  // The plugin API, if the file can be edited
-  const api = () => {
-    const figma = window.figma;
-    try {
-      return figma?.currentPage && figma.editorType === "figma" ? figma : null;
-    } catch {
-      return null;
-    }
-  };
+  const api = window.__ligmaFigma.design;
   let toast;
   const notify = (figma, message) => {
     try {
@@ -302,7 +294,7 @@ const PAGE_JS: &str = r##"(() => {
   if (state.on) {
     window.__ligmaModules.patch([
       {
-        match: (source) => MENU.test(source),
+        match: ['{action:"copy-as-android"}', MENU],
         source: (source) => source.replace(MENU, "$1,...(window.__ligmaCopyCodeMenu?.($2)??($2?$3:[]))"),
       },
     ]);

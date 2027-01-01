@@ -101,7 +101,6 @@ fn build(app: &AppHandle, label: &str) -> tauri::Result<()> {
         .map(|open| open.content.title.clone())
         .unwrap_or_default();
     let main = crate::tabs::focused_window(app);
-    #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("prompt.html".into()))
         .title(title)
         .inner_size(360.0, 140.0)
@@ -129,21 +128,14 @@ fn build(app: &AppHandle, label: &str) -> tauri::Result<()> {
         #[cfg(not(any(windows, target_os = "macos")))]
         let _ = main;
     }
-    let window = builder.build()?;
+    let window = crate::tabs::make_webview(app, || builder.build())?;
     #[cfg(windows)]
     {
         crate::frame::refresh(&window);
         crate::frame::match_theme(&window);
     }
     #[cfg(target_os = "macos")]
-    {
-        let ns_window = window.clone();
-        window.run_on_main_thread(move || {
-            if let Ok(ns_window) = ns_window.ns_window() {
-                unsafe { crate::tab_menu::round_corners(ns_window.cast()) };
-            }
-        })?;
-    }
+    crate::tab_menu::round_corners(&window)?;
     let label = label.to_owned();
     window.on_window_event(move |event| {
         if let WindowEvent::Destroyed = event {

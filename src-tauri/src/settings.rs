@@ -7,7 +7,7 @@
 //! the gear by the window controls elsewhere)
 //! edits the same file and applies each change right away
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -167,6 +167,13 @@ pub struct Settings {
     pub local_upscale: bool,
     /// Show the image bar's buttons as icons only, their names on hover
     pub image_bar_icons: bool,
+    /// Keep the images of files opened on the disk, to not download them
+    /// again (see image_cache.rs)
+    pub image_cache: ImageCache,
+    /// The most to keep, in GB
+    pub image_cache_limit_gb: u32,
+    /// Keys of the files it's for while it's for chosen ones
+    pub image_cache_chosen: BTreeSet<String>,
     /// Tailwind and React in Figma's right-click menu, under Copy as code,
     /// on every plan
     pub copy_as_code: bool,
@@ -194,6 +201,20 @@ pub struct Settings {
     /// It was `mcpBridge`, off by default, with Figma MCP Bridge. That key
     /// is no longer read, so it's on for everyone once
     pub ligma_mcp: bool,
+    /// Shows Settings' experimental features. Off, they're all off,
+    /// whatever their own settings say
+    pub experimental: bool,
+    /// Experimental: Ligma draws Figma's canvas itself in place of Figma's
+    /// renderer (see native_renderer.rs). Only while `experimental` is on.
+    /// Windows only
+    pub native_renderer: bool,
+    /// Ligma's renderer holds each frame till the page has drawn what
+    /// Figma shows over the canvas for it, so comment pins and the like
+    /// move with it, a refresh later. Only with `native_renderer`
+    pub overlay_sync: bool,
+    /// Frame times and GPU memory over the canvas, of whichever renderer
+    /// draws it, beside the one used before. Only while `experimental` is on
+    pub renderer_stats: bool,
     /// Shortcuts changed in Settings > Keyboard (see keyboard.rs): for each
     /// of Figma's actions, by its name, or Ligma's, as "ligma:new-tab", the
     /// shortcuts that run it in place of its own. An empty list for none
@@ -265,6 +286,9 @@ impl Default for Settings {
             local_heal: true,
             local_upscale: true,
             image_bar_icons: false,
+            image_cache: ImageCache::Off,
+            image_cache_limit_gb: 5,
+            image_cache_chosen: BTreeSet::new(),
             copy_as_code: true,
             lasso_fill: true,
             effects_library: false,
@@ -273,6 +297,10 @@ impl Default for Settings {
             ligma_home_start: "home".into(),
             ligma_home_new_tab_search: true,
             ligma_mcp: true,
+            experimental: false,
+            native_renderer: false,
+            overlay_sync: false,
+            renderer_stats: false,
             keyboard_shortcuts: BTreeMap::new(),
             figma_flags: BTreeMap::new(),
             figma_variants: BTreeMap::new(),
@@ -287,6 +315,16 @@ pub enum ColorScheme {
     System,
     Light,
     Dark,
+}
+
+/// Which files' images are kept
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageCache {
+    #[default]
+    Off,
+    All,
+    Chosen,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -324,7 +362,12 @@ pub fn load(app: &AppHandle) -> Settings {
     };
     let path = dir.join("settings.json");
     let settings = match std::fs::read_to_string(&path) {
-        Ok(json) => serde_json::from_str(&json).unwrap_or_default(),
+        Ok(json) => read(&json),
+        // There, but not to be read now: not written over
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            log::warn!("Couldn't read the settings: {error}");
+            Settings::default()
+        }
         Err(_) => {
             let settings = Settings::default();
             let _ = std::fs::create_dir_all(&dir);
@@ -336,11 +379,28 @@ pub fn load(app: &AppHandle) -> Settings {
     settings
 }
 
+/// Has `settings` be those in effect, neither saved nor applied
+#[cfg(all(test, windows))]
+pub fn put(app: &AppHandle, settings: &Settings) {
+    if !app.manage(Current(Mutex::new(settings.clone()))) {
+        app.state::<Current>().0.lock().unwrap().clone_from(settings);
+    }
+}
+
+/// The settings in `json`, each it can't take left at its default, as one
+/// from a newer Ligma, rather than all of them
+fn read(json: &str) -> Settings {
+    serde_json::from_str(json).unwrap_or_else(|error| {
+        log::warn!("Couldn't read all of the settings: {error}");
+        let all: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).unwrap_or_default();
+        all.into_iter().fold(Settings::default(), |settings, one| merged(&settings, [one].into_iter().collect()).unwrap_or(settings))
+    })
+}
+
 fn save(app: &AppHandle, settings: &Settings) -> Result<(), String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("settings.json"), serde_json::to_string_pretty(settings).unwrap())
-        .map_err(|e| e.to_string())
+    crate::whole::write(&dir.join("settings.json"), &serde_json::to_string_pretty(settings).unwrap()).map_err(|e| e.to_string())
 }
 
 /// Opens the settings window, or focuses it if it's already open
@@ -364,7 +424,6 @@ pub fn open_window_at(app: &AppHandle, section: Option<&str>) -> tauri::Result<(
     }
     let size = window_size(app);
     // Shown by `get_settings`, once the page is at the interface scale
-    #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("settings.html".into()))
         .title("Settings")
         .inner_size(size.width, size.height)
@@ -397,7 +456,7 @@ pub fn open_window_at(app: &AppHandle, section: Option<&str>) -> tauri::Result<(
         // GTK draws the frame: the desktop's shadow and rounded corners
         builder = builder.shadow(true);
     }
-    let window = builder.build()?;
+    let window = crate::tabs::make_webview(app, || builder.build())?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
     #[cfg(any(windows, target_os = "linux"))]
     crate::app_icon::apply_to(&window);
@@ -575,6 +634,16 @@ pub fn update_blocking(app: &AppHandle, edit: impl FnOnce(&mut Settings) -> bool
 /// Saves `settings` and applies them to the running app
 pub fn change(app: &AppHandle, settings: Settings) -> Result<(), String> {
     save(app, &settings)?;
+    // In effect before they're applied, for what's applied to read them,
+    // as whether tabs opened meanwhile are made ready for Ligma's renderer
+    let plugins_changed = {
+        let current = app.state::<Current>();
+        let mut current = current.0.lock().unwrap();
+        let shown = |s: &Settings| (s.rail_plugins, s.rail_widgets, s.actions_plugins_tab);
+        let changed = shown(&current) != shown(&settings);
+        current.clone_from(&settings);
+        changed
+    };
     crate::tabs::apply_settings(app, &settings);
     crate::game_mode::apply_settings(&settings);
     crate::notifications::apply_settings(&settings);
@@ -588,21 +657,15 @@ pub fn change(app: &AppHandle, settings: Settings) -> Result<(), String> {
     crate::adjustments::apply_settings(app, &settings);
     crate::color_adjustments::apply_settings(app, &settings);
     crate::ai_actions::apply_settings(app, &settings);
+    crate::image_cache::apply_settings(app, &settings);
     crate::three_d::apply_settings(app, &settings);
     crate::copy_code::apply_settings(app, &settings);
     crate::lasso::apply_settings(app, &settings);
     crate::effects::apply_settings(app, &settings);
     crate::mcp_bridge::apply_settings(app, &settings);
+    crate::native_renderer::apply_settings(app, &settings);
     crate::keyboard::apply_settings(app, &settings);
     crate::figma_flags::apply_settings(app, &settings);
-    let plugins_changed = {
-        let current = app.state::<Current>();
-        let mut current = current.0.lock().unwrap();
-        let shown = |s: &Settings| (s.rail_plugins, s.rail_widgets, s.actions_plugins_tab);
-        let changed = shown(&current) != shown(&settings);
-        *current = settings;
-        changed
-    };
     if plugins_changed {
         crate::plugins::push(app);
     }
@@ -655,5 +718,13 @@ mod tests {
     #[test]
     fn merged_turns_down_a_wrong_value() {
         assert!(merged(&Settings::default(), changes(serde_json::json!({ "threeD": "yes" }))).is_err());
+    }
+
+    /// As a newer Ligma leaves behind
+    #[test]
+    fn a_value_it_does_not_know_loses_only_itself() {
+        let out = read(r#"{ "colorScheme": "sepia", "interfaceScale": 125, "discordRichPresence": false, "madeUp": 3 }"#);
+        assert_eq!((out.interface_scale, out.discord_rich_presence), (125, false));
+        assert!(out.color_scheme == Settings::default().color_scheme);
     }
 }

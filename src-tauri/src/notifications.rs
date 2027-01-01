@@ -119,7 +119,7 @@ pub fn start(app: &AppHandle) {
         let _ = mac_notification_sys::set_application(&app.config().identifier);
     }
     let app = app.clone();
-    std::thread::spawn(move || loop {
+    crate::thread("notifications", move || loop {
         std::thread::sleep(CHECK_EVERY);
         if ENABLED.load(Ordering::Relaxed) {
             check(&app);
