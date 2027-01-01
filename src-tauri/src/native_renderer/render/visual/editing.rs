@@ -873,26 +873,28 @@ fn whats_drawn_looks_at_the_units_near_it() {
     stage.tab("moved").send(&scene.page.clone().whole(), |header| near.put(header));
     stage.still();
     let units = stage.sizes().iter().find(|(name, _)| *name == "units").unwrap().1;
-    let mut looked = |step: f64, steps: usize| {
-        let before = UNITS_LOOKED_AT.load(Ordering::SeqCst);
-        for at in 1..=steps {
-            stage.look(near.moved(at as f64 * step, 0.0));
-            stage.rest(Till::Drawn);
-        }
-        (UNITS_LOOKED_AT.load(Ordering::SeqCst) - before) / steps
+    // Of most steps, as one that takes a slow computer long enough for the
+    // view to count as still draws other levels too
+    let looked = |stage: &mut Stage, from: Look, step: f64| {
+        let mut each: Vec<usize> = (1..=20)
+            .map(|at| {
+                let before = UNITS_LOOKED_AT.load(Ordering::SeqCst);
+                stage.look(from.moved(at as f64 * step, 0.0));
+                stage.rest(Till::Drawn);
+                UNITS_LOOKED_AT.load(Ordering::SeqCst) - before
+            })
+            .collect();
+        println!("{each:?}");
+        each.sort_unstable();
+        each[each.len() / 2]
     };
     // Over what's drawn already, then onto more
-    let (nudged, panned) = (looked(2.0, 20), looked(60.0, 20));
+    let (nudged, panned) = (looked(&mut stage, near, 2.0), looked(&mut stage, near, 60.0));
     println!("of {units} units, {nudged} looked at each time it's nudged and {panned} as it's panned");
     // All of it in view and drawn already
     stage.look(scene.look);
     stage.still();
-    let before = UNITS_LOOKED_AT.load(Ordering::SeqCst);
-    for at in 1..=20 {
-        stage.look(scene.look.moved(at as f64 * 2.0, 0.0));
-        stage.rest(Till::Drawn);
-    }
-    let whole = (UNITS_LOOKED_AT.load(Ordering::SeqCst) - before) / 20;
+    let whole = looked(&mut stage, scene.look, 2.0);
     println!("{whole} looked at each time all of it's nudged");
     assert!(whole < units / 4, "{whole} of {units} units looked at each time all of it's nudged");
     assert!(nudged < units / 4, "{nudged} of {units} units looked at each time it's nudged");
