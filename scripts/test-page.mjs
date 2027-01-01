@@ -2025,8 +2025,6 @@ const win = {
 modules[6] = { w: win };
 sources[6] = "x.HTMLWindow}";
 const pointer = { over: null, asked: null, picked: [] };
-modules[7] = { o: { hoverState: () => ({ hoveredNodeGuid: { getCopy: () => pointer.over } }) } };
-sources[7] = "hoveredNodeGuid";
 const outlined = (() => {
   const { getViewportInfo, updateViewportInfo, logFullscreenActionToDatadogRum } = page._fullscreen_;
   // Another of Figma's app, which the hook hasn't followed yet
@@ -2164,11 +2162,6 @@ await check("what's under the pointer is found in outline mode, in a window of a
     // Which isn't to take more than half of the time
     if (over === "1:1") await new Promise((done) => setTimeout(done, 50));
   }
-  // The same layer again: drawn, but not for each move
-  pointer.asked = "1:2";
-  tell("pointermove", { buttons: 0, timeStamp: performance.now(), target: page.document.body });
-  is(shownOf(outlined.frame()).length, 0, "over the same");
-  is(outlinesOf(shownOf(await quiet(400))), [2], "once it's still");
   // Figma draws one more by itself, which isn't to have it found again
   outlined.frame();
   const drawn = outlined.drawn();

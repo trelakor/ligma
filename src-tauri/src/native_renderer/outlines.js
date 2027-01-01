@@ -46,8 +46,8 @@
   const BETWEEN = { [NEAR]: [1 / 4, 1 / 2], [CLOSE]: [1, 2] };
   // The most pixels across Figma's window can have
   const WIDEST = 8000;
-  // How often what Figma draws over the canvas is drawn while the pointer
-  // moves over the same layer, in ms
+  // How long what Figma draws over the canvas waits at most while cells are
+  // gone over, or for what's under the pointer, in ms
   const SAME = 100;
 
   const ACTION = "toggle-outlines";
@@ -57,9 +57,8 @@
   let state = null;
   let act = null;
   let quiet = null;
-  // Figma's window, as its engine has it, and what it has the pointer over
+  // Figma's window, as its engine has it
   let win = null;
-  let over = null;
   let broken = false;
   const sourceOf = (value) => (typeof value === "function" ? Function.prototype.toString.call(value) : "");
   function find() {
@@ -69,7 +68,6 @@
       if (!act && source.includes('source:"cpp"') && source.includes(".reportUnregisteredTrigger(") && source.includes("triggerAction(")) act = Object.values(require(id)).find((value) => sourceOf(value).includes("reportUnregisteredTrigger")) ?? null;
       if (!quiet && source.includes('type:"settings_changed"') && source.includes("fileLoadTime")) quiet = Object.values(require(id)).find((value) => /^function [\w$]*\(([\w$]+)\)\{[\w$]+=!0;try\{\1\(\)\}finally\{/.test(sourceOf(value))) ?? null;
       if (!win && source.includes(".HTMLWindow}")) win = Object.values(require(id)).find((value) => typeof value?.updateSize === "function" && typeof value.updateDevicePixelRatio === "function") ?? null;
-      if (!over && source.includes("hoveredNodeGuid")) over = Object.values(require(id)).find((value) => typeof value?.hoverState === "function") ?? null;
       if (!state && source.includes("get shouldStayZoomedToFit(){")) state = Object.values(require(id)).find((value) => typeof value?.canvasViewState === "function") ?? null;
     });
     looking?.soon();
@@ -122,10 +120,6 @@
     const { zoom, center } = figma.viewport;
     return `${zoom},${center.x},${center.y}`;
   };
-  const hovered = () => {
-    const guid = over?.hoverState().hoveredNodeGuid?.getCopy?.();
-    return guid === undefined ? NaN : JSON.stringify(guid);
-  };
 
   // What Ligma has of `page`, whose scene is at `root`: its cells, each a box of it, the
   // zoom strokes' outlines were had at, 0 if they weren't, the bytes of the
@@ -160,7 +154,6 @@
   // What's under the pointer was found in outline mode for the last frame
   let found = true;
   let pressed = false;
-  let drawn = -Infinity;
   let at = "";
   let shownAt = "";
   let timer = 0;
@@ -168,58 +161,86 @@
   // The page that couldn't be gone over
   let cant = null;
 
-  // Has Figma draw frames no one sees, `run`, each of a `box` of the page at
-  // a `zoom` as its window were that big, or of the few pixels at the corner
-  // of the view, and puts all back before anything else has seen it
-  function aside(frames, run) {
-    const viewport = figma.viewport;
-    const { zoom, center } = viewport;
+  // Figma draws only for no one to see during `draw`, and nothing else hears
+  // of the view meanwhile. It's told its panels' part of the window
+  function unheard(draw) {
     const app = window._fullscreen_;
     const { width, height } = app.getViewportInfo();
-    // Its panels' part of the window
-    const beside = innerWidth - width;
-    const below = innerHeight - height;
     const tell = Object.getOwnPropertyDescriptor(app, "updateViewportInfo");
+    unseen = {};
+    try {
+      app.updateViewportInfo = () => {};
+      draw(innerWidth - width, innerHeight - height);
+    } finally {
+      unseen = null;
+      if (tell) Object.defineProperty(app, "updateViewportInfo", tell);
+      else delete app.updateViewportInfo;
+    }
+  }
+
+  // Has Figma find what's under the pointer among outlines without making all
+  // of the view's: in the few pixels at its corner, which stays where it is as
+  // the window's size changes. It'd be found again with the setting off if it
+  // weren't in a frame of its own, or the view had moved for it, which takes
+  // longer too. The frame drawn as the window's as it was is to be seen
+  function pick(run) {
+    try {
+      unheard((beside, below) => {
+        win.updateSize(beside + 8, below + 8);
+        fixed(run);
+        hide();
+      });
+    } finally {
+      win.updateSize(innerWidth, innerHeight);
+    }
+  }
+
+  // `run`, whose frame otherwise first has the window as big as it is
+  function fixed(run) {
     const size = Object.getOwnPropertyDescriptor(win, "updateSize");
     const ratio = Object.getOwnPropertyDescriptor(win, "updateDevicePixelRatio");
-    const back = () => {
+    win.updateSize = win.updateDevicePixelRatio = () => {};
+    try {
+      run();
+    } finally {
       if (size) Object.defineProperty(win, "updateSize", size);
       else delete win.updateSize;
       if (ratio) Object.defineProperty(win, "updateDevicePixelRatio", ratio);
       else delete win.updateDevicePixelRatio;
-    };
+    }
+  }
+
+  // Has Figma draw frames no one sees, `run`, each of a `box` of the page at
+  // a `zoom` as its window were that big, and puts all back before anything
+  // else has seen it
+  function aside(frames, run) {
+    unheard((beside, below) => drawAside(frames, run, beside, below));
+  }
+  function drawAside(frames, run, beside, below) {
+    const viewport = figma.viewport;
+    const { zoom, center } = viewport;
     // Changing its size draws a frame, of nothing this far off
     const away = { x: 1e7, y: 1e7 };
-    unseen = {};
+    let scaled = false;
     try {
-      app.updateViewportInfo = () => {};
-      let scaled = false;
       for (const { box, zoom: to, what } of frames) {
-        const [across, down] = box ? [(box[2] - box[0]) * to, (box[3] - box[1]) * to] : [8, 8];
-        const middle = box ? { x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2 } : { x: center.x - (width - across) / 2 / zoom, y: center.y - (height - down) / 2 / zoom };
-        viewport.center = box ? away : middle;
-        const fits = Math.min(1, WIDEST / Math.max(across, down));
-        if (box) {
-          win.updateDevicePixelRatio(fits);
-          scaled = true;
-        }
+        const [across, down] = [(box[2] - box[0]) * to, (box[3] - box[1]) * to];
+        viewport.center = away;
+        scaled = true;
+        win.updateDevicePixelRatio(Math.min(1, WIDEST / Math.max(across, down)));
         win.updateSize(beside + across, below + down);
-        if (box) viewport.zoom = to;
-        viewport.center = middle;
-        // Which its frame has as it is for real
-        win.updateSize = win.updateDevicePixelRatio = () => {};
+        viewport.zoom = to;
+        viewport.center = { x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2 };
         unseen = { what, bytes: 0 };
-        run();
+        fixed(run);
         const { bytes } = unseen;
         unseen = {};
-        back();
-        what?.had(bytes);
+        what.had(bytes);
       }
       viewport.center = away;
       if (scaled) win.updateDevicePixelRatio(devicePixelRatio);
       win.updateSize(innerWidth, innerHeight);
     } finally {
-      back();
       unseen = {};
       viewport.zoom = zoom;
       viewport.center = center;
@@ -229,9 +250,6 @@
         if (Math.hypot(x, y) * zoom < 0.1) break;
         viewport.center = { x: center.x + x * tries, y: center.y + y * tries };
       }
-      unseen = null;
-      if (tell) Object.defineProperty(app, "updateViewportInfo", tell);
-      else delete app.updateViewportInfo;
     }
   }
 
@@ -422,7 +440,6 @@
   function show() {
     going = false;
     pointed = true;
-    drawn = -Infinity;
     reveal();
     drawFrame();
   }
@@ -473,17 +490,9 @@
           rest(picking);
           return;
         }
-        const was = hovered();
-        aside([{}], run);
+        pick(run);
         picked = performance.now();
         picking = Math.min(picked - now, SAME / 2);
-        if (!pressed && hovered() === was && now - drawn < SAME) {
-          owed = true;
-          due = drawn + SAME;
-          rest(SAME);
-          return;
-        }
-        hide();
       }
     } catch (error) {
       hook.outlines.error = String(error?.stack ?? error);
@@ -494,7 +503,6 @@
       return run();
     }
     owed = fresher = false;
-    drawn = performance.now();
     shownAt = seen();
     const result = run();
     // Changed in this frame, so it's drawn again with its own
