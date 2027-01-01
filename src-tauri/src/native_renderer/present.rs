@@ -541,6 +541,14 @@ impl Hub {
         self.poke();
     }
 
+    /// The latest frame's outlines, as more of the page's layers have come
+    pub fn outlined(&self, outlines: Shown) {
+        if let Some(frame) = self.frames.lock().unwrap().back_mut() {
+            frame.outlines = Some(outlines);
+        }
+        self.poke();
+    }
+
     /// The latest frame to show with what's drawn up to frame `seq`: one that
     /// changes nothing in the scene since, so its view and what Figma draws
     /// over it go with the scene as it's drawn. With it, the oldest frame that

@@ -920,9 +920,8 @@ onmessage = async (event) => {
   // What Figma drew the canvas from last, which is another for another page
   let canvasRoot = null;
   function send(f, edited) {
-    // A frame of the whole page's outlines isn't shown
-    const unseen = hook.outlines?.gathering();
-    const redrawn = layersIn(f, forestLength(f.renderTreeForest));
+    // One had for what's under the pointer in outline mode isn't shown
+    const unseen = hook.outlines?.unseen();
     if (!unseen) watchView(f);
     const whole = rect ?? measure() ?? [0, 0, innerWidth, innerHeight];
     const [cx, cy, cw, ch] = inWindow(whole);
@@ -957,6 +956,7 @@ onmessage = async (event) => {
       scale: f.canvasToPixels?.scale ?? 1,
       dpr,
     };
+    const shown = { x: -view.ox / view.scale, y: -view.oy / view.scale, width: (cw * dpr) / view.scale, height: (ch * dpr) / view.scale };
     const header = headed(
       JSON.stringify({
         session,
@@ -965,7 +965,7 @@ onmessage = async (event) => {
         root: layers ? staticLayer.treeRootId : f.canvasRootNodeId,
         layers,
         released: Array.from(f.releasedNodeIds ?? []),
-        ...(hook.outlines?.header(view, redrawn) ?? view),
+        ...(hook.outlines?.header(view, shown, f.canvasRootNodeId) ?? view),
         bg: [color.red ?? 0, color.green ?? 0, color.blue ?? 0, color.alpha ?? 0],
         checker: f.checkerboardStyle ?? 0,
         grid: !!f.pixelGrid,
@@ -986,7 +986,6 @@ onmessage = async (event) => {
     // which for a whole scene held the page up for tens of milliseconds
     const chunks = [header, ...forestParts(f.renderTreeForest), ui];
     hook.sent++;
-    hook.outlines?.sent(f, redrawn, ui.length);
     if (ring(chunks)) {
       lost.frames = 0;
       if (unseen) return;
@@ -1196,6 +1195,8 @@ onmessage = async (event) => {
   function sentFrame(seq, view) {
     views.push({ seq, view });
     if (views.length > VIEWS) views.shift();
+    // From the first on, moved or not, for outline mode
+    follow();
     // The HTML's been there since a frame of the page's before, as when
     // the view's not moved: nothing of the page's to wait for
     const info = told();
@@ -1206,7 +1207,6 @@ onmessage = async (event) => {
     }
     // Figma's worker, when it draws, shows frames as late as Figma has it
     leads = hook.toWorker ? null : view;
-    follow();
     if (inFrame || asked) return;
     // Sent outside the page's frames: looked at as the next ends, should no
     // callback of Figma's run in it

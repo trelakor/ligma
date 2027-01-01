@@ -1,57 +1,40 @@
-// Outline mode without Figma making its outlines again each frame
+// Outline mode without Figma making its outlines
 //
 // Figma's overlay has the outline of every layer in view, made anew each
-// frame: 0.3 s of the page's time for one of 34,000 layers. So once that
-// takes long, they're all had from Figma in a frame of the whole page, which
-// Ligma keeps and doesn't show (see outlines.rs), and Figma draws the frames
-// after with its own outline mode off. While nothing's touched the page is
-// gone over again in cells, a few hundredths of a second each, for the
-// outlines of strokes, which Figma only draws from 4 pixels wide, and for
-// what's changed out of view
+// frame: 0.3 s of the page's time for one of 34,000 layers. So its own outline
+// mode is off as it draws, and Ligma makes them of the page's layers (see
+// outline_layers.rs). Those are read here, off Figma's own list of them, a few
+// milliseconds at a time, and once they've all been only those its engine says
+// have changed. Where outline mode's been used before that's done ahead, once
+// a file's open and nothing's going on, for it to be there at once
 //
 // Figma takes what's under the pointer by its outline in outline mode, in the
 // frame after the pointer moves. So that has it on, in a window of a few
-// pixels at the pointer's view, where it makes next to none. And once layers
-// change, a frame has Figma's own, which take the place of those kept
+// pixels at the pointer's view, where it makes next to none
 //
 // Goes after page_hook.js, which has each frame of Figma's go through `frame`
-// here, and what it sends through `header` and `sent`
+// here, and what it sends through `header`
 (() => {
   const hook = window.__ligmaHook;
   if (!hook) return;
 
-  // Bytes of a frame's outlines that take Figma around 5 ms
-  const LIGHT = 300000;
-  // How long nothing's moved, and nothing been touched, before the page is
-  // gone over, how long after a change that's done again out of view and in
-  // view, and how long between two cells, in ms
+  // How long is read for at once while outline mode's on, and for a frame's
+  // own changes, in ms, and how long after a file's opened it's read ahead
+  const READ = 6;
+  const IN_FRAME = 8;
+  const AHEAD = 5000;
+  // As many bytes as go along with a frame, and as are sent at once
+  const WITH_FRAME = 1 << 16;
+  const SENT = 1 << 18;
+  // How long nothing's moved for what's under the pointer to be looked for,
+  // and how long that waits at most, in ms
   const STILL = 200;
-  const QUIET = 500;
-  const CHANGED = 4000;
-  const SETTLED = 1500;
-  const APART = 50;
-  // The bytes a cell's outlines are about, and the most of one that isn't
-  // parted, each tens of ms of Figma's time
-  const CELL = 500000;
-  const BIG = 1000000;
-  const MOST_CELLS = 400;
-  const LEAST_SIDE = 200;
-  // The zoom all but strokes' outlines are had at, those of strokes, and
-  // those of strokes where the view's zoomed in past that. Zoomed in further
-  // yet, each frame has Figma's own
-  const FAR = 1 / 32;
-  const NEAR = 1;
-  const CLOSE = 4;
-  // And between, for from which zoom each is there
-  const BETWEEN = { [NEAR]: [1 / 4, 1 / 2], [CLOSE]: [1, 2] };
-  // The most pixels across Figma's window can have
-  const WIDEST = 8000;
-  // How long what Figma draws over the canvas waits at most while cells are
-  // gone over, or for what's under the pointer, in ms
   const SAME = 100;
+  const USED = "ligma-outline-mode";
 
   const ACTION = "toggle-outlines";
   let looking = null;
+  let looked = -Infinity;
   // Figma's canvas view state, what runs an action of its menus, and what
   // runs something without the message that a setting's changed
   let state = null;
@@ -59,19 +42,31 @@
   let quiet = null;
   // Figma's window, as its engine has it
   let win = null;
+  // What Figma's engine says of layers, see `follows`
+  let changes = null;
   let broken = false;
   const sourceOf = (value) => (typeof value === "function" ? Function.prototype.toString.call(value) : "");
+  const HELPERS = ".AccessibilityHelpers,";
+  const helpers = (exports) => Object.values(exports ?? {}).find((value) => typeof value?.flushChangedNodes === "function" && typeof value.setMapping === "function") ?? null;
+  window.__ligmaModules?.take([HELPERS]);
   function find() {
-    if (state && act && quiet && win) return true;
+    if (state && act && quiet && win && changes) return true;
     state ??= Object.values(window.__ligmaModules?.taken.get("get shouldStayZoomedToFit(){") ?? {}).find((value) => typeof value?.canvasViewState === "function") ?? null;
+    changes ??= helpers(window.__ligmaModules?.taken.get(HELPERS));
     looking ??= window.__ligmaModules?.look((source, id, require) => {
       if (!act && source.includes('source:"cpp"') && source.includes(".reportUnregisteredTrigger(") && source.includes("triggerAction(")) act = Object.values(require(id)).find((value) => sourceOf(value).includes("reportUnregisteredTrigger")) ?? null;
       if (!quiet && source.includes('type:"settings_changed"') && source.includes("fileLoadTime")) quiet = Object.values(require(id)).find((value) => /^function [\w$]*\(([\w$]+)\)\{[\w$]+=!0;try\{\1\(\)\}finally\{/.test(sourceOf(value))) ?? null;
       if (!win && source.includes(".HTMLWindow}")) win = Object.values(require(id)).find((value) => typeof value?.updateSize === "function" && typeof value.updateDevicePixelRatio === "function") ?? null;
+      if (!changes && source.includes(HELPERS)) changes = helpers(require(id));
       if (!state && source.includes("get shouldStayZoomedToFit(){")) state = Object.values(require(id)).find((value) => typeof value?.canvasViewState === "function") ?? null;
     });
-    looking?.soon();
-    return !!(state && act && quiet && win);
+    // That's done as nothing's going on, which as a file opens is long after
+    // the user may have switched it on
+    if (state?.canvasViewState().showOutlines.getCopy() && performance.now() - looked > 1000) {
+      looking?.now();
+      looked = performance.now();
+    } else looking?.soon();
+    return !!(state && act && quiet && win && changes);
   }
 
   // Figma's setting is off while the user has it on. Its interface goes on
@@ -92,10 +87,10 @@
         return hidden && this.handle === handle ? !value : value;
       };
     }
-    own.subscribeFromJs(() => {
-      // Switched by the user while Figma has it off, so to on
-      if (!flipping && hidden && raw.call(state.canvasViewState().showOutlines)) setTimeout(flip);
-    });
+    // Switched by the user while Figma has it off, so to on
+    const switched = () => !flipping && hidden && raw.call(state.canvasViewState().showOutlines);
+    // A frame may have come first
+    own.subscribeFromJs(() => void (switched() && setTimeout(() => switched() && flip())));
   }
   function flip() {
     // Figma counts each action its menus run, which this isn't
@@ -116,60 +111,395 @@
   const hide = () => void (hidden || flip());
   const reveal = () => void (hidden && flip());
 
-  // Figma takes its plugin API off the page as a plugin starts, and at times
-  // for good. Without it the view can't be told, so Figma's own outlines are
-  // drawn till it's back
-  const api = () => {
-    try {
-      return !!(window.figma?.currentPage && window.figma.viewport);
-    } catch {
-      return false;
+  // The page's layers, as outline_layers.rs takes them: numbers of 4 bytes, by
+  // what it has the bits of a layer's row as
+  const BOX = 1;
+  const NETWORK = 2;
+  const PATH = 3;
+  const HIDDEN = 1 << 4;
+  const COMPONENT = 1 << 5;
+  const MASK = 1 << 6;
+  const BOOLEAN = 1 << 7;
+  const GROUP = 1 << 8;
+  const STROKE = 1 << 9;
+  const LIKE = 1 << 10;
+  const GONE = 1 << 11;
+  const rows = (() => {
+    let bytes = new Uint8Array(1 << 16);
+    let whole = new Uint32Array(bytes.buffer);
+    let parts = new Float32Array(bytes.buffer);
+    let length = 0;
+    const text = new TextEncoder();
+    const room = (more) => {
+      if (length + more <= bytes.length) return;
+      const bigger = new Uint8Array(Math.max(bytes.length * 2, (length + more + 7) & ~7));
+      bigger.set(bytes.subarray(0, length));
+      bytes = bigger;
+      whole = new Uint32Array(bytes.buffer);
+      parts = new Float32Array(bytes.buffer);
+    };
+    // So many bytes before their own, and up to three after them
+    const sized = (at, size) => {
+      whole[at >> 2] = size;
+      length = at + 4 + size;
+      while (length & 3) bytes[length++] = 0;
+    };
+    return {
+      int(n) {
+        room(4);
+        whole[length >> 2] = n;
+        length += 4;
+      },
+      float(n) {
+        room(4);
+        parts[length >> 2] = n;
+        length += 4;
+      },
+      bytes(from) {
+        room(from.length + 8);
+        bytes.set(from, length + 4);
+        sized(length, from.length);
+      },
+      texts(all) {
+        const at = length;
+        let size = 0;
+        for (const one of all) {
+          room(4 + size + one.length * 3 + 8);
+          size += text.encodeInto(one, bytes.subarray(at + 4 + size)).written;
+          bytes[at + 4 + size++] = 32;
+        }
+        room(8);
+        sized(at, size);
+      },
+      length: () => length,
+      cut: (to) => void (length = to),
+      put: (at, n) => void (whole[at >> 2] = n),
+      take() {
+        const taken = bytes.slice(0, length);
+        length = 0;
+        return taken;
+      },
+    };
+  })();
+
+  // Which page's read and by what, the numbers its layers have for Ligma, by
+  // their ids, those to read still, the next last, when it was begun, as a
+  // number that goes up, and how many bodies were sent since
+  let graph = null;
+  let page = null;
+  let numbers = new Map();
+  let ids = [];
+  let waiting = [];
+  // Texts, whose outlines take most of the time, left for after the rest, those
+  // that have been read since, and the layers whose strokes' outlines Ligma's asked for, as those take many
+  // times as long again and only show zoomed in
+  let texts = [];
+  let complete = new Set();
+  let stroked = new Set();
+  let begun = 0;
+  let sent = 0;
+  let reading = 0;
+  // It's read only as nothing's going on
+  let idly = false;
+  let used = false;
+  try {
+    used = localStorage.getItem(USED) === "1";
+  } catch {}
+
+  // Has Figma's engine keep which layers change, as it does for what reads the
+  // page out loud, and gives both of them all of those
+  let doc = null;
+  let took = null;
+  const changed = new Set();
+  function follows() {
+    if (took) return;
+    const { flushChangedNodes, setMapping } = changes;
+    // As it has a design file's. 0 is none
+    const DESIGN = 3;
+    const theirs = new Set();
+    let mapped = 0;
+    took = () => {
+      for (const id of flushChangedNodes.call(changes, doc)) {
+        changed.add(id);
+        if (mapped) theirs.add(id);
+      }
+    };
+    changes.flushChangedNodes = function (of) {
+      if (of !== doc) return flushChangedNodes.apply(this, arguments);
+      took();
+      const all = [...theirs];
+      theirs.clear();
+      return all;
+    };
+    changes.setMapping = function (of, mapping) {
+      if (of !== doc) return setMapping.apply(this, arguments);
+      mapped = mapping;
+      return setMapping.call(this, of, mapping || DESIGN);
+    };
+    setMapping.call(changes, doc, DESIGN);
+  }
+
+  const number = (id) => {
+    let n = numbers.get(id);
+    if (n === undefined) {
+      numbers.set(id, (n = numbers.size));
+      ids.push(id);
+      waiting.push(id);
     }
+    return n;
   };
-  const seen = () => {
-    const { zoom, center } = figma.viewport;
-    return `${zoom},${center.x},${center.y}`;
+  const none = { m00: 1, m01: 0, m02: 0, m10: 0, m11: 1, m12: 0 };
+  // Adds a layer's row, and what's in it that hasn't been read to those to be
+  function row(id, all) {
+    const n = numbers.get(id);
+    const node = graph.get(id);
+    const from = rows.length();
+    rows.int(n);
+    if (!node) {
+      rows.int(GONE);
+      return;
+    }
+    rows.int(0);
+    const { type } = node;
+    const isPage = id === page;
+    let bits = 0;
+    const { m00, m01, m02, m10, m11, m12 } = (!isPage && (node.privateRelativeTransform ?? node.relativeTransform)) || none;
+    for (const part of [m00, m01, m02, m10, m11, m12]) rows.float(part);
+    const [width, height] = isPage ? [0, 0] : [node.derivedWidth ?? 0, node.derivedHeight ?? 0];
+    rows.float(width);
+    rows.float(height);
+    let inside = node.childrenGuids ?? [];
+    if (!isPage) {
+      if (!node.visible) bits |= HIDDEN;
+      if (node.isInstance || node.isComponentish || node.isStateGroup) bits |= COMPONENT;
+      if (node.mask) bits |= MASK;
+      if (type === "BOOLEAN_OPERATION") bits |= BOOLEAN;
+      const paints = node.strokePaints;
+      const stroke = !!(paints?.data ?? paints)?.some?.(({ visible, opacity }) => visible !== false && opacity !== 0);
+      if (node.resizeToFit || node.isGroup) bits |= GROUP;
+      // Figma outlines no shape that nothing's painted of
+      else if (stroke || node.hasPaintedFill || HOLDS.has(type)) {
+        if (type === "TEXT" && !all && !complete.has(id)) texts.push(id);
+        else {
+          if (type === "TEXT") complete.add(id);
+          bits |= outline(node, type, width, height);
+        }
+      }
+      // As far as it goes out of the layer
+      const reach = stroke ? { OUTSIDE: 1, CENTER: 0.5 }[node.strokeAlign] * node.strokeWeight : 0;
+      if (reach > 0) {
+        bits |= STROKE;
+        rows.float(reach);
+        const paths = (of) => (stroked.has(id) ? (of || []).map(({ data }) => data) : []);
+        rows.texts(paths(node.strokeGeometry));
+        // One outside has none of the layer itself
+        rows.texts(paths(node.strokeAlign === "OUTSIDE" && node.fillGeometry));
+      }
+      // Figma hasn't made what's in a hidden instance, which is as in its
+      // component
+      if (!inside.length && node.isInstance && node.symbolId) {
+        bits |= LIKE;
+        rows.int(number(node.symbolId));
+      }
+    }
+    rows.int(inside.length);
+    // The first is read next
+    const before = waiting.length;
+    for (const id of inside) rows.int(number(id));
+    if (waiting.length > before + 1) waiting.push(...waiting.splice(before).reverse());
+    rows.put(from + 4, bits);
+  }
+  const HOLDS = new Set(["FRAME", "INSTANCE", "SYMBOL", "SECTION"]);
+  // Adds how a layer's outline goes, and gives which kind it is
+  function outline(node, type, width, height) {
+    if (type === "VECTOR" || type === "LINE") {
+      const info = node.vectorDataInfo;
+      const bytes = info?.blobs?.[info.data?.vectorNetworkBlob]?.bytes;
+      if (!bytes?.length) return 0;
+      const { x, y } = info.data.normalizedSize ?? {};
+      rows.float(x ? width / x : 1);
+      rows.float(y ? height / y : 1);
+      rows.bytes(bytes);
+      return NETWORK;
+    }
+    if (type === "FRAME" || type === "INSTANCE" || type === "SYMBOL" || type === "RECTANGLE" || type === "ROUNDED_RECTANGLE") {
+      const { topLeft, topRight, bottomLeft, bottomRight } = node.cornerRadiusValues ?? {};
+      if (!topLeft && !topRight && !bottomLeft && !bottomRight) return BOX;
+    }
+    const paths = node.fillGeometry;
+    if (!paths?.length) return BOX;
+    rows.texts(paths.map(({ data }) => data));
+    return PATH;
+  }
+
+  // Whether there's anything left to read
+  const left = () => waiting.length || texts.length;
+  // Reads for so long, or till there's as much as goes in one body. `all` has
+  // texts' outlines read with them
+  function read(until, most, all) {
+    const start = rows.length();
+    while (left() && performance.now() < until && rows.length() - start < most) {
+      const from = rows.length();
+      try {
+        if (waiting.length) row(waiting.pop(), all);
+        else row(texts.shift(), true);
+      } catch (error) {
+        // One layer that can't be read is only left out
+        rows.cut(from);
+        hook.outlines.error ??= String(error?.stack ?? error);
+      }
+    }
+  }
+  // Starts what's sent next, with which it is
+  function begin() {
+    if (rows.length()) return;
+    rows.int(begun);
+    rows.int(sent);
+  }
+  const some = () => rows.length() > 8;
+  function post() {
+    if (!some()) return;
+    const body = rows.take();
+    sent++;
+    const send = (tries) =>
+      fetch(location.origin + hook.pushTo + "layers", { method: "POST", body, cache: "no-store", credentials: "omit" })
+        .then((response) => {
+          if (!response.ok) throw new Error(`${response.status}`);
+        })
+        .catch((error) => {
+          if (tries) setTimeout(send, 200, tries - 1);
+          else off(error);
+        });
+    send(3);
+  }
+
+  // Starts over for a page that wasn't the one before
+  function onPage() {
+    graph = hook.sceneGraph()?.() ?? null;
+    const now = graph?.getCurrentPage?.()?.guid;
+    if (!now || now === page) return !!now;
+    doc = graph.scene;
+    follows();
+    took();
+    changed.clear();
+    page = now;
+    numbers = new Map();
+    ids = [];
+    waiting = [];
+    texts = [];
+    complete = new Set();
+    stroked = new Set();
+    begun = Math.max(begun + 1, Math.floor(Date.now() / 100) % 2 ** 32);
+    sent = 0;
+    rows.cut(0);
+    number(page);
+    return true;
+  }
+  // What's in view is read before the rest: the page's own layers that are
+  // go last, as what's read next is
+  function inViewFirst() {
+    const { x, y, width, height } = view ?? {};
+    if (!width) return;
+    const seen = (id) => {
+      try {
+        const box = graph.get(id).absoluteBoundingBox;
+        const [w, h] = [box.w ?? box.width, box.h ?? box.height];
+        return box.x < x + width && box.x + w > x && box.y < y + height && box.y + h > y;
+      } catch {
+        return false;
+      }
+    };
+    const [out, within] = [[], []];
+    for (const id of waiting) (seen(id) ? within : out).push(id);
+    waiting = [...out, ...within];
+  }
+  // Takes which layers have changed since it was last asked
+  function news() {
+    took();
+    for (const id of changed) if (numbers.has(id)) waiting.push(id);
+    changed.clear();
+  }
+  // Reads on, a bit at a time, till there's no more: between frames where
+  // outline mode's on, or else as nothing's going on
+  async function gather() {
+    const mine = ++reading;
+    const slices = window.__ligmaModules.slices();
+    while (mine === reading && !broken && !hook.toWorker && hook.pushTo) {
+      const shows = on();
+      if (!shows && !used) break;
+      idly = !shows;
+      if (shows) await new Promise((done) => (window.scheduler?.postTask ? scheduler.postTask(done, { priority: "user-visible", delay: 4 }) : setTimeout(done, 4)));
+      else await slices.next();
+      if (mine !== reading || broken) return;
+      try {
+        if (!onPage()) break;
+        const first = !sent && waiting.length === 1;
+        begin();
+        read(performance.now() + (shows ? READ : 3), SENT, false);
+        if (first) inViewFirst();
+        if (rows.length() > SENT / 4 || !left() || shows) post();
+      } catch (error) {
+        return off(error);
+      }
+      if (left()) continue;
+      // What's changed meanwhile, in frames that left it out
+      if (shows) news();
+      if (!left()) break;
+    }
+    if (mine === reading) reading = 0;
+  }
+  // The changes of the frame that's being sent, to go along with it, in
+  // base64, or nothing where there are none or too many
+  function layered() {
+    if (!onPage()) return;
+    if (sent && !left()) {
+      news();
+      if (left()) {
+        begin();
+        read(performance.now() + IN_FRAME, WITH_FRAME, true);
+        if (!left() && rows.length() <= WITH_FRAME) {
+          sent++;
+          return base64(rows.take());
+        }
+        post();
+      }
+    }
+    if ((left() || !sent) && (!reading || idly)) gather();
+  }
+  // Ligma shows where these strokes would be, by their layers' numbers, and
+  // doesn't have them
+  function strokes(wanted) {
+    if (broken || !page) return;
+    for (const id of wanted.map((n) => ids[n])) {
+      if (!id || stroked.has(id)) continue;
+      stroked.add(id);
+      texts.unshift(id);
+    }
+    if (left() && (!reading || idly)) gather();
+  }
+  const base64 = (bytes) => {
+    if (bytes.toBase64) return bytes.toBase64();
+    let text = "";
+    for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    return btoa(text);
   };
 
-  // What Ligma has of `page`, whose scene is at `root`: its cells, each a box of it, the
-  // zoom strokes' outlines were had at, 0 if they weren't, the bytes of the
-  // others, and whether it's as it was before a change. Null if nothing
-  let page = null;
-  let root = null;
-  let cells = null;
-  // Changed since the last frame with Figma's own
-  let dirty = false;
-  // The last frame that had more than `LIGHT` of its own: how many bytes, and
-  // the view
-  let own = null;
-  // What's being drawn for no one to see: what it's had for, or nothing
-  let unseen = null;
-  // Cells are being gone over, and a frame's left out meanwhile
-  let going = false;
-  let owed = false;
-  // When that one's to come
-  let due = 0;
-  // The cell that's being gone over, and the frames of it that are left
-  let left = null;
-  // When what's under the pointer was last found in a frame of its own, and
-  // how long that took
-  let picked = -Infinity;
-  let picking = 0;
-  // More's had of what's in view than's shown
-  let fresher = false;
-  let edited = -Infinity;
+  // What's being drawn isn't for anyone to see
+  let unseen = false;
+  // The view of the last frame, as it's sent and on the canvas, and when it
+  // last moved
+  let at = "";
+  let view = null;
   let moved = -Infinity;
-  let touched = -Infinity;
+  // The pointer's moved since the last frame, and whether what's under it was
+  // found in outline mode
   let pointed = false;
-  // What's under the pointer was found in outline mode for the last frame
   let found = true;
   let pressed = false;
-  let at = "";
-  let shownAt = "";
+  // When that was last found, and how long it took
+  let picked = -Infinity;
+  let picking = 0;
   let timer = 0;
-  let ends = 0;
-  // The page that couldn't be gone over
-  let cant = null;
 
   // Figma draws only for no one to see during `draw`, and nothing else hears
   // of the view meanwhile. It's told its panels' part of the window
@@ -177,12 +507,12 @@
     const app = window._fullscreen_;
     const { width, height } = app.getViewportInfo();
     const tell = Object.getOwnPropertyDescriptor(app, "updateViewportInfo");
-    unseen = {};
+    unseen = true;
     try {
       app.updateViewportInfo = () => {};
       draw(innerWidth - width, innerHeight - height);
     } finally {
-      unseen = null;
+      unseen = false;
       if (tell) Object.defineProperty(app, "updateViewportInfo", tell);
       else delete app.updateViewportInfo;
     }
@@ -220,252 +550,26 @@
     }
   }
 
-  // Has Figma draw frames no one sees, `run`, each of a `box` of the page at
-  // a `zoom` as its window were that big, and puts all back before anything
-  // else has seen it
-  function aside(frames, run) {
-    unheard((beside, below) => drawAside(frames, run, beside, below));
-  }
-  function drawAside(frames, run, beside, below) {
-    const viewport = figma.viewport;
-    const { zoom, center } = viewport;
-    // Changing its size draws a frame, of nothing this far off
-    const away = { x: 1e7, y: 1e7 };
-    let scaled = false;
-    try {
-      for (const { box, zoom: to, what } of frames) {
-        const [across, down] = [(box[2] - box[0]) * to, (box[3] - box[1]) * to];
-        viewport.center = away;
-        scaled = true;
-        win.updateDevicePixelRatio(Math.min(1, WIDEST / Math.max(across, down)));
-        win.updateSize(beside + across, below + down);
-        viewport.zoom = to;
-        viewport.center = { x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2 };
-        unseen = { what, bytes: 0 };
-        fixed(run);
-        const { bytes } = unseen;
-        unseen = {};
-        what.had(bytes);
-      }
-      viewport.center = away;
-      if (scaled) win.updateDevicePixelRatio(devicePixelRatio);
-      win.updateSize(innerWidth, innerHeight);
-    } finally {
-      unseen = {};
-      viewport.zoom = zoom;
-      viewport.center = center;
-      // Which at times puts it a pixel off
-      for (let tries = 0; tries < 3; tries++) {
-        const [x, y] = [center.x - viewport.center.x, center.y - viewport.center.y];
-        if (Math.hypot(x, y) * zoom < 0.1) break;
-        viewport.center = { x: center.x + x * tries, y: center.y + y * tries };
-      }
-    }
-  }
-
-  // Where the page's layers are, or null if it has none
-  function bounds() {
-    let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity];
-    for (const node of figma.currentPage.children) {
-      for (const box of [node.absoluteBoundingBox, node.absoluteRenderBounds]) {
-        if (!box) continue;
-        left = Math.min(left, box.x);
-        top = Math.min(top, box.y);
-        right = Math.max(right, box.x + box.width);
-        bottom = Math.max(bottom, box.y + box.height);
-      }
-    }
-    return right > left || bottom > top ? [left, top, right, bottom] : null;
-  }
-  // `box` in about `count` cells, its own sides at a fraction few layers have
-  function parted([left, top, right, bottom], count, like) {
-    const side = Math.max(Math.sqrt(((right - left) * (bottom - top)) / count), LEAST_SIDE);
-    const [columns, rows] = [right - left, bottom - top].map((length) => Math.max(1, Math.round(length / side)));
-    const line = (from, to, nth, of) => (nth === 0 ? from : nth === of ? to : Math.floor(from + ((to - from) * nth) / of) + 0.37);
-    const all = [];
-    for (let row = 0; row < rows; row++)
-      for (let column = 0; column < columns; column++) all.push({ ...like, box: [line(left, right, column, columns), line(top, bottom, row, rows), line(left, right, column + 1, columns), line(top, bottom, row + 1, rows)] });
-    for (const cell of all) cell.bytes = like.bytes / all.length;
-    return all;
-  }
-  // All of the page's but strokes', in a frame
-  function whole(run) {
-    const all = bounds();
-    if (!all) return false;
-    const box = all.map((side, i) => (i < 2 ? Math.floor(side) - 64 : Math.ceil(side) + 64) + 0.37);
-    let had = 0;
-    reveal();
-    aside([{ box, zoom: FAR, what: { step: 0, box, had: (bytes) => void (had = bytes) } }], run);
-    if (!had) return false;
-    cells = parted(box, Math.min(MOST_CELLS, Math.ceil(had / CELL)), { near: 0, stale: false, bytes: had });
-    dirty = false;
-    learn();
-    return true;
-  }
-
-  const wanted = () => !cells && own && page !== cant && !pressed;
-  const drawFrame = () => window._fullscreen_.onFrame();
-
-  const inView = () => {
-    const { x, y, width, height } = figma.viewport.bounds;
-    return [x, y, x + width, y + height];
-  };
-  const common = (a, b) => Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0])) * Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
-  const area = ([left, top, right, bottom]) => (right - left) * (bottom - top);
-  const nearFor = () => (figma.viewport.zoom > NEAR ? CLOSE : NEAR);
-  // How many bytes the outlines in a view are, about
-  function bytesIn(view) {
-    let bytes = 0;
-    for (const cell of cells) {
-      const part = common(cell.box, view) / area(cell.box);
-      if (part) bytes += part * cell.bytes;
-    }
-    return bytes;
-  }
-  // Cells start with as many each as another, which a frame's own correct
-  function learn() {
-    const off = own.bytes / bytesIn(own.view);
-    if (off > 1 && off < Infinity) for (const cell of cells) if (common(cell.box, own.view) > 0) cell.bytes *= off;
-  }
-  // Whether a frame's to have Figma's own outlines, with few of them in view
-  const few = () => figma.viewport.zoom > CLOSE || bytesIn(inView()) < (hidden ? LIGHT / 2 : LIGHT);
-  // The cell to be gone over next: one in view before those around it, and
-  // those a change may have been in only once it's been a while
-  function next(now) {
-    const view = inView();
-    const [x, y] = [(view[0] + view[2]) / 2, (view[1] + view[3]) / 2];
-    const near = figma.viewport.zoom <= CLOSE ? nearFor() : 0;
-    let best = null;
-    let least = Infinity;
-    for (const cell of cells) {
-      const { box } = cell;
-      const visible = common(box, view) > 0;
-      // Images that come in are changes too, one after another, and a frame
-      // has had what's changed in view
-      if (cell.near >= (visible ? near : NEAR) && !(cell.stale && now - edited > (visible ? SETTLED : CHANGED))) continue;
-      const away = (visible ? 0 : 1e9) + Math.hypot(Math.max(box[0] - x, x - box[2], 0), Math.max(box[1] - y, y - box[3], 0));
-      if (away < least) [best, least] = [cell, away];
-    }
-    return best;
-  }
-  // The frames that go over the cells from `cell` on, as many as fit in the
-  // time of one that's big, each being tens of ms of Figma's. The rest of a
-  // cell's come the next time
-  function* frames(cell, start) {
-    while (cell && performance.now() - start < 12) {
-      if (left?.cell !== cell) {
-        const all = framesOf(cell);
-        if (all) left = { cell, frames: all };
-      }
-      if (left) {
-        yield left.frames.shift();
-        if (left && !left.frames.length) left = null;
-      }
-      cell = dirty || fresher ? null : (left?.cell ?? next(start));
-    }
-  }
-  // Each closer up, as an outline that only comes zoomed in is of a stroke, and
-  // how far tells how wide that is
-  function framesOf(cell) {
-    const near = Math.max(common(cell.box, inView()) > 0 ? nearFor() : NEAR, NEAR);
-    const { box, stale } = cell;
-    const split = (count) => cells.splice(cells.indexOf(cell), 1, ...parted(box, count, cell));
-    const room = Math.max(box[2] - box[0], box[3] - box[1]) > LEAST_SIDE * 2;
-    if (near === CLOSE && room && area(box) > area(inView()) * 2) return void split(4);
-    const over = () => void (left = null);
-    const first = { step: 1, box, had: (bytes) => void (bytes > BIG && room && (split(Math.ceil(bytes / CELL) + 1), over())) };
-    const last = {
-      step: 3,
-      box,
-      keep: !stale,
-      had() {
-        cell.near = near;
-        cell.stale = false;
-        if (common(box, inView()) > 0 && !few()) fresher = true;
-      },
-    };
-    const had = first.had;
-    first.had = (bytes) => {
-      cell.bytes = bytes;
-      had(bytes);
-    };
-    const between = BETWEEN[near].map((zoom) => ({ box, zoom, what: { step: 2, box, had() {} } }));
-    return [{ box, zoom: FAR, what: first }, ...between, { box, zoom: near, what: last }];
-  }
-  function rest(wait = STILL) {
-    const at = performance.now() + wait;
-    if (timer && ends <= at) return;
-    clearTimeout(timer);
-    ends = at;
-    timer = setTimeout(rested, wait);
-  }
-  function rested() {
-    timer = 0;
-    if (broken || hook.toWorker || !raw || !on()) return;
-    try {
-      if (!api()) {
-        if (hidden || going || owed) show();
-        return;
-      }
-      const now = performance.now();
-      const still = Math.max(moved + STILL, pressed ? now + STILL : 0) - now;
-      if (still > 0) return rest(still + 5);
-      if (dirty) {
-        // Figma draws one again as it's switched. Where it has nothing new to
-        // draw, what's changed comes with the cells, as they're stale
-        hide();
-        reveal();
-        drawFrame();
-        dirty = false;
-        return rest();
-      }
-      const wait = (owed && !going ? due : touched + (found ? QUIET : SAME)) - now;
-      if (wait > 0) return rest(wait + 5);
-      if (wanted()) {
-        if (!whole(drawFrame)) cant = page;
-        show();
-        return rest();
-      }
-      if ((owed || !found) && !going) {
-        show();
-        return rest();
-      }
-      const cell = cells && (left?.cell ?? next(now));
-      // What's come of the view is shown before more is had around it
-      if (cell && !(fresher && !(common(cell.box, inView()) > 0))) {
-        reveal();
-        going = true;
-        aside(frames(cell, now), drawFrame);
-        return rest(APART);
-      }
-      if (going || owed || fresher) show();
-      if (cell) return rest(APART);
-      if (cells?.some((cell) => cell.stale)) rest(SETTLED);
-    } catch (error) {
-      hook.outlines.error = String(error?.stack ?? error);
-      broken = true;
-      going = false;
-      reveal();
-    }
-  }
-  // Has Figma draw a frame to be seen, and find what's under the pointer for
-  // it, which one of a cell or without its outline mode may have lost. It
-  // doesn't ask for one again once it has, which one that was left out took
-  function show() {
-    going = false;
-    pointed = true;
-    reveal();
-    drawFrame();
-  }
-
   const on = () => !!(raw && raw.call(state.canvasViewState().showOutlines)) !== hidden;
-  function forget() {
-    cells = own = left = null;
-    dirty = going = owed = fresher = false;
-    found = true;
+  // Has what's under the pointer found later, where a frame left it
+  function later(wait) {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      try {
+        if (broken || found || pressed || hook.toWorker || !raw || !on()) return;
+        const left = Math.max(moved + STILL, picked + picking) - performance.now();
+        if (left > 0) return later(left + 5);
+        pointed = true;
+        window._fullscreen_.onFrame();
+      } catch (error) {
+        off(error);
+      }
+    }, wait);
   }
   function frame(run) {
     if (broken || unseen) return run();
+    let now = 0;
+    let looks = false;
     try {
       if (hook.toWorker || !hook.pushTo || !find()) {
         if (hidden) reveal();
@@ -474,118 +578,76 @@
       follow();
       if (!on()) {
         if (hidden) reveal();
-        forget();
+        found = true;
         return run();
       }
-      if (!api()) {
-        reveal();
-        going = owed = fresher = false;
-        shownAt = "";
-        return run();
+      if (!used) {
+        used = true;
+        try {
+          localStorage.setItem(USED, "1");
+        } catch {}
       }
-      const now = performance.now();
-      const view = seen();
-      const same = view === shownAt;
-      const quick = pointed;
+      now = performance.now();
+      // Nothing's looked for while the view moves or something's dragged
+      looks = pointed && !pressed && now - moved > STILL && now - picked >= picking;
+      if (pointed) found = looks;
       pointed = false;
-      if (!same) going = false;
-      if (going) {
-        owed = true;
-        due = now + SAME;
-        return;
-      }
-      if (wanted() && !whole(run)) cant = page;
-      // While the view moves, what's changed meanwhile by others waits
-      const had = found;
-      found = true;
-      if (!cells || (dirty && (same || pressed)) || few()) reveal();
-      else if (hidden || !quick || !same) {
-        hide();
-        found = had && same && !quick;
-      } else {
-        // No more than half of the time goes to that
-        if (!pressed && now - picked < picking) {
-          owed = true;
-          due = picked + picking;
-          rest(picking);
-          return;
-        }
-        pick(run);
-        picked = performance.now();
-        picking = Math.min(picked - now, SAME / 2);
-      }
-    } catch (error) {
-      hook.outlines.error = String(error?.stack ?? error);
-      broken = true;
-      try {
+      if (looks) {
         reveal();
-      } catch {}
+        pick(run);
+      } else hide();
+    } catch (error) {
+      off(error);
       return run();
     }
-    owed = fresher = false;
-    shownAt = seen();
-    const result = run();
-    // Changed in this frame, so it's drawn again with its own
-    if (hidden && dirty && performance.now() - moved > STILL) reveal();
-    rest();
-    return result;
+    if (looks) {
+      picked = performance.now();
+      picking = Math.min(picked - now, SAME / 2);
+    } else if (!found) later(Math.max(STILL / 4, picking));
+    return run();
+  }
+  // Reads the page ahead once it's been open a while, where outline mode's
+  // been used before
+  let root = null;
+  let soon = 0;
+  function ahead() {
+    clearTimeout(soon);
+    if (!used) return;
+    soon = setTimeout(() => {
+      try {
+        if (broken || reading || hook.toWorker || !hook.pushTo) return;
+        if (find() && onPage()) gather();
+        else ahead();
+      } catch (error) {
+        off(error);
+      }
+    }, AHEAD);
   }
 
-  // What a frame is sent with. One that isn't shown has the view of the one
-  // before, and what Figma drew it at
+  // What a frame is sent with. One that isn't to be seen has the view of the
+  // one before
   let last = null;
-  function header(view, changed) {
-    if (unseen && last) {
-      const { step, box, keep } = unseen.what ?? { step: 4, box: [0, 0, 0, 0] };
-      return { ...last, whole: { ...view, step, box, keep: !!keep } };
+  function header(sentAs, { x, y, width, height }, drawn) {
+    if (unseen && last) return { ...last, unseen: true };
+    last = sentAs;
+    if (drawn !== root) {
+      root = drawn;
+      ahead();
     }
-    last = view;
-    let outlines = 0;
-    try {
-      outlines = broken || !raw || !on() ? 0 : hidden ? 2 : 1;
-    } catch {}
-    return { ...view, outlines, patch: outlines === 1 && (dirty || changed) && !!cells };
-  }
-  // Nothing that goes wrong here is to have Ligma let go of the tab
-  function sent(f, changed, bytes) {
-    try {
-      took(f, changed, bytes);
-    } catch (error) {
-      hook.outlines.error = String(error?.stack ?? error);
-      off();
-    }
-  }
-  function took(f, changed, bytes) {
-    const now = performance.now();
-    if (changed) {
-      dirty = true;
-      edited = now;
-      cells?.forEach((cell) => (cell.stale = true));
-      left = null;
-    }
-    if (unseen) {
-      unseen.bytes = bytes;
-      return;
-    }
-    const there = api();
-    if (there && f.canvasRootNodeId !== root) {
-      root = f.canvasRootNodeId;
-      // Another for a page that's changed, too
-      const now = figma.currentPage.id;
-      if (now !== page) forget();
-      page = now;
-    }
-    const { scale, offset } = f.canvasToPixels ?? {};
-    const to = `${scale},${offset?.x},${offset?.y}`;
+    const to = `${sentAs.scale},${sentAs.ox},${sentAs.oy}`;
     if (to !== at) {
       at = to;
-      moved = now;
+      moved = performance.now();
     }
-    if (hidden || !raw) return;
-    dirty = false;
-    if (bytes <= LIGHT || !there) return;
-    own = { bytes, view: inView() };
-    if (cells) learn();
+    view = { x, y, width, height };
+    try {
+      if (broken || !hidden || !on()) return sentAs;
+      last = { ...sentAs, outlines: true };
+      return { ...last, layered: layered() };
+    } catch (error) {
+      off(error);
+      return sentAs;
+    }
   }
 
   // Before Figma hears of it, as these are first at the window
@@ -593,37 +655,37 @@
     window.addEventListener(
       type,
       (event) => {
-        touched = performance.now();
         if (type === "pointermove") pointed = true;
-        if (going) {
-          going = false;
-          if (owed) requestAnimationFrame(() => owed && drawFrame());
-        }
         if (type === "pointerdown") pressed = true;
         else if (type === "pointerup") pressed = false;
         else if (type === "pointermove") pressed = event.buttons !== 0;
-        if (!hidden || type === "wheel" || (type === "pointermove" && hook.moving?.())) return;
+        // The view's about to move
+        if (type === "wheel") moved = performance.now();
+        if (!hidden || type === "pointermove" || type === "wheel") return;
         try {
           reveal();
-        } catch {
-          broken = true;
+        } catch (error) {
+          off(error);
         }
       },
       { capture: true, passive: true },
     );
   }
 
-  function off() {
+  // Nothing that goes wrong here is to have Ligma let go of the tab: Figma's
+  // own outlines are drawn from then on
+  function off(error) {
+    if (error) hook.outlines.error = String(error?.stack ?? error);
     broken = true;
     try {
       reveal();
     } catch {}
   }
   hook.outlines = {
-    gathering: () => !!unseen,
+    unseen: () => unseen,
     frame,
     header,
-    sent,
+    strokes,
     // Ligma can't draw them, so Figma's are drawn as they come
     off,
   };

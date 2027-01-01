@@ -12,10 +12,11 @@ cbuffer View : register(b0) {
     float parts;
     // The least of a style's lowest 16 bits that's drawn, but 0
     uint narrowest;
-    // How long dashes and what's between them are, in pixels
+    // How long dashes and what's between them are, in pixels, and both of
+    // those of strokes' outlines
     float dash;
     float gap;
-    uint unused;
+    float dots;
     // A byte a channel, from red up
     uint4 colors[4];
 };
@@ -26,7 +27,10 @@ struct Drawn {
     // pixels, and half as long as the line is
     noperspective float2 from : FROM;
     nointerpolation float half_length : HALF_LENGTH;
-    nointerpolation uint dashed : DASHED;
+    // How long its dashes are and how far from one to the next, or 0, and how
+    // far along them it is, in pixels
+    nointerpolation float2 dashes : DASHES;
+    noperspective float along : ALONG;
     nointerpolation float4 color : COLOR;
 };
 
@@ -47,7 +51,7 @@ Drawn strokes(float2 first : AT0, float2 second : AT1, float2 third : AT2, float
         return o;
     }
     bool is_line = kind != 2;
-    o.dashed = kind == 4;
+    o.dashes = kind == 4 ? float2(dash, dash + gap) : width != 0 ? float2(dots, dots * 2) : 0;
     float2 a = first * scale + offset, b = second * scale + offset, c = third * scale + offset, d = fourth * scale + offset;
     if (is_line) d = b;
     float reach = half_width + 0.5;
@@ -62,6 +66,7 @@ Drawn strokes(float2 first : AT0, float2 second : AT1, float2 third : AT2, float
         at = (end > 0 ? d : a) + (along * end + float2(-along.y, along.x) * side) * reach;
         o.from = float2(side * reach, end * (far / 2 + reach));
         o.half_length = far / 2;
+        o.along = o.from.y + o.half_length;
     } else {
         float t = (corner >> 1) / parts, s = 1 - t;
         float2 way = (b - a) * (s * s) + (c - b) * (2 * s * t) + (d - c) * (t * t);
@@ -72,6 +77,8 @@ Drawn strokes(float2 first : AT0, float2 second : AT1, float2 third : AT2, float
         at = on_curve(a, b, c, d, t) + float2(-way.y, way.x) * side * reach;
         o.from = float2(side * reach, 0);
         o.half_length = 1;
+        // Nearly as long as it is, between its ends' distance and its handles'
+        o.along = t * (length(d - a) + length(b - a) + length(c - b) + length(d - c)) / 2;
     }
     o.at = float4(at / size * float2(2, -2) + float2(-1, 1), 0, 1);
     uint color = (style >> 16) & 15;
@@ -79,15 +86,15 @@ Drawn strokes(float2 first : AT0, float2 second : AT1, float2 third : AT2, float
     return o;
 }
 
+// How much of what's before `at` is in dashes
+float dashed(float at, float2 dashes) {
+    return floor(at / dashes.y) * dashes.x + min(at - floor(at / dashes.y) * dashes.y, dashes.x);
+}
+
 float4 shown(Drawn i) : SV_Target {
     float solid = half_width + 0.5;
     float shown = clamp(solid - abs(i.from.x), 0, min(1, half_width * 2)) * saturate(solid - (abs(i.from.y) - i.half_length)) * i.color.a;
-    if (i.dashed) {
-        // From the middle of a dash, or of the one before or after, up to the
-        // ends of the line
-        float from = i.from.y + i.half_length + gap / 2;
-        float middle = from - floor(from / (dash + gap)) * (dash + gap) - (dash + gap) / 2;
-        shown *= saturate(dash / 2 + 0.5 - abs(middle)) * saturate(i.half_length + 0.5 - abs(i.from.y));
-    }
+    // As much of the pixel as is in dashes, which can be many
+    if (i.dashes.y > 0) shown *= dashed(i.along + 0.5, i.dashes) - dashed(i.along - 0.5, i.dashes);
     return float4(i.color.rgb * shown, shown);
 }

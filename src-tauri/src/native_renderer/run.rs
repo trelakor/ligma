@@ -230,6 +230,13 @@ const SLOT_BYTES: usize = 512 << 10;
 /// Longer than any image Figma takes
 const BODY_MOST: usize = 1 << 30;
 
+/// Leaves outlines to Figma where the page's layers couldn't be taken
+fn outlined(taken: Result<(), String>) {
+    if let Err(error) = taken {
+        super::outlines::fail(&error);
+    }
+}
+
 /// Takes what tab `tab`'s page hands over as `key`, or answers what it asks.
 /// `share` shares memory for image files with it
 fn handed(tab: &str, key: &str, body: Vec<u8>, share: impl FnOnce()) -> Answer {
@@ -247,6 +254,10 @@ fn handed(tab: &str, key: &str, body: Vec<u8>, share: impl FnOnce()) -> Answer {
     } else if key == "failed" {
         log::warn!("native renderer: {tab} can't hand over frames: {}", String::from_utf8_lossy(&body[..body.len().min(200)]));
         frames().failed.lock().unwrap().push(tab.to_string());
+        frames().tell();
+    } else if key == "layers" {
+        // Read before the layers are held, as frames wait for those
+        outlined(super::outline_layers::read(&body).and_then(|rows| super::outline_layers::of(tab).lock().unwrap().take(rows)));
         frames().tell();
     } else if key == "octaves" {
         frames().seeded.lock().unwrap().push(body);
@@ -477,7 +488,8 @@ fn take_frames(ctx: Arc<Ctx>) {
         ahead: u64,
         /// Its own, as each tab's frames refer back to the ones before
         overlay: Option<super::overlay::Decoder>,
-        outlines: super::outlines::Kept,
+        /// Whether its last frame has outlines Ligma draws
+        outlined: bool,
     }
     let new = || Tab { overlay: super::overlay::Decoder::new(), ..Default::default() };
     let give_up = |why: &str| {
@@ -616,9 +628,19 @@ fn take_frames(ctx: Arc<Ctx>) {
             state.next = Some(seq + 1);
             state.gap = None;
             let shown = seq <= state.ahead;
-            pass_on(&ctx, &mut state.overlay, &mut state.outlines, frame, state.since, shown);
+            pass_on(&ctx, &mut state.overlay, &mut state.outlined, frame, state.since, shown);
         }
         waits = state.next.is_none() || !state.pending.is_empty();
+        if let Some(tab) = drawn.as_ref().filter(|_| state.outlined) {
+            let layers = super::outline_layers::of(tab);
+            let mut layers = layers.lock().unwrap();
+            if layers.due() {
+                if let Some(shown) = layers.shown() {
+                    ctx.hub.outlined(shown);
+                }
+            }
+            waits |= layers.changed();
+        }
         if let Some((key, width)) = state.overlay.as_mut().and_then(super::overlay::Decoder::wanted) {
             if let Some((tab, webview)) = drawn.clone().zip(current(&ctx)) {
                 let ctx = ctx.clone();
@@ -692,40 +714,52 @@ fn answer_sample(ctx: &Ctx, body: &[u8]) {
 /// Hands `frame`, the next in order, to the render and present threads,
 /// the present thread unless it's `shown` already (see `show_ahead`).
 /// Frames sent before `since`, in ms since 1970, aren't timed
-fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, outlines: &mut super::outlines::Kept, mut frame: super::tree::Frame, since: f64, shown: bool) {
+fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, was_outlined: &mut bool, mut frame: super::tree::Frame, since: f64, shown: bool) {
     if !ctx.tree.swap(true, Ordering::Relaxed) {
         super::mark(|| "drawing Figma's render tree".into());
         ctx.tabs.tell();
     }
     // Read even where it's shown already, as the next may refer back to it
     let guides = frame.header.guides.as_deref();
-    let (drawn, outlined) = match overlay.as_mut() {
-        Some(overlay) if frame.header.outlines == 1 || frame.header.whole.is_some() => {
-            let whole = frame.header.whole.as_ref();
-            let place = whole.map_or_else(|| frame.place(), |whole| super::overlay::Place { scale: whole.scale, origin: (whole.ox, whole.oy), dpr: whole.dpr, ..frame.place() });
-            let (drawn, set) = overlay.decode_outlined(frame.ui(), place, guides);
-            match (set, whole) {
-                (Some(set), None) => outlines.own(set, place, frame.header.patch),
-                (Some(set), Some(whole)) => outlines.part(set, whole),
-                (None, _) => super::outlines::fail("they couldn't be read"),
-            }
-            (drawn, if whole.is_none() { outlines.shown(place) } else { None })
+    let over = frame.view().outline().filter(|_| frame.header.outlines);
+    let drawn = overlay.as_mut().and_then(|overlay| match over {
+        Some(background) => overlay.decode_over_outlines(frame.ui(), frame.place(), guides, background),
+        None => overlay.decode(frame.ui(), frame.place(), guides),
+    });
+    let layered = frame.header.layered.take();
+    let mut outlines = None;
+    if over.is_some() || *was_outlined || layered.is_some() {
+        let layers = super::outline_layers::of(&frame.tab);
+        let mut layers = layers.lock().unwrap();
+        // Those changed in this frame show with it
+        let now = layered.is_some();
+        if let Some(rows) = layered {
+            use base64::Engine;
+            let rows = base64::engine::general_purpose::STANDARD.decode(rows).map_err(|error| error.to_string());
+            outlined(rows.and_then(|rows| layers.take(super::outline_layers::read(&rows)?)));
         }
-        Some(overlay) if frame.header.outlines == 2 => (overlay.decode_over_outlines(frame.ui(), frame.place(), guides), outlines.shown(frame.place())),
-        Some(overlay) => (overlay.decode(frame.ui(), frame.place(), guides), None),
-        None => (None, None),
-    };
-    if frame.header.outline < 0.0 {
-        *outlines = Default::default();
+        if over.is_none() {
+            layers.rest();
+        } else if now || layers.due() {
+            outlines = layers.shown();
+        } else {
+            outlines = layers.last();
+        }
+        if over.is_some() {
+            let wanted = layers.wanted(&frame.view());
+            if let Some(webview) = current(ctx).filter(|_| !wanted.is_empty()) {
+                let _ = webview.eval(format!("window.__ligmaHook?.outlines?.strokes({wanted:?})"));
+            }
+        }
     }
-    if super::outlines::failed() && frame.header.outlines > 0 {
+    *was_outlined = over.is_some();
+    if super::outlines::failed() && frame.header.outlines {
         if let Some(webview) = current(ctx) {
             let _ = webview.eval("window.__ligmaHook?.outlines?.off()");
         }
     }
-    // Outlines alone are for the frames after, and not of a view to show
-    if !shown && frame.header.whole.is_none() {
-        show(ctx, drawn, outlined, &frame, since);
+    if !shown && !frame.header.unseen {
+        show(ctx, drawn, outlines, &frame, since);
     }
     frame.hold = ctx.requests.hold(&frame);
     let _ = ctx.messages.send(Msg::Frame(Box::new(frame)));
@@ -735,7 +769,7 @@ fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, outlines: &
 /// as drawn so far, while a frame before it hasn't come: its scene waits
 /// for that one, or for the whole scene again
 fn show_ahead(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: &super::tree::Frame) {
-    if ctx.tree.load(Ordering::Relaxed) && frame.header.whole.is_none() {
+    if ctx.tree.load(Ordering::Relaxed) && !frame.header.unseen {
         let drawn = overlay.as_mut().and_then(|overlay| overlay.decode_ahead(frame.ui(), frame.place(), frame.header.guides.as_deref()));
         show(ctx, drawn, None, frame, f64::INFINITY);
     }
@@ -775,7 +809,7 @@ const REPLAY_SETTLE: Duration = Duration::from_millis(2000);
 /// the drag started, as Figma sending it again would
 fn replay_frames(ctx: Arc<Ctx>, replay: super::replay::Replay) {
     let mut overlay = super::overlay::Decoder::new();
-    let mut outlines = super::outlines::Kept::default();
+    let mut outlined = false;
     let framing = || ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
     // Once the tab hands frames over
     let tab = loop {
@@ -810,7 +844,7 @@ fn replay_frames(ctx: Arc<Ctx>, replay: super::replay::Replay) {
             frame.header.seq = seq;
             frame.header.at = super::render::since_epoch_ms();
             frame.tab.clone_from(&tab);
-            pass_on(&ctx, &mut overlay, &mut outlines, frame, since, false);
+            pass_on(&ctx, &mut overlay, &mut outlined, frame, since, false);
         }
         true
     };
@@ -2053,6 +2087,7 @@ pub fn draws(label: &str) -> bool {
 /// made again under that label
 pub fn webview_made(label: &str, hooked: bool) {
     image_files::page_gone(label);
+    super::outline_layers::page_gone(label);
     pushed().tabs.lock().unwrap().remove(label);
     let mut with = HOOKED.lock().unwrap();
     if hooked {
@@ -2073,6 +2108,7 @@ pub fn tab_shown() {
 /// Tab `label` is closed for good, not asleep, hidden or loading again
 pub fn tab_closed(label: &str) {
     image_files::page_gone(label);
+    super::outline_layers::page_gone(label);
     if let Some(ctx) = &*CTX.lock().unwrap() {
         ctx.closed.lock().unwrap().push(label.into());
         ctx.tabs.tell();

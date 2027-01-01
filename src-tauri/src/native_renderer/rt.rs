@@ -3047,67 +3047,6 @@ impl<'a> Raw<'a> {
         self.rd.value(self.s, Type::Def(def), false)
     }
 
-    /// The value of a field of a record's
-    pub fn one(&mut self, field: &Field) -> R<Value> {
-        self.rd.value(self.s, field.ty, field.array)
-    }
-
-    pub fn int(&mut self) -> R<i32> {
-        self.rd.int()
-    }
-
-    /// A float as Kiwi packs it
-    pub fn kiwi_float(&mut self) -> R<f32> {
-        self.rd.float()
-    }
-
-    /// Whether records of definition `def` are two floats and nothing else
-    pub fn is_pair(&self, def: u32) -> bool {
-        self.s.defs.get(def as usize).is_some_and(|def| def.kind == DefKind::Struct && matches!(&*def.fields, [a, b] if [a, b].iter().all(|field| field.ty == Type::Float && !field.array)))
-    }
-
-    /// Goes through the fields of a record of definition `def`, each read by
-    /// `each`, or passed over where it says it hasn't. For what comes by the
-    /// hundred thousand, where a `Value` of each would take many times as long
-    pub fn fields(&mut self, def: u32, each: &mut dyn FnMut(&mut Self, &Field) -> R<bool>) -> R<()> {
-        let schema = self.s;
-        let def = schema.defs.get(def as usize).ok_or("no such definition")?;
-        match def.kind {
-            DefKind::Enum => return Err(format!("{} has no fields", def.name)),
-            DefKind::Struct => {
-                for field in &def.fields {
-                    if !each(self, field)? {
-                        self.pass(field.ty, field.array)?;
-                    }
-                }
-            }
-            DefKind::Message => loop {
-                let at = self.at();
-                let id = self.uint()?;
-                if id == 0 {
-                    break;
-                }
-                let field = def.field(id).ok_or_else(|| unknown_field(def, id, at))?;
-                if !each(self, field)? {
-                    self.pass(field.ty, field.array)?;
-                }
-            },
-        }
-        Ok(())
-    }
-
-    fn pass(&mut self, ty: Type, array: bool) -> R<()> {
-        for _ in 0..if array { self.uint()? } else { 1 } {
-            match ty {
-                Type::Int => self.rd.int().map(drop)?,
-                Type::Float => self.rd.float().map(drop)?,
-                Type::Uint => self.rd.uint().map(drop)?,
-                Type::Def(def) if self.s.defs.get(def as usize).is_some_and(|def| def.kind != DefKind::Enum) => self.fields(def, &mut |_, _| Ok(false))?,
-                _ => self.rd.value(self.s, ty, false).map(drop)?,
-            }
-        }
-        Ok(())
-    }
 }
 
 impl Schema {

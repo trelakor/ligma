@@ -2025,27 +2025,89 @@ const win = {
 modules[6] = { w: win };
 sources[6] = "x.HTMLWindow}";
 const pointer = { over: null, asked: null, picked: [] };
+// The page's layers as Figma's list of them has them, and its engine, which
+// says which have changed since it was last asked
+const layer = (id, more = {}) => ({ guid: id, type: "RECTANGLE", visible: true, derivedWidth: 10, derivedHeight: 20, privateRelativeTransform: { m00: 1, m01: 0, m02: 5, m10: 0, m11: 1, m12: 6 }, childrenGuids: [], hasPaintedFill: true, strokePaints: [], strokeAlign: "INSIDE", strokeWeight: 1, ...more });
+const listed = { layers: new Map(), changed: new Set(), page: "0:1", mapped: [], read: 0 };
+const put = (id, more) => void (listed.layers.set(id, layer(id, { ...listed.layers.get(id), ...more })), listed.changed.add(id));
+const many = (from, count) => Array.from({ length: count }, (_, i) => `${from}:${i}`);
+for (const [page, from] of [
+  ["0:1", 1],
+  ["0:2", 2],
+]) {
+  put(page, { type: "CANVAS", childrenGuids: [`${from}:0`, `${from}:1`, `${from}:9`, `${from}00:1`] });
+  for (const id of many(`${from}00`, 3000)) put(id);
+  put(`${from}00:1`, { type: "FRAME", childrenGuids: many(`${from}00`, 3000).slice(2) });
+  put(`${from}:0`, { type: "INSTANCE", isInstance: true, symbolId: `${from}:5`, visible: false });
+  put(`${from}:5`, { type: "SYMBOL", isComponentish: true, childrenGuids: [`${from}:6`] });
+  put(`${from}:6`, { type: "TEXT", fillGeometry: [{ data: "M 0 0 L 1 0 Z" }, { data: "M 2 0 L 3 0 Z" }] });
+  put(`${from}:1`, { type: "FRAME", isGroup: true, childrenGuids: [`${from}:2`, `${from}:3`] });
+  put(`${from}:2`, { type: "VECTOR", strokePaints: [{}], strokeAlign: "CENTER", strokeWeight: 9, strokeGeometry: [{ data: "M 9 9 L 8 8" }], vectorDataInfo: { data: { vectorNetworkBlob: 0, normalizedSize: { x: 5, y: 40 } }, blobs: [{ bytes: new Uint8Array([1, 2, 3, 4, 5]) }] } });
+  put(`${from}:3`, { mask: true, cornerRadiusValues: { topLeft: 4 }, fillGeometry: [{ data: "M 0 4 L 1 1" }], strokePaints: [{}], strokeGeometry: [{ data: "M 0 0" }] });
+  put(`${from}:9`, { type: "BOOLEAN_OPERATION", fillGeometry: [] });
+}
+const helpers = {
+  flushChangedNodes() {
+    const all = [...listed.changed];
+    listed.changed.clear();
+    return all;
+  },
+  setMapping: (of, mapping) => void listed.mapped.push([of, mapping]),
+};
+modules[7] = { a: helpers };
+sources[7] = "i=e.AccessibilityHelpers,a=e.More";
+// The rows Ligma has of them, as outline_layers.rs reads them, by number
+const ligma = { order: [], rows: new Map(), begun: null, next: 0, early: new Map(), fails: 0 };
+const rowsOf = (bytes) => {
+  const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let at = 0;
+  const int = () => data.getUint32((at += 4) - 4, true);
+  const float = () => data.getFloat32((at += 4) - 4, true);
+  const text = () => {
+    const length = int();
+    at += (length + 3) & ~3;
+    return Buffer.from(bytes.subarray(at - ((length + 3) & ~3)).subarray(0, length));
+  };
+  const begun = int();
+  if (begun !== ligma.begun) Object.assign(ligma, { rows: new Map(), begun, next: 0, early: new Map() });
+  const nth = int();
+  if (nth !== ligma.next) return void ligma.early.set(nth, bytes);
+  ligma.next++;
+  const read = [];
+  while (at < bytes.length) {
+    const n = int();
+    const bits = int();
+    read.push(n);
+    ligma.order.push(n);
+    if (bits & 2048) {
+      ligma.rows.delete(n);
+      continue;
+    }
+    const row = { n, bits, to: Array.from({ length: 6 }, float), size: [float(), float()] };
+    if ((bits & 15) === 2) Object.assign(row, { by: [float(), float()], network: [...text()] });
+    if ((bits & 15) === 3) row.path = text().toString();
+    if (bits & 512) {
+      row.stroke = [float(), text().toString()];
+      row.without = text().toString();
+    }
+    if (bits & 1024) row.like = int();
+    row.inside = Array.from({ length: int() }, int);
+    ligma.rows.set(n, row);
+  }
+  is(at, bytes.length, "all of it read");
+  if (ligma.early.has(ligma.next)) rowsOf(ligma.early.get(ligma.next));
+  return read;
+};
+// How many of them can be reached from the page
+const reached = (n = 0) => (ligma.rows.has(n) ? 1 + ligma.rows.get(n).inside.reduce((count, n) => count + reached(n), 0) : 0);
 const outlined = (() => {
   const { getViewportInfo, updateViewportInfo, logFullscreenActionToDatadogRum } = page._fullscreen_;
   // Another of Figma's app, which the hook hasn't followed yet
   const app = { getViewportInfo, updateViewportInfo, logFullscreenActionToDatadogRum };
-  const figma = page.figma;
-  const box = { x: -10000, y: -5000, width: 20000, height: 10000 };
-  const viewport = {
-    zoom: 1,
-    center: { x: 0, y: 0 },
-    get bounds() {
-      const [width, height] = [1600 / this.zoom, 1000 / this.zoom];
-      return { x: this.center.x - width / 2, y: this.center.y - height / 2, width, height };
-    },
-  };
-  const inView = () => {
-    const [across, down] = [win.size[0] - 320, win.size[1] - 80].map((length) => length / viewport.zoom);
-    const { x, y } = viewport.center;
-    const common = (from, to, least, most) => Math.max(0, Math.min(to, most) - Math.max(from, least));
-    return (common(x - across / 2, x + across / 2, box.x, box.x + box.width) * common(y - down / 2, y + down / 2, box.y, box.y + box.height)) / (box.width * box.height);
-  };
+  const view = { zoom: 1, x: 0, y: 0 };
   let at = "";
+  // It draws again as the setting changes, even to what it was
+  outline.told.add(() => (at = ""));
   // Figma's own part of a page's frame: it sends one only as something's new
   const draw = (more = {}) => {
     if (pointer.asked !== null) {
@@ -2054,12 +2116,12 @@ const outlined = (() => {
       pointer.asked = null;
       at = "";
     }
-    const now = JSON.stringify([viewport.zoom, viewport.center, outline.on, win.size]);
+    const now = JSON.stringify([view, outline.on, win.size]);
     if (now === at && !more.renderTreeForest) return;
     at = now;
-    const { zoom, center } = viewport;
-    if (win.size[0] === 1920) info = { ...info, offsetX: center.x, offsetY: center.y, zoomScale: zoom };
-    send(frame({ canvasToPixels: { scale: zoom, offset: { x: 800 - center.x * zoom, y: 500 - center.y * zoom } }, uiCommands: new Uint8Array(1800 + (outline.on ? Math.round(outline.each * inView()) : 0)), ...more }));
+    const { zoom, x, y } = view;
+    if (win.size[0] === 1920) info = { ...info, offsetX: x, offsetY: y, zoomScale: zoom };
+    send(frame({ canvasToPixels: { scale: zoom, offset: { x: -x * zoom, y: -y * zoom } }, uiCommands: new Uint8Array(1800 + (outline.on ? outline.each : 0)), canvasRootNodeId: listed.page === "0:1" ? 7 : 8, ...more }));
     take();
   };
   let more = {};
@@ -2070,17 +2132,38 @@ const outlined = (() => {
     draw(more);
   };
   const own = win.updateSize;
+  const kept = new Map();
   return {
-    viewport,
+    view,
     draw,
+    kept,
     drawn: () => drawn,
     start() {
-      Object.assign(figma, { viewport, currentPage: { ...figma.currentPage, children: [{ absoluteBoundingBox: box, absoluteRenderBounds: box }] } });
+      page.localStorage = { getItem: (key) => kept.get(key) ?? null, setItem: (key, value) => void kept.set(key, value) };
+      const graph = {
+        scene: 160,
+        getCurrentPage: () => listed.layers.get(listed.page),
+        get: (id) => (listed.read++, listed.layers.get(id)),
+      };
+      hook.sceneGraph = () => () => graph;
+      const { fetch } = page;
+      page.fetch = async (url, options) => {
+        if (!String(url).endsWith("layers")) return fetch(url, options);
+        if (ligma.fails-- > 0) throw new TypeError("Failed to fetch");
+        rowsOf(options.body);
+        return { ok: true };
+      };
       (0, eval)(outlinesCode);
       page._fullscreen_ = app;
       Object.assign(hook, { toWorker: false, pushTo: "/secret/" });
-      send(frame());
+      // The view's as it was in the page's frame before, as in a file that's
+      // just been opened
+      requestAnimationFrame(() => {});
+      for (const callback of page.frames.splice(0)) callback(0);
+      const { zoomScale: scale, offsetX, offsetY, width, height } = info;
+      send(frame({ canvasToPixels: { scale, offset: { x: width / 2 - offsetX * scale, y: height / 2 - offsetY * scale } } }));
       taken();
+      ok(app.onFrame.toString().includes("outlines"), "Figma's frames go by it from the first on");
     },
     // A frame of the page's, and what was sent in it
     frame(changes = {}) {
@@ -2094,138 +2177,234 @@ const outlined = (() => {
       const sent = [];
       take();
       for (const { flags, bytes } of parts.splice(0)) if (!(flags & 6)) sent.push(JSON.parse(Buffer.from(bytes.subarray(4, 4 + new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true))).toString()));
-      return sent.map(({ outlines, whole, scale, ox, ui, patch }) => ({ outlines, whole, scale, ox, ui, patch }));
+      return sent.map(({ outlines, unseen, layered, ox, ui }) => ({ outlines, unseen, ox, ui, rows: layered && rowsOf(new Uint8Array(Buffer.from(layered, "base64"))) }));
     },
     user: () => new Setting().getCopy(),
     toggle: () => act("toggle-outlines"),
   };
 })();
-const outlinesOf = (frames) => frames.map(({ outlines, whole }) => (whole ? `${whole.step}` : outlines));
-const shownOf = (frames) => frames.filter(({ whole }) => !whole);
 // Frames as they come while nothing's touched
 const quiet = async (ms) => {
   parts = [];
   await wait(ms);
   return outlined.sent();
 };
-await check("outlines come with each frame while there are few of them", async () => {
-  outlined.start();
-  outlined.frame();
-  is([outlined.user(), outline.on, hook.outlines.gathering()], [false, false, false], "outline mode");
-  outlined.toggle();
+const edited = { renderTreeForest: [new Uint8Array(40)] };
+await check("outline mode is off for Figma from its first frame on, and the page's layers are read a bit at a time", async () => {
   outline.each = 3_000_000;
-  for (let i = 0; i < 5; i++) {
-    outlined.viewport.center = { x: i, y: 0 };
-    is(outlined.frame().map(({ outlines, whole, ui }) => [outlines, !!whole, ui]), [[1, false, 25_800]], "a frame");
-  }
-  is([outline.messages, outline.counted], [1, 1], "messages, and actions counted");
-});
-await check("once they take long the whole page's are had, in a frame at the view before, and none after", async () => {
-  outlined.viewport.zoom = 0.25;
-  is(outlinesOf(outlined.frame()), [1], "the first with many");
-  outlined.viewport.center = { x: 100, y: 0 };
-  const sent = outlined.frame();
-  const whole = sent.find((frame) => frame.whole?.step === 0);
-  ok(whole, "the whole page's weren't had");
-  is([whole.scale, whole.ox, whole.whole.scale], [0.25, 799, 1 / 32], "it's at the view before");
-  const [left, top, right, bottom] = whole.whole.box;
-  ok(left < -10000 && top < -5000 && right > 10000 && bottom > 5000 && whole.ui > 3_000_000, "not all of it");
-  const [after, ...more] = shownOf(sent);
-  is([after.outlines, after.ui, after.scale, more.length], [2, 1800, 0.25, 0], "the frame shown");
-  is([outlined.viewport.zoom, outlined.viewport.center, win.size], [0.25, { x: 100, y: 0 }, [1920, 1080]], "the view, and the window");
+  outlined.start();
+  is(outlined.frame().map(({ outlines, ui }) => [outlines, ui]), [[undefined, 1800]], "before");
+  await wait(100);
+  outlined.frame();
+  is([listed.read, listed.mapped], [0, []], "before it's ever on");
+  outlined.toggle();
+  is(outlined.frame().map(({ outlines, ui }) => [outlines, ui]), [[true, 1800]], "the first frame");
   is([outline.on, outlined.user(), outline.messages, outline.counted], [false, true, 1, 1], "Figma's setting, as its interface has it, messages and actions counted");
-  outlined.viewport.center = { x: 150, y: 0 };
-  is(outlined.frame().map(({ outlines, ui }) => [outlines, ui]), [[2, 1800]], "one that moves");
+  ok(listed.read < 1000, `${listed.read} layers read in a frame`);
+  for (let i = 0; i < 400 && ligma.rows.size < 3007; i++) {
+    outlined.view.x = i + 1;
+    const [{ outlines, ui }] = outlined.frame();
+    is([outlines, ui], [true, 1800], "a frame as it moves");
+    await wait(5);
+  }
+  is([ligma.rows.size, reached()], [3007, 3005], "layers");
+  is(listed.mapped, [[160, 3]], "Figma's engine was told");
+  is([...outlined.kept.values()], ["1"], "kept for the next time");
 });
-await check("while nothing's touched each part of the page is gone over, far out and closer up, and shown once it's done", async () => {
-  const sent = await quiet(2500);
-  const [far, near] = [1, 3].map((step) => sent.filter(({ whole }) => whole?.step === step).map(({ whole }) => whole));
-  ok(near.length > 5 && far.length >= near.length, `${far.length} and ${near.length} cells`);
-  is([new Set(far.map(({ scale }) => scale)), new Set(near.map(({ scale }) => scale))].map((all) => [...all]), [[1 / 32], [1]], "zooms");
-  ok(near.every(({ keep }) => keep), "as if they'd changed");
-  const area = near.reduce((area, { box: [left, top, right, bottom] }) => area + (right - left) * (bottom - top), 0);
-  ok(Math.abs(area / (20128 * 10128) - 1) < 0.01, `${area} of it gone over`);
-  ok(shownOf(sent).length > 0 && shownOf(sent).every(({ outlines }) => outlines === 2), "not shown as kept");
-  is([(await quiet(800)).length, outline.on, outlined.viewport.center, win.size], [0, false, { x: 150, y: 0 }, [1920, 1080]], "after");
+await check("a layer's row says what it's drawn by", () => {
+  const all = [...ligma.rows.values()];
+  const [instance, group, boolean, frame] = ligma.rows.get(0).inside.map((n) => ligma.rows.get(n));
+  is([instance.bits, instance.size, instance.to], [1 | 16 | 32 | 1024, [10, 20], [1, 0, 5, 0, 1, 6]], "a hidden instance");
+  const component = ligma.rows.get(instance.like);
+  is([component.bits, ligma.rows.get(component.inside[0]).path], [1 | 32, "M 0 0 L 1 0 Z M 2 0 L 3 0 Z "], "its component");
+  is(group.bits, 256, "a group");
+  const [vector, round] = group.inside.map((n) => ligma.rows.get(n));
+  is([vector.bits, vector.by, vector.network, vector.stroke], [2 | 512, [2, 0.5], [1, 2, 3, 4, 5], [4.5, ""]], "a vector with a stroke, whose outline's yet to be asked for");
+  is([round.bits, round.path, round.stroke], [3 | 64, "M 0 4 L 1 1 ", undefined], "a mask with a stroke inside it");
+  is([boolean.bits, frame.bits, frame.inside.length], [1 | 128, 1, 2998], "a boolean operation, and a frame");
+  ok(all.every(({ to }) => to.every(Number.isFinite)), "places");
+  // Of a shape and a frame, and a stroke alone
+  const before = ["100:5", "100:6", "100:7"].map((id) => listed.layers.get(id));
+  put("100:5", { hasPaintedFill: false });
+  put("100:6", { hasPaintedFill: false, type: "FRAME" });
+  put("100:7", { hasPaintedFill: false, strokePaints: [{ visible: false }, {}] });
+  const [{ rows }] = outlined.frame(edited);
+  is(rows.map((n) => ligma.rows.get(n).bits).reverse(), [0, 1, 1], "with nothing painted");
+  put("100:7", { strokePaints: [{ visible: false }, { opacity: 0 }], strokeAlign: "OUTSIDE" });
+  is(outlined.frame(edited)[0].rows.map((n) => ligma.rows.get(n).bits), [0], "with its stroke off");
+  for (const node of before) put(node.guid, node);
+  outlined.frame(edited);
+});
+await check("the outline of a layer's stroke is sent as it's asked for, and with what changes from then on", async () => {
+  await wait(50);
+  const vector = [...ligma.rows.values()].find(({ bits }) => bits & 512).n;
+  const read = listed.read;
+  hook.outlines.strokes([vector, vector, 1e6]);
+  await wait(50);
+  is([ligma.rows.get(vector).stroke, listed.read - read], [[4.5, "M 9 9 L 8 8 "], 1], "once");
+  const id = [...listed.layers.keys()].find((id) => id.startsWith("1") && id.endsWith(":2") && listed.layers.get(id).strokeGeometry);
+  put(id, { strokeGeometry: [{ data: "M 7 7" }] });
+  outlined.frame(edited);
+  is([ligma.rows.get(vector).stroke, ligma.rows.get(vector).without], [[4.5, "M 7 7 "], ""], "as it's changed");
+  put(id, { strokeAlign: "OUTSIDE", fillGeometry: [{ data: "M 3 3" }] });
+  outlined.frame(edited);
+  is([ligma.rows.get(vector).stroke, ligma.rows.get(vector).without], [[9, "M 7 7 "], "M 3 3 "], "outside of it");
+});
+await check("a text is read after the rest, and never goes without its outline again", async () => {
+  const id = [...listed.layers.keys()].find((id) => listed.layers.get(id).type === "TEXT");
+  const text = [...ligma.rows.values()].filter(({ path }) => path?.startsWith("M 0 0 L 1 0")).map(({ n }) => n);
+  is(text.length, 1, "texts");
+  const came = ligma.order.filter((n) => n === text[0]).length;
+  is([came, ligma.order.at(-1) === text[0] || ligma.order.lastIndexOf(text[0]) > 3000], [2, true], "its rows");
+  put(id, { fillGeometry: [{ data: "M5 5" }] });
+  put("100:9", { derivedWidth: 6 });
+  outlined.frame(edited);
+  is([ligma.rows.get(text[0]).path, ligma.order.filter((n) => n === text[0]).length], ["M5 5 ", 3], "changed");
+});
+await check("what changes goes along with its frame, and only that", async () => {
+  await wait(50);
+  const before = listed.read;
+  outlined.view.x = -1;
+  is(outlined.frame().map(({ rows }) => rows), [undefined], "as the view moves");
+  put("100:7", { derivedWidth: 77 });
+  const [{ rows }] = outlined.frame(edited);
+  is([rows.length, ligma.rows.get(rows[0]).size[0], listed.read - before < 5], [1, 77, true], "one");
+  // A new one, in a frame that has another less
+  put("1:20", { derivedWidth: 33 });
+  put("100:1", { childrenGuids: [...listed.layers.get("100:1").childrenGuids.slice(1), "1:20"] });
+  listed.layers.delete("100:2");
+  listed.changed.add("100:2");
+  is(outlined.frame(edited)[0].rows.length, 3, "one new and one gone");
+  is([ligma.rows.size, reached()], [3007, 3005], "layers");
+  // Of another page
+  listed.changed.add("200:3");
+  is(outlined.frame(edited)[0].rows, undefined, "another page's");
+});
+await check("what Figma reads the page out loud with still gets its changes", () => {
+  helpers.setMapping(160, 4);
+  put("100:8", { derivedWidth: 5 });
+  outlined.frame(edited);
+  is([helpers.flushChangedNodes(160), helpers.flushChangedNodes(160)], [["100:8"], []], "changes");
+  helpers.setMapping(160, 0);
+  is(listed.mapped.slice(1), [[160, 4], [160, 3]], "and Ligma after");
+});
+await check("more changes than fit in a frame come after it", async () => {
+  for (const id of many("100", 3000).slice(3)) put(id, { type: "ELLIPSE", fillGeometry: [{ data: "M 0 0 C 1 1 2 2 3 3 ".repeat(20) }] });
+  const start = performance.now();
+  is(outlined.frame(edited)[0].rows, undefined, "with it");
+  ok(performance.now() - start < 60, `${performance.now() - start} ms in a frame`);
+  await wait(400);
+  is([...ligma.rows.values()].filter(({ path }) => path?.length > 100).length, 2997, "layers");
+});
+await check("another page's are read as it's shown, and a body that's lost is sent again", async () => {
+  const { begun } = ligma;
+  ligma.fails = 1;
+  listed.page = "0:2";
+  outlined.frame(edited);
+  await wait(700);
+  is([ligma.rows.size, reached(), ligma.begun > begun, ligma.fails], [3007, 3005, true, -ligma.next], "layers");
+});
+await check("a page being read ahead as nothing's going on is read at once as outline mode goes on", async () => {
+  const { setTimeout } = globalThis;
+  const { slices } = page.__ligmaModules;
+  outlined.toggle();
+  outlined.frame();
+  // Never idle, and no wait for the file to have been open
+  page.__ligmaModules.slices = () => ({ next: () => new Promise(() => {}) });
+  globalThis.setTimeout = (run, ms, ...more) => setTimeout(run, ms === 5000 ? 0 : ms, ...more);
+  try {
+    listed.page = "0:1";
+    ligma.rows.clear();
+    outlined.frame(edited);
+    await wait(50);
+    is(ligma.rows.size, 0, "layers with outline mode off");
+    outlined.toggle();
+    outlined.frame();
+    await wait(500);
+    is([ligma.rows.size, reached()], [3007, 3005], "layers");
+  } finally {
+    globalThis.setTimeout = setTimeout;
+    page.__ligmaModules.slices = slices;
+  }
+  listed.page = "0:2";
+  outlined.frame(edited);
+  await wait(500);
 });
 await check("what's under the pointer is found in outline mode, in a window of a few pixels, and drawn without", async () => {
   for (const over of ["1:1", "1:2"]) {
+    await wait(260);
     pointer.picked = [];
     pointer.asked = over;
     tell("pointermove", { buttons: 0, timeStamp: performance.now(), target: page.document.body });
-    is(outline.on, true, "as it hears of it");
     const sent = outlined.frame();
     is([pointer.picked, pointer.over], [[[true, 8]], over], "found");
-    is(shownOf(sent).map(({ outlines, ui, ox }) => [outlines, ui, ox]), [[2, 1800, 762.5]], "shown");
-    ok(sent.every(({ whole, ui }) => !whole || (whole.step === 4 && ui < 20_000)), "what isn't shown");
-    is([outline.on, outlined.viewport.center, win.size], [false, { x: 150, y: 0 }, [1920, 1080]], "after");
-    // Which isn't to take more than half of the time
-    if (over === "1:1") await new Promise((done) => setTimeout(done, 50));
+    is(sent.filter(({ unseen }) => !unseen).map(({ outlines, ui }) => [outlines, ui]), [[true, 1800]], "shown");
+    ok(sent.length > 1, "no frames to find it in");
+    is([outline.on, win.size], [false, [1920, 1080]], "after");
   }
-  // Figma draws one more by itself, which isn't to have it found again
-  outlined.frame();
+  // Nothing more is drawn for it
   const drawn = outlined.drawn();
   await quiet(700);
   is(outlined.drawn() - drawn, 0, "frames with nothing touched");
+});
+await check("it isn't looked for as the view moves, but once that's still", async () => {
+  pointer.picked = [];
+  for (let i = 0; i < 20; i++) {
+    for (const type of ["wheel", "pointermove"]) tell(type, { buttons: 0, timeStamp: performance.now(), target: page.document.body });
+    outlined.view.x = 1000 + i;
+    is(outlined.frame().map(({ unseen }) => unseen), [undefined], "a frame");
+    await wait(5);
+  }
+  pointer.asked = "1:3";
+  await wait(500);
+  is([pointer.picked, outline.on], [[[true, 8]], false], "found");
 });
 await check("Figma has outline mode on as it hears of a press or a key, and off again for its frame", async () => {
   for (const type of ["pointerdown", "pointerup", "keydown"]) {
     tell(type, { buttons: type === "pointerdown" ? 1 : 0, timeStamp: performance.now(), target: page.document.body });
     is(outline.on, true, type);
-    is([shownOf(outlined.frame()).every(({ outlines }) => outlines === 2), outline.on, outlined.user()], [true, false, true], `after ${type}`);
+    is([outlined.frame(edited).every(({ outlines }) => outlines), outline.on, outlined.user()], [true, false, true], `after ${type}`);
   }
 });
-await check("a change is drawn with Figma's own, in place of those kept there, and kept from then on", async () => {
-  await wait(300);
-  is(outlinesOf(outlined.frame({ renderTreeForest: [new Uint8Array(40)] })), [2], "the frame of the change");
-  const [own] = outlined.frame();
-  is([own?.outlines, own?.patch], [1, true], "the one after");
-  outlined.viewport.center = { x: 160, y: 0 };
-  is(outlinesOf(outlined.frame()), [2], "as the view moves");
-  outlined.frame({ renderTreeForest: [new Uint8Array(40)] });
-  outlined.viewport.center = { x: 170, y: 0 };
-  is([outlinesOf(outlined.frame()), outline.on], [[2], false], "changed by another as it moves");
-  const sent = await quiet(2600);
-  const first = shownOf(sent)[0];
-  is([first?.outlines, first?.patch], [1, true], "once it's still");
-  const cells = sent.filter(({ whole }) => whole?.step === 3).map(({ whole }) => whole);
-  ok(cells.length > 0 && cells.every(({ keep }) => !keep), "not gone over again");
-  ok(cells.every(({ box: [left, top, right, bottom] }) => left < 3370 && right > -3030 && top < 2000 && bottom > -2000), "out of view so soon");
-});
-await check("without Figma's plugin API, as while a plugin starts, Figma's own are drawn, and those kept once it's back", async () => {
+await check("without Figma's plugin API, as while a plugin starts, they're Ligma's all the same", async () => {
   const { figma } = page;
-  await wait(1300);
-  outlined.viewport.center = { x: 175, y: 0 };
-  is([outlinesOf(outlined.frame()), outline.on], [[2], false], "before");
   try {
     page.figma = undefined;
-    // Nothing else comes of it where nothing moves
-    is([shownOf(await quiet(700)).at(-1)?.outlines, outline.on], [1, true], "as it's gone");
-    for (const x of [176, 177, 178, 179]) {
-      outlined.viewport.center = { x, y: 0 };
-      is(outlinesOf(outlined.frame({ renderTreeForest: [new Uint8Array(40)] })), [1], "a frame");
-      await wait(400);
+    for (let i = 0; i < 4; i++) {
+      outlined.view.x = 2000 + i;
+      put("200:7", { derivedWidth: i });
+      is(outlined.frame(edited).map(({ outlines, rows }) => [outlines, rows.length]), [[true, 1]], "a frame");
+      await wait(100);
     }
-    is([hook.error, hook.outlines.error], [null, undefined], "errors");
   } finally {
     page.figma = figma;
   }
-  outlined.viewport.center = { x: 185, y: 0 };
-  outlined.frame();
-  await quiet(2600);
-  outlined.viewport.center = { x: 186, y: 0 };
-  is(outlinesOf(outlined.frame()), [2], "once it's back");
+  is([hook.error, hook.outlines.error], [null, undefined], "errors");
 });
 await check("switched off by the user while Figma has it off, it's off, said once", async () => {
-  await wait(1300);
-  outlined.viewport.center = { x: 180, y: 0 };
+  outlined.view.x = 180;
   outlined.frame();
   is([outline.on, outlined.user()], [false, true], "before");
   const before = outline.messages;
   outlined.toggle();
   await wait(5);
   is([outline.on, outlined.user(), outline.messages - before], [false, false, 1], "after");
-  is(outlined.frame().every(({ outlines }) => outlines === 0), true, "frames");
+  put("200:7", { derivedWidth: 9 });
+  is(outlined.frame(edited).map(({ outlines, rows }) => [outlines, rows]), [[undefined, undefined]], "frames");
+  // And what's changed meanwhile comes as it's on again
+  outlined.toggle();
+  is(outlined.frame(edited).map(({ outlines, rows }) => [outlines, rows?.length]), [[true, 1]], "on again");
+});
+await check("a layer that can't be read is left out, and what else goes wrong leaves outlines to Figma", async () => {
+  Object.defineProperty(listed.layers.get("200:9"), "type", { get: () => { throw new Error("gone"); } });
+  listed.changed.add("200:9");
+  put("200:10", { derivedWidth: 3 });
+  is(outlined.frame(edited)[0].rows.length, 1, "rows");
+  ok(/gone/.test(hook.outlines.error), "the error");
+  hook.outlines.error = undefined;
+  hook.outlines.off();
+  outlined.view.x = 181;
+  is([outlined.frame().map(({ outlines, ui }) => [outlines, ui]), outlined.user()], [[[undefined, 3_001_800]], true], "Figma's own");
 });
 await check("nothing went wrong", async () => is([hook.error, hook.outlines.error, uncaught], [null, undefined, []], "the hook's error, outline mode's, and the page's"));
 

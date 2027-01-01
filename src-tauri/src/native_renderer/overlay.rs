@@ -30,7 +30,6 @@ use skia_safe::{
 };
 
 use super::adjust::Adjust;
-use super::outlines::Set;
 use super::rt::{Raw, Schema, Value};
 use super::tree::{Align, Grid, Guides, Kind};
 
@@ -110,14 +109,6 @@ pub struct Place {
     pub dpr: f64,
 }
 
-impl Place {
-    /// The part of the canvas that's shown
-    pub fn shown(&self) -> Rect {
-        let (x, y) = (-self.origin.0 / self.scale, -self.origin.1 / self.scale);
-        Rect::from_ltrb(x as f32, y as f32, (x + self.size.0 / self.scale) as f32, (y + self.size.1 / self.scale) as f32)
-    }
-}
-
 /// Frames in a row whose overlay can't be read, and for how long, before
 /// Figma's renderer is left to draw the tab. The schema of a Figma build
 /// comes a little after its first frames
@@ -161,13 +152,9 @@ pub struct Decoder {
     /// The last frame's commands and its overlay: Figma sends the same again
     /// in frames where only what's under it changed, which is shown as is
     last: Option<Last>,
-    /// Takes outline mode's strokes of the frame being read, for `outlines`
-    /// to draw instead
-    outlines: Option<Set>,
-    /// What the canvas was last cleared with for outline mode, and whether the
-    /// frame being read is shown in it though Figma drew it out of it
-    cleared: Color4f,
-    outlined: bool,
+    /// Outline mode's background, where the frame being read is shown in it
+    /// though Figma drew it out of it
+    outlined: Option<Color4f>,
 }
 
 #[derive(Clone)]
@@ -177,7 +164,7 @@ struct Last {
     /// Whether it has layout guides, which the place moves too
     guided: bool,
     /// As `Decoder::outlined`
-    outlined: bool,
+    outlined: Option<Color4f>,
     drawn: Picture,
 }
 
@@ -211,9 +198,7 @@ impl Decoder {
             failing: None,
             wrong: String::new(),
             last: None,
-            outlines: None,
-            cleared: Color4f::new(1.0, 1.0, 1.0, 1.0),
-            outlined: false,
+            outlined: None,
         })
     }
 
@@ -283,23 +268,13 @@ impl Decoder {
         Some(drawn)
     }
 
-    /// `decode`, of a frame of outline mode with its outlines, which come
-    /// apart
-    pub fn decode_outlined(&mut self, bytes: &[u8], place: Place, guides: Option<&[Guides]>) -> (Overlay, Option<Set>) {
-        self.last = None;
-        self.outlines = Some(Set::at(&place));
+    /// The same for a frame that goes over outlines Ligma draws on
+    /// `background`, as Figma has layers' names as they are out of outline
+    /// mode
+    pub fn decode_over_outlines(&mut self, bytes: &[u8], place: Place, guides: Option<&[Guides]>, background: Color4f) -> Overlay {
+        self.outlined = Some(background);
         let drawn = self.decode(bytes, place, guides);
-        // As big as they are, and never the same again
-        self.last = None;
-        (drawn, self.outlines.take().filter(|_| self.failures == 0))
-    }
-
-    /// The same for a frame that goes over outlines kept from others, as it's
-    /// without them, and has layers' names as they are out of outline mode
-    pub fn decode_over_outlines(&mut self, bytes: &[u8], place: Place, guides: Option<&[Guides]>) -> Overlay {
-        self.outlined = true;
-        let drawn = self.decode(bytes, place, guides);
-        self.outlined = false;
+        self.outlined = None;
         drawn
     }
 
@@ -318,7 +293,7 @@ impl Decoder {
         let last = self.last.take()?;
         self.outlined = last.outlined;
         let drawn = self.decode(&last.bytes, last.place, None);
-        self.outlined = false;
+        self.outlined = None;
         drawn
     }
 
@@ -396,9 +371,6 @@ impl Decoder {
         let mut grids = std::mem::take(&mut self.grids);
         let mut cropped = self.cropped.take();
         let mut state = State { zoom: 1.0, offset: (0.0, 0.0) };
-        // Outline mode's are what comes once the canvas is cleared for them,
-        // and the dashed boxes after the flush that follows
-        let (mut outlining, mut flushed, mut points) = (false, false, Vec::new());
         // Layers' names come before sections'
         let mut names = self.outlined;
         // Dev: each command, the view it's drawn in and where it lands, a
@@ -421,20 +393,6 @@ impl Decoder {
                 return Err(format!("unknown command {t} at byte {}", raw.at()));
             };
             let name = self.names[t as usize].clone();
-            if let (Some(set), Some(message)) = (self.outlines.as_mut(), message) {
-                if outlining && &*name == "STROKE" {
-                    set.stroke(&mut raw, message, &mut points)?;
-                    continue;
-                }
-                if (outlining || flushed) && &*name == "RENDER_DASHED_LINES" {
-                    let value = raw.value(message)?;
-                    let (lines, dashes) = dashed_lines(&value);
-                    set.dashed(&lines, dashes)?;
-                    continue;
-                }
-                flushed = outlining && &*name == "FLUSH" || flushed && &*name == "STROKE";
-                outlining = &*name == "CLEAR" || outlining && &*name != "FLUSH";
-            }
             // Each on its own, so where it lands is known
             let mut recorder = PictureRecorder::new();
             let canvas = recorder.begin_recording(Rect::from_xywh(-1e5, -1e5, 2e5, 2e5), true);
@@ -459,10 +417,9 @@ impl Decoder {
                     "RENDER_RASTER_EDIT_MODE_IMAGE" => self.cropped = cropped.take(),
                     _ => {}
                 }
-                match &*name {
-                    "CLEAR" if self.outlines.is_some() => self.cleared = color(value.get("color")),
-                    "RENDER_SECTION_NAMES" => names = false,
-                    "FILL_TEXT" if names => recolor(&mut value, |had| name_over_outlines(had, self.cleared)),
+                match (&*name, names) {
+                    ("RENDER_SECTION_NAMES", _) => names = None,
+                    ("FILL_TEXT", Some(background)) => recolor(&mut value, |had| name_over_outlines(had, background)),
                     _ => {}
                 }
                 self.command(&name, &value, &mut state, canvas)
@@ -878,15 +835,15 @@ fn color(v: Option<&Value>) -> Color4f {
     }
 }
 
-/// A layer's name's color in outline mode, over `cleared`, by what it is out of
-/// it: that of a component is the one for a light page, and that of another
-/// goes by what the canvas is cleared with, not by the page's color
-fn name_over_outlines(had: Color4f, cleared: Color4f) -> Color4f {
+/// A layer's name's color in outline mode, over `background`, by what it is out
+/// of it: that of a component is the one for a light page, and that of another
+/// goes by the background, not by the page's color
+fn name_over_outlines(had: Color4f, background: Color4f) -> Color4f {
     let [light, dark] = [0xffff_a8d1, 0xffd6_2e7a].map(bytes_color);
     if [had.r, had.g, had.b, had.a].iter().zip([light.r, light.g, light.b, light.a]).all(|(a, b)| (a - b).abs() < 0.003) {
         dark
     } else if had.a < 0.99 && had.r == had.g && had.g == had.b && (had.r == 0.0 || had.r == 1.0) {
-        let bright = cleared.r * 0.299 + cleared.g * 0.587 + cleared.b * 0.114 > 0.5;
+        let bright = background.r * 0.299 + background.g * 0.587 + background.b * 0.114 > 0.5;
         bytes_color(if bright { 0x5b00_0000 } else { 0x7bff_ffff })
     } else {
         had

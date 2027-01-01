@@ -71,6 +71,8 @@ mod images;
 #[cfg(windows)]
 mod monitor;
 #[cfg(windows)]
+mod outline_layers;
+#[cfg(windows)]
 mod outlines;
 #[cfg(windows)]
 mod overlay;
