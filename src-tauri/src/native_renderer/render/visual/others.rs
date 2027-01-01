@@ -934,7 +934,7 @@ fn photos_around_the_view_go_once_drawn() {
         opened
     });
     let took = began.elapsed();
-    // Sooner than any go for not having been in view for long
+    let rest = Instant::now();
     std::thread::sleep(Duration::from_millis(1500));
     let rested = held();
     DECODED.lock().unwrap().replace(Vec::new());
@@ -945,12 +945,15 @@ fn photos_around_the_view_go_once_drawn() {
     }
     stage.look(there);
     let shown = stage.still();
+    // Those out of view for long go, and are had again as they're drawn. None
+    // are yet, but where a slow computer takes longer
+    let most_again = 10 + 40 * (rest.elapsed().as_secs() / super::super::UNSEEN_FOR.as_secs()) as usize;
     let decoded = DECODED.lock().unwrap().take().unwrap();
     let mut widest: HashMap<&str, u32> = HashMap::default();
     let again = decoded.iter().filter(|(key, side, ..)| widest.insert(key, (*side).max(widest.get(key.as_str()).copied().unwrap_or(0))).is_some_and(|had| had >= *side)).count();
     println!("{test}: {rested} MB at rest {took:.1?} after opening, {most} MB at most, {} had moving on and {again} of them again", decoded.len());
     // 840 MB at rest and 917 at most when those around it stayed
-    assert!(rested <= 350 && most <= 720 && again <= 10, "{test}: {rested} MB at rest, {most} MB at most, {again} had again");
+    assert!(rested <= 350 && most <= 720 && again <= most_again, "{test}: {rested} MB at rest, {most} MB at most, {again} had again of {most_again} at most");
     check(test, &shown, "moved on to", &fresh, &SQUARES);
     stage.look(look);
     check(test, &stage.still(), "back", &opened, &SQUARES);
