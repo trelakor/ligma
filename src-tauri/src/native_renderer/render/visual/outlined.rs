@@ -7,7 +7,7 @@ use super::super::super::outlines::{tests::drawn, Shown};
 use super::super::super::overlay::{Decoder, Place};
 use super::super::super::tree::Frame;
 use super::super::View;
-use super::{data, Fixture};
+use super::{data, Fixture, Look};
 
 const STEP: &str = "outlines";
 
@@ -91,4 +91,36 @@ fn outlines_look_as_skia_draws_them() {
         }
     }
     assert!(average < gone / 5.0 && far < 0.2, "not as Skia has them");
+}
+
+/// Edits of layers with effects, which drawing waits for, are taken in with
+/// none of it drawn, and shown as outline mode's left
+#[test]
+fn edits_of_effects_in_outline_mode() {
+    if super::software() {
+        return;
+    }
+    let look = Look::new(0.0, 0.0, 1.0, (780, 680));
+    super::open("edits/shader-settings", true, |open| {
+        let fixture = open.fixture.clone();
+        let mut edited = |outline: f64| {
+            let stage = open.start(look);
+            stage.still();
+            stage.nudge(|header| header["outline"] = outline.into());
+            stage.still();
+            // Edits aren't waited for while the view moves
+            stage.later(super::super::PAN_STILL);
+            for body in &fixture.frames[1..] {
+                stage.send(body, |header| {
+                    look.put(header);
+                    header["outline"] = outline.into();
+                });
+                stage.still();
+            }
+            stage.nudge(|header| header["outline"] = (-1.0).into());
+            stage.still()
+        };
+        let (shown, outlined) = (edited(-1.0), edited(0.0));
+        super::check("outlined::edits_of_effects_in_outline_mode", &outlined, "outline mode left", &shown, &super::Allow { most: 1, some: 0, line: 0 });
+    });
 }

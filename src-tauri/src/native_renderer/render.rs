@@ -3924,6 +3924,11 @@ impl Painter {
                     self.request(&key, width, None);
                 }
             }
+            // Drawing stops waiting for these, but none of it's drawn in
+            // outline mode, which would hold every frame after for good
+            if self.outlined.is_some() || self.effects_since.elapsed() >= EFFECTS_HOLD {
+                self.effects_due.clear();
+            }
             let waiting = Instant::now();
             let mut held = if self.effects_due.is_empty() && self.making.is_none() { std::mem::take(&mut self.held) } else { Default::default() };
             let resting = self.resting(next);
