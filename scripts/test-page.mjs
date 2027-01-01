@@ -2087,8 +2087,10 @@ const rowsOf = (bytes) => {
     if ((bits & 15) === 2) Object.assign(row, { by: [float(), float()], network: [...text()] });
     if ((bits & 15) === 3) row.path = text().toString();
     if (bits & 512) {
-      row.stroke = [float(), text().toString()];
-      row.without = text().toString();
+      const how = (row.stroke = [float(), int()])[1];
+      if (how & 32) row.stroke.push(text().toString(), text().toString());
+      else row.stroke.push(float());
+      if (how & 64) row.stroke.push(text().toString());
     }
     if (bits & 1024) row.like = int();
     row.inside = Array.from({ length: int() }, int);
@@ -2219,8 +2221,8 @@ await check("a layer's row says what it's drawn by", () => {
   is([component.bits, ligma.rows.get(component.inside[0]).path], [1 | 32, "M 0 0 L 1 0 Z M 2 0 L 3 0 Z "], "its component");
   is(group.bits, 256, "a group");
   const [vector, round] = group.inside.map((n) => ligma.rows.get(n));
-  is([vector.bits, vector.by, vector.network, vector.stroke], [2 | 512, [2, 0.5], [1, 2, 3, 4, 5], [4.5, ""]], "a vector with a stroke, whose outline's yet to be asked for");
-  is([round.bits, round.path, round.stroke], [3 | 64, "M 0 4 L 1 1 ", undefined], "a mask with a stroke inside it");
+  is([vector.bits, vector.by, vector.network, vector.stroke], [2 | 512, [2, 0.5], [1, 2, 3, 4, 5], [4.5, 0, 4]], "a vector with a stroke");
+  is([round.bits, round.path, round.stroke], [3 | 64 | 512, "M 0 4 L 1 1 ", [1, 256, 4]], "a mask with a stroke inside it");
   is([boolean.bits, frame.bits, frame.inside.length], [1 | 128, 1, 2998], "a boolean operation, and a frame");
   ok(all.every(({ to }) => to.every(Number.isFinite)), "places");
   // Of a shape and a frame, and a stroke alone
@@ -2229,26 +2231,47 @@ await check("a layer's row says what it's drawn by", () => {
   put("100:6", { hasPaintedFill: false, type: "FRAME" });
   put("100:7", { hasPaintedFill: false, strokePaints: [{ visible: false }, {}] });
   const [{ rows }] = outlined.frame(edited);
-  is(rows.map((n) => ligma.rows.get(n).bits).reverse(), [0, 1, 1], "with nothing painted");
+  is(rows.map((n) => ligma.rows.get(n).bits).reverse(), [0, 1, 1 | 512], "with nothing painted");
   put("100:7", { strokePaints: [{ visible: false }, { opacity: 0 }], strokeAlign: "OUTSIDE" });
   is(outlined.frame(edited)[0].rows.map((n) => ligma.rows.get(n).bits), [0], "with its stroke off");
   for (const node of before) put(node.guid, node);
   outlined.frame(edited);
 });
-await check("the outline of a layer's stroke is sent as it's asked for, and with what changes from then on", async () => {
+await check("how a stroke goes is sent for Ligma to make its outline, and Figma's own only where it isn't the same all along", () => {
+  const stroke = { strokePaints: [{}], strokeAlign: "OUTSIDE", strokeWeight: 3, strokeMiterLimit: 2, strokeGeometry: [{ data: "M 1 1" }], fillGeometry: [{ data: "M 2 2" }] };
+  const before = listed.layers.get("100:5");
+  const shown = (more) => {
+    put("100:5", { ...stroke, ...more });
+    return ligma.rows.get(outlined.frame(edited)[0].rows[0]).stroke;
+  };
+  is(shown({ strokeCapOrMixed: "ROUND", strokeJoinOrMixed: "BEVEL" }), [3, 1 | 2 | 16, 2], "its ends and corners");
+  is(shown({ strokeCapOrMixed: "SQUARE", strokeJoinOrMixed: "ROUND", dashPattern: [] }), [3, 1 | 4 | 8, 2], "others");
+  const vector = { type: "VECTOR", strokeCapOrMixed: "NONE", strokeJoinOrMixed: "MITER" };
+  is(shown(vector), [3, 1 | 64, 2, "M 2 2 "], "outside a vector");
+  is(shown({ ...vector, strokeAlign: "INSIDE" }), [3, 256 | 64, 2, "M 2 2 "], "inside one");
+  is(shown({ ...vector, strokeAlign: "CENTER" }), [1.5, 0, 2], "on a vector");
+  is(shown({ ...vector, strokeAlign: "CENTER", cornerRadiusOrMixed: "mixed" }), [1.5, 64 | 128, 2, "M 2 2 "], "on one with round corners");
+  for (const uneven of [{ strokeCapOrMixed: Symbol() }, { dashPattern: [3, 4] }, { borderStrokeWeightsIndependent: true }, { dynamicStrokeSettings: { wiggle: 1 } }, { strokeBrushGuid: "1:2" }, { variableWidthPoints: [{}] }]) {
+    is(shown({ ...vector, dashPattern: [], borderStrokeWeightsIndependent: false, dynamicStrokeSettings: { wiggle: 0 }, strokeBrushGuid: "-1:-1", variableWidthPoints: [], ...uneven }), [3, 33, "", ""], Object.keys(uneven)[0]);
+  }
+  listed.layers.delete("100:5");
+  put("100:5", before);
+  outlined.frame(edited);
+});
+await check("Figma's outline of a layer's stroke is sent as it's asked for, and with what changes from then on", async () => {
   await wait(50);
   const vector = [...ligma.rows.values()].find(({ bits }) => bits & 512).n;
   const read = listed.read;
   hook.outlines.strokes([vector, vector, 1e6]);
   await wait(50);
-  is([ligma.rows.get(vector).stroke, listed.read - read], [[4.5, "M 9 9 L 8 8 "], 1], "once");
+  is([ligma.rows.get(vector).stroke, listed.read - read], [[4.5, 32, "M 9 9 L 8 8 ", ""], 1], "once");
   const id = [...listed.layers.keys()].find((id) => id.startsWith("1") && id.endsWith(":2") && listed.layers.get(id).strokeGeometry);
   put(id, { strokeGeometry: [{ data: "M 7 7" }] });
   outlined.frame(edited);
-  is([ligma.rows.get(vector).stroke, ligma.rows.get(vector).without], [[4.5, "M 7 7 "], ""], "as it's changed");
+  is(ligma.rows.get(vector).stroke, [4.5, 32, "M 7 7 ", ""], "as it's changed");
   put(id, { strokeAlign: "OUTSIDE", fillGeometry: [{ data: "M 3 3" }] });
   outlined.frame(edited);
-  is([ligma.rows.get(vector).stroke, ligma.rows.get(vector).without], [[9, "M 7 7 "], "M 3 3 "], "outside of it");
+  is(ligma.rows.get(vector).stroke, [9, 33, "M 7 7 ", "M 3 3 "], "outside of it");
 });
 await check("a text is read after the rest, and never goes without its outline again", async () => {
   const id = [...listed.layers.keys()].find((id) => listed.layers.get(id).type === "TEXT");
@@ -2304,6 +2327,26 @@ await check("another page's are read as it's shown, and a body that's lost is se
   await wait(700);
   is([ligma.rows.size, reached(), ligma.begun > begun, ligma.fails], [3007, 3005, true, -ligma.next], "layers");
 });
+await check("what's in view is read before the rest", async () => {
+  const { offsetX, offsetY } = info;
+  const inside = listed.layers.get("100:1").childrenGuids.filter((id) => listed.layers.has(id));
+  // Every other one's in view, and the frame they're in is as it goes past it
+  const place = (i) => ({ x: i % 2 ? 1e7 : offsetX + 10, y: offsetY + 10, w: 5, h: 5 });
+  listed.layers.get("100:1").absoluteBoundingBox = { x: offsetX - 1e6, y: offsetY - 1e6, w: 1e8, h: 1e8 };
+  inside.forEach((id, i) => (listed.layers.get(id).absoluteBoundingBox = place(i)));
+  ligma.order = [];
+  listed.page = "0:1";
+  outlined.frame(edited);
+  await wait(500);
+  is([ligma.rows.size, reached()], [3007, 3005], "layers");
+  const frame = [...ligma.rows.values()].find(({ inside }) => inside.length > 2000);
+  const nth = new Map(ligma.order.map((n, at) => [n, at]));
+  const at = (odd) => frame.inside.filter((_, i) => i % 2 === odd).map((n) => nth.get(n));
+  ok(Math.max(...at(0)) < Math.min(...at(1)), "in view first");
+  listed.page = "0:2";
+  outlined.frame(edited);
+  await wait(500);
+});
 await check("a page being read ahead as nothing's going on is read at once as outline mode goes on", async () => {
   const { setTimeout } = globalThis;
   const { slices } = page.__ligmaModules;
@@ -2311,7 +2354,7 @@ await check("a page being read ahead as nothing's going on is read at once as ou
   outlined.frame();
   // Never idle, and no wait for the file to have been open
   page.__ligmaModules.slices = () => ({ next: () => new Promise(() => {}) });
-  globalThis.setTimeout = (run, ms, ...more) => setTimeout(run, ms === 5000 ? 0 : ms, ...more);
+  globalThis.setTimeout = (run, ms, ...more) => setTimeout(run, ms === 1000 ? 0 : ms, ...more);
   try {
     listed.page = "0:1";
     ligma.rows.clear();

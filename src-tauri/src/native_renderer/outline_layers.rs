@@ -6,12 +6,17 @@
 //! whatever's in it following here. What's drawn of them is worked out anew
 //! as they change, in parts of some thousand points. Those with nothing
 //! changed in them stay as they are, on the GPU too
+//!
+//! Strokes' outlines are made here too, as the page would take longer to give
+//! Figma's than all else, and only once they'd show. Only those that aren't
+//! the same all along, with dashes or brushes, are Figma's own
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use skia_safe::{Path, PathBuilder, PathFillType, PathOp, PathVerb};
+use skia_safe::{Matrix, Paint, PaintCap, PaintJoin, PaintStyle, Path, PathBuilder, PathFillType, PathOp, PathVerb};
 
 use super::outlines::{narrowest, Chunk, Line, Shown, CURVE, LINE};
 use super::render::View;
@@ -27,12 +32,22 @@ pub const COMPONENT: u32 = 1 << 5;
 pub const MASK: u32 = 1 << 6;
 pub const BOOLEAN: u32 = 1 << 7;
 pub const GROUP: u32 = 1 << 8;
-/// Has a stroke that goes out of it, whose outline may be yet to come
+/// Has a stroke, whose outline may be yet to come
 const STROKE: u32 = 1 << 9;
 /// Has what another layer has in it, as big as itself. Figma doesn't make
 /// what's in hidden instances, but draws the outlines
 const LIKE: u32 = 1 << 10;
 const GONE: u32 = 1 << 11;
+/// Of how a stroke goes, with its ends in the two bits between them and its
+/// corners in the two after: whether it's outside the layer or inside, and
+/// whether it comes as Figma has it
+const OUTSIDE: u32 = 1;
+const INSIDE: u32 = 1 << 8;
+const FIGMAS: u32 = 1 << 5;
+/// What a vector fills comes with it, as its points may not go around that
+const FILL: u32 = 1 << 6;
+/// Its stroke goes around that, as its corners are rounded
+const ROUNDED: u32 = 1 << 7;
 
 /// The colors of outlines, by where they are in `COLORS`
 const PLAIN: u32 = 0;
@@ -51,6 +66,8 @@ const MOST: usize = 5400;
 const ENDS: u32 = 8;
 /// How deep layers can be in each other
 const DEEPEST: usize = 512;
+/// How long strokes' outlines are made for at once
+const STROKES: Duration = Duration::from_millis(15);
 
 /// Some layers' rows as the page sends them at once, by their numbers, none
 /// for those that are gone
@@ -67,13 +84,35 @@ struct Layer {
     to: [f32; 6],
     size: [f32; 2],
     line: Option<Arc<Line>>,
-    /// How far its own stroke reaches from its outline, and the outline of
-    /// that
-    stroke: Option<(f32, Option<Arc<Line>>)>,
+    stroke: Option<Stroke>,
     inside: Box<[u32]>,
     like: u32,
     /// Another each time its outlines are
     stamp: u64,
+}
+
+/// A layer's own stroke
+struct Stroke {
+    /// How far from the layer's outline
+    reach: f32,
+    /// Its outline, once it's been had
+    line: Option<Arc<Line>>,
+    /// What to make that with, or Figma's asked for it
+    pen: Option<Pen>,
+    /// What a vector fills, and whether the stroke goes around that
+    inside: Option<Arc<Line>>,
+    rounded: bool,
+}
+
+impl Stroke {
+    fn outline(&self, line: Option<&Line>, size: [f32; 2]) -> Option<Line> {
+        let pen = self.pen.as_ref()?;
+        match (line, self.inside.as_deref()) {
+            (_, Some(inside)) if self.rounded && inside.points().next().is_some() => stroked(inside, pen, None),
+            (Some(line), inside) => stroked(line, pen, inside),
+            (None, _) => stroked(&boxed(size), pen, None),
+        }
+    }
 }
 
 /// Where a layer's drawn from and how, by those it's in
@@ -129,9 +168,14 @@ pub struct Layers {
     chunks: HashMap<u64, Arc<Chunk>>,
     /// Layers with strokes whose outlines haven't come: which, where they are
     /// on the canvas, and how far they reach, and those asked for
-    bare: Vec<(u32, [f32; 4], f32)>,
+    bare: Vec<Bare>,
     asked: HashSet<u32>,
+    /// Those to ask for next, and the view they're for
+    asks: Vec<u32>,
+    view: Option<View>,
 }
+
+type Bare = (u32, [f32; 4], f32);
 
 /// Reads what the page sends, numbers of 4 bytes
 struct Reader<'a>(&'a [u8]);
@@ -256,10 +300,171 @@ fn path(bytes: &[u8]) -> Result<Line, String> {
 
 /// A stroke's outline, of what Figma has it as: pieces over each other for its
 /// sides and corners, without what it has none of. None where Skia can't
-fn merged(pieces: &Line, without: &Line) -> Option<Line> {
-    let (pieces, without) = (filled(pieces), filled(without));
-    let all = if without.is_empty() { pieces.simplify() } else { pieces.op(&without, PathOp::Difference) };
-    all.map(|path| outline(&path))
+fn merged(pieces: &Line, side: Side, fill: &Line) -> Option<Line> {
+    sided(filled(pieces), side, &filled(fill)).map(|path| outline(&path))
+}
+
+/// What of a stroke is on its side of what its layer fills. One that fills
+/// nothing has it on both
+fn sided(stroke: Path, side: Side, fill: &Path) -> Option<Path> {
+    match side {
+        Side::Outside if !fill.is_empty() => stroke.simplify()?.op(fill, PathOp::Difference),
+        Side::Inside if !fill.is_empty() => stroke.simplify()?.op(fill, PathOp::Intersect),
+        _ => stroke.simplify(),
+    }
+}
+
+/// Where a stroke goes of its layer's outline
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Side {
+    Both,
+    Outside,
+    Inside,
+}
+
+impl Side {
+    fn of(how: u32) -> Self {
+        match how {
+            _ if how & OUTSIDE != 0 => Side::Outside,
+            _ if how & INSIDE != 0 => Side::Inside,
+            _ => Side::Both,
+        }
+    }
+}
+
+/// How a layer's stroke is drawn, where it's as wide all along. One on one
+/// side is as wide on the other, which doesn't show
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pen {
+    width: f32,
+    miter: f32,
+    cap: PaintCap,
+    join: PaintJoin,
+    side: Side,
+}
+
+impl Pen {
+    /// One that goes `reach` from the outline
+    fn new(reach: f32, how: u32, miter: f32) -> Self {
+        Pen {
+            width: reach * 2.0,
+            miter,
+            cap: [PaintCap::Butt, PaintCap::Round, PaintCap::Square][(how >> 1 & 3).min(2) as usize],
+            join: [PaintJoin::Miter, PaintJoin::Round, PaintJoin::Bevel][(how >> 3 & 3).min(2) as usize],
+            side: Side::of(how),
+        }
+    }
+}
+
+fn boxed([w, h]: [f32; 2]) -> Line {
+    let mut line = Line::default();
+    line.start([0.0; 2]);
+    for to in [[w, 0.0], [w, h], [0.0, h], [0.0; 2]] {
+        line.line(to);
+    }
+    line
+}
+
+/// The outline of `line`'s stroke, as Figma makes it, of a layer that fills
+/// `inside`, or what the line goes around. None where Skia can't
+fn stroked(line: &Line, pen: &Pen, inside: Option<&Line>) -> Option<Line> {
+    let along = joined(line);
+    let fill = inside.map(filled);
+    let fill = fill.as_ref().unwrap_or(&along);
+    // An open line has no sides, so it's half as far on both
+    let width = if pen.side != Side::Both && fill.is_empty() { pen.width / 2.0 } else { pen.width };
+    let mut paint = Paint::default();
+    paint.set_style(PaintStyle::Stroke).set_stroke_cap(pen.cap).set_stroke_join(pen.join).set_stroke_miter(pen.miter);
+    paint.set_stroke_width(width);
+    // Curves as near as they'd be for one a hundred pixels big
+    let size = along.bounds().width().max(along.bounds().height()).max(width);
+    let scale = (400.0 / size.max(1e-3)).clamp(1.0, 64.0);
+    let mut wide = PathBuilder::new();
+    if !skia_safe::path_utils::fill_path_with_paint(&along, &paint, &mut wide, None, Matrix::scale((scale, scale))) {
+        return None;
+    }
+    sided(wide.detach(), pen.side, fill).map(|path| outline(&path))
+}
+
+/// `line` with its parts that meet end to end as one, closed where that ends
+/// where it began. A vector's come in any order and either way around
+fn joined(line: &Line) -> Path {
+    type End = [u32; 2];
+    let end = |[x, y]: [f32; 2]| -> End { [(x + 0.0).to_bits(), (y + 0.0).to_bits()] };
+    // Each part's points, and how each goes on. A curve takes the three after
+    let mut parts: Vec<Vec<([f32; 2], u32)>> = Vec::new();
+    let mut taken = 0;
+    for (at, goes) in line.points() {
+        match parts.last_mut().filter(|part| taken > 0 || part.last().is_some_and(|(_, goes)| *goes != 0)) {
+            Some(part) => part.push((at, goes)),
+            None => parts.push(vec![(at, goes)]),
+        }
+        taken = if goes == CURVE { 3 } else { i32::max(taken - 1, 0) };
+    }
+    let mut ends: HashMap<End, Vec<usize>> = HashMap::new();
+    for (i, part) in parts.iter().enumerate() {
+        let (a, b) = (end(part[0].0), end(part[part.len() - 1].0));
+        if a != b {
+            ends.entry(a).or_default().push(i);
+            ends.entry(b).or_default().push(i);
+        }
+    }
+    let turned = |part: &[([f32; 2], u32)]| -> Vec<([f32; 2], u32)> {
+        // How each point goes on is how the one after it came
+        let mut out = Vec::with_capacity(part.len());
+        let mut i = part.len() - 1;
+        while i > 0 {
+            if i >= 3 && part[i - 3].1 == CURVE {
+                out.extend([(part[i].0, CURVE), (part[i - 1].0, 0), (part[i - 2].0, 0)]);
+                i -= 3;
+            } else {
+                out.push((part[i].0, LINE));
+                i -= 1;
+            }
+        }
+        out.push((part[0].0, 0));
+        out
+    };
+    let mut path = PathBuilder::new();
+    let mut done = vec![false; parts.len()];
+    for first in 0..parts.len() {
+        if std::mem::replace(&mut done[first], true) {
+            continue;
+        }
+        let mut all = parts[first].clone();
+        // On from its end, then from its start, where just one other goes on
+        for _ in 0..2 {
+            while end(all[0].0) != end(all[all.len() - 1].0) {
+                let at = end(all[all.len() - 1].0);
+                let Some(&next) = ends.get(&at).filter(|meet| meet.len() == 2).and_then(|meet| meet.iter().find(|&&part| !done[part])) else { break };
+                done[next] = true;
+                let more = if end(parts[next][0].0) == at { parts[next].clone() } else { turned(&parts[next]) };
+                all.pop();
+                all.extend(more);
+            }
+            if end(all[0].0) == end(all[all.len() - 1].0) {
+                break;
+            }
+            all = turned(&all);
+        }
+        let point = |i: usize| skia_safe::Point::from((all[i].0[0], all[i].0[1]));
+        path.move_to(point(0));
+        let mut i = 0;
+        while i + 1 < all.len() {
+            if all[i].1 == CURVE && i + 3 < all.len() {
+                path.cubic_to(point(i + 1), point(i + 2), point(i + 3));
+                i += 3;
+            } else {
+                path.line_to(point(i + 1));
+                i += 1;
+            }
+        }
+        if all.len() > 2 && end(all[0].0) == end(all[all.len() - 1].0) {
+            path.close();
+        }
+    }
+    path.set_fill_type(PathFillType::Winding);
+    path.detach()
 }
 
 fn filled(line: &Line) -> Path {
@@ -301,8 +506,14 @@ fn outline(path: &Path) -> Line {
                 line.start(from);
             }
             PathVerb::Line => line.line(p[1]),
-            // There are none with weights in what these are made of
-            PathVerb::Quad | PathVerb::Conic => quad(&mut line, p[0], p[1], p[2]),
+            PathVerb::Quad => quad(&mut line, p[0], p[1], p[2]),
+            // Parts of circles, a quarter of one at most
+            PathVerb::Conic => {
+                let weight = part.conic_weight();
+                let by = 4.0 * weight / (3.0 * (1.0 + weight));
+                let handle = |end: [f32; 2]| [0, 1].map(|i| end[i] + (p[1][i] - end[i]) * by);
+                line.curve(handle(p[0]), handle(p[2]), p[2]);
+            }
             PathVerb::Cubic => line.curve(p[1], p[2], p[3]),
             PathVerb::Close => {
                 if at != from {
@@ -360,10 +571,19 @@ pub fn read(body: &[u8]) -> Result<Rows, String> {
             _ => {}
         }
         if bits & STROKE != 0 {
-            let (reach, bytes, without) = (read.f32()?, read.bytes()?, read.bytes()?);
-            let (pieces, without) = (path(bytes)?, path(without)?);
-            let line = (!bytes.is_empty()).then(|| Arc::new(merged(&pieces, &without).unwrap_or(pieces)));
-            layer.stroke = Some((reach, line));
+            let (reach, how) = (read.f32()?, read.u32()?);
+            let mut stroke = Stroke { reach, line: None, pen: None, inside: None, rounded: how & ROUNDED != 0 };
+            if how & FIGMAS != 0 {
+                let (bytes, without) = (read.bytes()?, read.bytes()?);
+                let (pieces, without) = (path(bytes)?, path(without)?);
+                stroke.line = (!bytes.is_empty()).then(|| Arc::new(merged(&pieces, Side::of(how), &without).unwrap_or(pieces)));
+            } else {
+                stroke.pen = Some(Pen::new(reach, how, read.f32()?));
+                if how & FILL != 0 {
+                    stroke.inside = Some(Arc::new(path(read.bytes()?)?));
+                }
+            }
+            layer.stroke = Some(stroke);
         }
         if bits & LIKE != 0 {
             layer.like = read.u32()?;
@@ -415,7 +635,7 @@ impl Layers {
 
     /// The outlines of `id` and what's in it, in the order Figma draws them,
     /// and apart from those the boxes of groups and the strokes to come
-    fn walk<'a>(&'a self, id: u32, above: Above, deep: usize, (items, boxes, bare): (&mut Vec<Item<'a>>, &mut Vec<Item<'a>>, &mut Vec<(u32, [f32; 4], f32)>)) {
+    fn walk<'a>(&'a self, id: u32, above: Above, deep: usize, (items, boxes, bare): (&mut Vec<Item<'a>>, &mut Vec<Item<'a>>, &mut Vec<Bare>)) {
         let Some(layer) = self.layers.get(id as usize).and_then(Option::as_ref) else { return };
         if deep > DEEPEST {
             return;
@@ -433,6 +653,11 @@ impl Layers {
         // What's made of others goes over them
         let over = bits & BOOLEAN != 0;
         let own = |items: &mut Vec<Item<'a>>, boxes: &mut Vec<Item<'a>>| {
+            // Under its own line, which an edge of it's right at where it's on
+            // one side
+            if let Some(Stroke { reach, line: Some(line), .. }) = &layer.stroke {
+                items.push(item(Drawn::Line(line), GREY, *reach));
+            }
             if bits & GROUP != 0 {
                 if above.boolean {
                     return;
@@ -443,11 +668,8 @@ impl Layers {
             } else if let Some(line) = &layer.line {
                 items.push(item(Drawn::Line(line), color, 0.0));
             }
-            if let Some((reach, Some(line))) = &layer.stroke {
-                items.push(item(Drawn::Line(line), GREY, *reach));
-            }
         };
-        if let Some((reach, None)) = layer.stroke {
+        if let Some(Stroke { reach, line: None, .. }) = layer.stroke {
             if !self.asked.contains(&id) {
                 let (to, [w, h]) = (here.to, layer.size.map(f64::from));
                 let side = |i: usize| {
@@ -498,12 +720,23 @@ impl Layers {
             return self.shown.clone();
         }
         let start = Instant::now();
+        self.work_out();
+        // Which there are to make only comes out of that
+        if self.strokes() {
+            self.work_out();
+        }
+        self.made = Some((Instant::now(), start.elapsed()));
+        self.shown.clone()
+    }
+
+    fn work_out(&mut self) {
+        let start = Instant::now();
         let mut had = std::mem::take(&mut self.chunks);
         let (mut items, mut boxes, mut bare) = (Vec::new(), Vec::new(), Vec::new());
         let page = Above { to: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0], hidden: false, component: false, masked: false, boolean: false };
         self.walk(0, page, 0, (&mut items, &mut boxes, &mut bare));
-        let mut all = Vec::new();
-        let mut keep = HashMap::new();
+        // Each part's hash and outlines
+        let mut parts: Vec<(u64, &[Item], bool)> = Vec::new();
         // Dashed ones go over all others
         for (items, dashed) in [(&items, false), (&boxes, true)] {
             let (mut first, mut points, mut hash) = (0, 0, with(0, dashed as u64));
@@ -516,35 +749,103 @@ impl Layers {
                 if i + 1 < items.len() && !may_end && points + next <= MOST {
                     continue;
                 }
-                let part = &items[first..=i];
-                let chunk = keep.entry(hash).or_insert_with(|| had.remove(&hash).unwrap_or_else(|| Arc::new(drawn(part, dashed)))).clone();
-                all.push(chunk);
+                parts.push((hash, &items[first..=i], dashed));
                 (first, points, hash) = (i + 1, 0, with(0, dashed as u64));
             }
         }
+        let mut keep: HashMap<u64, Arc<Chunk>> = HashMap::new();
+        let mut new = Vec::new();
+        for part in &parts {
+            match had.remove(&part.0) {
+                Some(chunk) => drop(keep.insert(part.0, chunk)),
+                None if !keep.contains_key(&part.0) => new.push(part),
+                None => {}
+            }
+        }
+        // All of a big page's are new as outline mode goes on
+        let next = AtomicUsize::new(0);
+        let threads = new.len().div_ceil(4).min(super::cores()).min(super::pool::MOST);
+        for made in super::pool::run(threads, &|| {
+            let more = || new.get(next.fetch_add(1, Ordering::Relaxed)).map(|(hash, part, dashed)| (*hash, Arc::new(drawn(part, *dashed))));
+            std::iter::from_fn(more).collect::<Vec<_>>()
+        }) {
+            keep.extend(made);
+        }
+        // None's left out but where making it panicked
+        let all: Vec<_> = parts.iter().filter_map(|(hash, ..)| keep.get(hash).cloned()).collect();
+        let (drew, new) = (items.len() + boxes.len(), new.len());
         self.chunks = keep;
         self.bare = bare;
-        self.made = Some((Instant::now(), start.elapsed()));
+        super::render::trace(|| format!("  outlines: {drew} of {} layers in {} parts, {new} of them new, worked out in {:.1?}", self.layers.len(), self.chunks.len(), start.elapsed()));
         self.shown = (!all.is_empty()).then(|| Shown::new(all));
-        self.shown.clone()
     }
 
-    /// The layers whose strokes' outlines are to be had for `view`, once each,
-    /// some from a little further out than they show at
-    pub fn wanted(&mut self, view: &View) -> Vec<u32> {
-        let least = narrowest(view.zoom) * 0.7;
-        let [left, top, right, bottom] = [view.x - view.w * 0.25, view.y - view.h * 0.25, view.x + view.w * 1.25, view.y + view.h * 1.25].map(|at| at as f32);
-        let asked = &mut self.asked;
-        let mut wanted = Vec::new();
-        self.bare.retain(|&(id, at, reach)| {
-            let seen = reach >= least && at[0] <= right && at[2] >= left && at[1] <= bottom && at[3] >= top;
-            // One that's in hidden instances too is there more than once
-            if seen && asked.insert(id) {
-                wanted.push(id);
+    /// Has the strokes that show at `view` outlined
+    pub fn look(&mut self, view: &View) {
+        self.view = Some(view.clone());
+        self.changed |= self.strokes();
+    }
+
+    /// The layers whose strokes' outlines Figma's to be asked for, once each
+    pub fn asks(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.asks)
+    }
+
+    /// Makes the outlines of strokes that show and have none, as most of a
+    /// page's never do and take longer than all else of it. Whether there
+    /// were any. What takes too long is left for the next time
+    fn strokes(&mut self) -> bool {
+        let Some(view) = &self.view else { return false };
+        let (seen, rest): (Vec<Bare>, Vec<Bare>) = std::mem::take(&mut self.bare).into_iter().partition(shows(view));
+        self.bare = rest;
+        // One that's in hidden instances too is there more than once
+        let mut had = HashSet::new();
+        let mut jobs = Vec::new();
+        for (id, ..) in &seen {
+            let Some((layer, stroke)) = self.layers[*id as usize].as_ref().and_then(|layer| Some((layer, layer.stroke.as_ref()?))) else { continue };
+            if stroke.pen.is_none() {
+                if self.asked.insert(*id) {
+                    self.asks.push(*id);
+                }
+            } else if stroke.line.is_none() && had.insert(*id) {
+                jobs.push((*id, layer, stroke));
             }
-            !seen
+        }
+        if jobs.is_empty() {
+            return false;
+        }
+        let (next, start) = (AtomicUsize::new(0), Instant::now());
+        let threads = jobs.len().div_ceil(8).min(super::cores()).min(super::pool::MOST);
+        let made = super::pool::run(threads, &|| {
+            let more = || {
+                let at = next.fetch_add(1, Ordering::Relaxed);
+                let (id, layer, stroke) = jobs.get(at).filter(|_| at == 0 || start.elapsed() < STROKES)?;
+                Some((*id, stroke.outline(layer.line.as_deref(), layer.size)))
+            };
+            std::iter::from_fn(more).collect::<Vec<_>>()
         });
-        wanted
+        let all = jobs.len();
+        let mut done = HashSet::new();
+        for (id, line) in made.into_iter().flatten() {
+            done.insert(id);
+            let Some(stroke) = self.layers[id as usize].as_mut().and_then(|layer| layer.stroke.as_mut()) else { continue };
+            match line {
+                Some(line) => stroke.line = Some(Arc::new(line)),
+                // Figma's is asked for instead
+                None => {
+                    stroke.pen = None;
+                    if self.asked.insert(id) {
+                        self.asks.push(id);
+                    }
+                }
+            }
+            self.stamps += 1;
+            self.layers[id as usize].as_mut().unwrap().stamp = self.stamps;
+        }
+        super::render::trace(|| format!("  outlines: {} of {all} strokes made in {:.1?}", done.len(), start.elapsed()));
+        self.changed |= done.len() < all;
+        self.bare.extend(seen.into_iter().filter(|(id, ..)| had.contains(id) && !done.contains(id)));
+        true
     }
 
     /// Lets go of what's drawn, as outline mode's off
@@ -554,6 +855,14 @@ impl Layers {
             self.changed = true;
         }
     }
+}
+
+/// Whether a stroke shows at `view`, or would from a little further in or
+/// beside it
+fn shows(view: &View) -> impl Fn(&Bare) -> bool {
+    let least = narrowest(view.zoom) * 0.7;
+    let [left, top, right, bottom] = [view.x - view.w * 0.25, view.y - view.h * 0.25, view.x + view.w * 1.25, view.y + view.h * 1.25].map(|at| at as f32);
+    move |&(_, at, reach)| reach >= least && at[0] <= right && at[2] >= left && at[1] <= bottom && at[3] >= top
 }
 
 fn drawn(items: &[Item], dashed: bool) -> Chunk {
@@ -636,6 +945,7 @@ pub mod tests {
             }
             if let Some((reach, path)) = self.stroke {
                 out.extend(reach.to_le_bytes());
+                out.extend(FIGMAS.to_le_bytes());
                 text(path, out);
                 text("", out);
             }
@@ -710,10 +1020,10 @@ pub mod tests {
     }
 
     #[test]
-    fn strokes_go_over_their_layers_outline() {
+    fn strokes_go_under_their_layers_outline() {
         let mut stroked = layer(1, &[2]);
         stroked.stroke = Some((6.0, "M -6 -6 L 16 -6 L 16 16 L -6 16 Z"));
-        assert_eq!(colors(&[layer(0, &[1]), stroked, layer(2, &[])]), [(1, PLAIN), (1, GREY), (2, PLAIN)]);
+        assert_eq!(colors(&[layer(0, &[1]), stroked, layer(2, &[])]), [(1, GREY), (1, PLAIN), (2, PLAIN)]);
     }
 
     #[test]
@@ -784,9 +1094,10 @@ pub mod tests {
         let sides = "M 0 2 L 10 2 L 10 -2 L 0 -2 Z M 8 0 L 8 10 L 12 10 L 12 0 Z M 0 8 L 0 12 L 10 12 L 10 8 Z M -2 0 L -2 10 L 2 10 L 2 0 Z";
         let corners = "M 0 0 L 0 -2 L -2 -2 L -2 0 Z M 10 0 L 12 0 L 12 -2 L 10 -2 Z M 10 10 L 10 12 L 12 12 L 12 10 Z M 0 10 L -2 10 L -2 12 L 0 12 Z";
         let pieces = path(format!("{sides} {corners}").as_bytes()).unwrap();
+        let fill = "M0 0 L10 0 L10 10 L0 10 L0 0 Z";
         // The squares it goes between
-        for (without, squares) in [("", [[-2, 12], [2, 8]]), ("M0 0 L10 0 L10 10 L0 10 L0 0 Z", [[-2, 12], [0, 10]])] {
-            let line = merged(&pieces, &path(without.as_bytes()).unwrap()).unwrap();
+        for (side, without, squares) in [(Side::Both, "", [[-2, 12], [2, 8]]), (Side::Outside, fill, [[-2, 12], [0, 10]]), (Side::Inside, fill, [[0, 10], [2, 8]]), (Side::Inside, "", [[-2, 12], [2, 8]])] {
+            let line = merged(&pieces, side, &path(without.as_bytes()).unwrap()).unwrap();
             let all: Vec<_> = line.points().map(|(at, _)| at.map(|n| n.round() as i32)).collect();
             for [low, high] in squares {
                 for corner in [[low, low], [low, high], [high, low], [high, high]] {
@@ -797,8 +1108,106 @@ pub mod tests {
             let on = |at: &[i32; 2], [low, high]: [i32; 2]| at.iter().all(|n| (low..=high).contains(n)) && at.iter().any(|n| [low, high].contains(n));
             assert!(all.iter().all(|at| squares.iter().any(|square| on(at, *square))), "{all:?} without {without:?}");
         }
-        let round = merged(&path(b"M 0 0 C 0 4 4 8 8 8 L 0 8 Z").unwrap(), &Line::default()).unwrap();
+        let round = merged(&path(b"M 0 0 C 0 4 4 8 8 8 L 0 8 Z").unwrap(), Side::Both, &Line::default()).unwrap();
         assert!(round.points().any(|(_, goes)| goes == CURVE));
+    }
+
+    fn pen(width: f32, join: PaintJoin, side: Side) -> Pen {
+        Pen { width, miter: 4.0, cap: PaintCap::Butt, join, side }
+    }
+
+    /// The left, top, right and bottom of a line's points, and how many parts
+    /// it's in
+    fn reach(line: &Line) -> ([i32; 4], usize) {
+        let all: Vec<_> = line.points().map(|(at, _)| at.map(|n| n.round() as i32)).collect();
+        let (x, y) = (|| all.iter().map(|at| at[0]), || all.iter().map(|at| at[1]));
+        ([x().min().unwrap(), y().min().unwrap(), x().max().unwrap(), y().max().unwrap()], line.points().filter(|(_, goes)| *goes == 0).count() - 2 * line.points().filter(|(_, goes)| *goes == CURVE).count())
+    }
+
+    #[test]
+    fn a_strokes_outline_goes_around_its_line() {
+        let square = boxed([100.0; 2]);
+        // On both sides, and outside, where its inner edge is the square's
+        let between = stroked(&square, &pen(10.0, PaintJoin::Miter, Side::Both), None).unwrap();
+        assert_eq!(reach(&between), ([-5, -5, 105, 105], 2));
+        assert!(between.points().any(|(at, _)| at == [5.0, 5.0]));
+        let outside = stroked(&square, &pen(20.0, PaintJoin::Miter, Side::Outside), None).unwrap();
+        assert_eq!(reach(&outside), ([-10, -10, 110, 110], 2));
+        assert!(!outside.points().any(|(at, _)| at == [10.0, 10.0]), "none of it's inside");
+        let within = stroked(&square, &pen(20.0, PaintJoin::Miter, Side::Inside), None).unwrap();
+        assert_eq!(reach(&within), ([0, 0, 100, 100], 2));
+        assert!(within.points().any(|(at, _)| at == [10.0, 10.0]));
+        // One that fills nothing is half as far on both sides
+        let mut open = Line::default();
+        open.start([0.0, 0.0]);
+        open.line([100.0, 0.0]);
+        assert_eq!(reach(&stroked(&open, &pen(20.0, PaintJoin::Miter, Side::Inside), Some(&Line::default())).unwrap()).0, [0, -5, 100, 5]);
+        // A round corner's a quarter of a circle
+        let round = stroked(&square, &pen(20.0, PaintJoin::Round, Side::Outside), None).unwrap();
+        let points: Vec<_> = round.points().collect();
+        for at in (0..points.len()).filter(|&at| points[at].1 == CURVE) {
+            let middle = [0, 1].map(|i| (points[at].0[i] + 3.0 * (points[at + 1].0[i] + points[at + 2].0[i]) + points[at + 3].0[i]) / 8.0);
+            let corner = middle.map(|n| n.clamp(0.0, 100.0));
+            assert!(((middle[0] - corner[0]).hypot(middle[1] - corner[1]) - 10.0).abs() < 0.05, "{middle:?}");
+        }
+        assert!(points.iter().any(|(_, goes)| *goes == CURVE));
+        // What a curve goes to is where it ends
+        let circle = path(b"M100 50 C100 77.6 77.6 100 50 100 C22.4 100 0 77.6 0 50 C0 22.4 22.4 0 50 0 C77.6 0 100 22.4 100 50 Z").unwrap();
+        assert_eq!(reach(&stroked(&circle, &pen(10.0, PaintJoin::Miter, Side::Both), None).unwrap()).0, [-5, -5, 105, 105]);
+    }
+
+    /// Or each of them has ends of its own, and none a corner
+    #[test]
+    fn a_vectors_lines_are_joined_however_they_come() {
+        let corners = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]];
+        for lines in [[(0, 1), (1, 2), (2, 3), (3, 0)], [(2, 1), (0, 3), (1, 0), (3, 2)], [(0, 1), (3, 2), (0, 3), (2, 1)]] {
+            let mut line = Line::default();
+            for (from, to) in lines {
+                line.start(corners[from]);
+                line.line(corners[to]);
+            }
+            let outline = stroked(&line, &pen(10.0, PaintJoin::Miter, Side::Both), None).unwrap();
+            assert_eq!(reach(&outline), ([-5, -5, 105, 105], 2), "{lines:?}");
+        }
+        // A curve the other way around
+        let mut line = Line::default();
+        line.start([0.0, 0.0]);
+        line.line([50.0, 0.0]);
+        line.start([100.0, 50.0]);
+        line.curve([100.0, 20.0], [80.0, 0.0], [50.0, 0.0]);
+        let along = joined(&line);
+        let verbs: Vec<_> = along.iter().map(|part| part.verb()).collect();
+        assert_eq!(verbs, [PathVerb::Move, PathVerb::Line, PathVerb::Cubic]);
+        assert_eq!(along.iter().last().unwrap().points().iter().map(|p| (p.x, p.y)).collect::<Vec<_>>(), [(50.0, 0.0), (80.0, 0.0), (100.0, 20.0), (100.0, 50.0)]);
+    }
+
+    /// And what takes the most is never made where nobody looks
+    #[test]
+    fn strokes_are_made_once_they_show() {
+        let view = |x: f64, zoom: f64| View { x, y: 0.0, w: 800.0 / zoom, h: 600.0 / zoom, zoom, cx: 0.0, cy: 0.0, cw: 800.0, ch: 600.0, dpr: 1.0, page: String::new(), visible: true, preview: 0.0, grid: false, outline: 0.0 };
+        let row = |id, x| Row::new(id, [x, 10.0], [50.0, 50.0], &[]);
+        let mut layers = of(&[layer(0, &[1, 2, 3]), row(1, 10.0), row(2, 5000.0), row(3, 100.0)]);
+        for id in 1..=3 {
+            let pen = (id != 3).then(|| pen(8.0, PaintJoin::Miter, Side::Both));
+            layers.layers[id].as_mut().unwrap().stroke = Some(Stroke { reach: 4.0, line: None, pen, inside: None, rounded: false });
+        }
+        let made = |layers: &Layers| [1, 2].map(|id: usize| layers.layers[id].as_ref().unwrap().stroke.as_ref().unwrap().line.is_some());
+        // Too narrow to draw from this far
+        layers.look(&view(0.0, 0.01));
+        layers.shown();
+        assert_eq!((made(&layers), layers.asks()), ([false, false], vec![]));
+        layers.look(&view(0.0, 1.0));
+        assert!(layers.changed());
+        layers.shown();
+        assert_eq!(made(&layers), [true, false]);
+        assert_eq!(order(&layers).iter().filter(|(id, ..)| *id == 1).count(), 2);
+        // Figma's own is asked for where it has to be, once
+        assert_eq!((layers.asks(), layers.changed()), (vec![3], false));
+        layers.look(&view(20.0, 1.0));
+        assert_eq!((layers.asks(), layers.changed()), (vec![], false));
+        layers.look(&view(4900.0, 1.0));
+        layers.shown();
+        assert_eq!(made(&layers), [true, true]);
     }
 
     /// The parts that stay as they are, as their memory's the same

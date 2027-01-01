@@ -20,9 +20,11 @@
 
   // How long is read for at once while outline mode's on, and for a frame's
   // own changes, in ms, and how long after a file's opened it's read ahead
-  const READ = 6;
+  const READ = 10;
   const IN_FRAME = 8;
-  const AHEAD = 5000;
+  const AHEAD = 1000;
+  // How often they're sorted again at most as the view moves, in ms
+  const SORTS = 200;
   // As many bytes as go along with a frame, and as are sent at once
   const WITH_FRAME = 1 << 16;
   const SENT = 1 << 18;
@@ -124,6 +126,16 @@
   const STROKE = 1 << 9;
   const LIKE = 1 << 10;
   const GONE = 1 << 11;
+  // How a stroke goes: outside the layer or inside, its ends and corners, whether it's
+  // as Figma has it, for what Ligma doesn't make itself, and whether what a
+  // vector fills comes with it and it's around that
+  const OUTSIDE = 1;
+  const INSIDE = 1 << 8;
+  const CAPS = { NONE: 0, ROUND: 1 << 1, SQUARE: 2 << 1 };
+  const JOINS = { MITER: 0, ROUND: 1 << 3, BEVEL: 2 << 3 };
+  const FIGMAS = 1 << 5;
+  const FILL = 1 << 6;
+  const ROUNDED = 1 << 7;
   const rows = (() => {
     let bytes = new Uint8Array(1 << 16);
     let whole = new Uint32Array(bytes.buffer);
@@ -190,6 +202,12 @@
   let numbers = new Map();
   let ids = [];
   let waiting = [];
+  // Those out of the view, which are read after the rest with what's in them
+  let rest = [];
+  let sorted = null;
+  // The view they were last sorted for, and when
+  let sortedFor = null;
+  let sortedAt = 0;
   // Texts, whose outlines take most of the time, left for after the rest, those
   // that have been read since, and the layers whose strokes' outlines Ligma's asked for, as those take many
   // times as long again and only show zoomed in
@@ -268,32 +286,40 @@
     const [width, height] = isPage ? [0, 0] : [node.derivedWidth ?? 0, node.derivedHeight ?? 0];
     rows.float(width);
     rows.float(height);
-    let inside = node.childrenGuids ?? [];
+    const shape = SHAPES.has(type);
+    const inside = (!shape && node.childrenGuids) || [];
     if (!isPage) {
       if (!node.visible) bits |= HIDDEN;
-      if (node.isInstance || node.isComponentish || node.isStateGroup) bits |= COMPONENT;
+      if (!shape && (node.isInstance || node.isComponentish || node.isStateGroup)) bits |= COMPONENT;
       if (node.mask) bits |= MASK;
       if (type === "BOOLEAN_OPERATION") bits |= BOOLEAN;
       const paints = node.strokePaints;
       const stroke = !!(paints?.data ?? paints)?.some?.(({ visible, opacity }) => visible !== false && opacity !== 0);
-      if (node.resizeToFit || node.isGroup) bits |= GROUP;
+      if (!shape && type !== "BOOLEAN_OPERATION" && (node.resizeToFit || node.isGroup)) bits |= GROUP;
       // Figma outlines no shape that nothing's painted of
-      else if (stroke || node.hasPaintedFill || HOLDS.has(type)) {
+      else if (stroke || HOLDS.has(type) || node.hasPaintedFill) {
         if (type === "TEXT" && !all && !complete.has(id)) texts.push(id);
         else {
           if (type === "TEXT") complete.add(id);
           bits |= outline(node, type, width, height);
         }
       }
-      // As far as it goes out of the layer
-      const reach = stroke ? { OUTSIDE: 1, CENTER: 0.5 }[node.strokeAlign] * node.strokeWeight : 0;
+      // As far as it goes from the layer's outline
+      const reach = stroke ? { OUTSIDE: 1, INSIDE: 1, CENTER: 0.5 }[node.strokeAlign] * node.strokeWeight : 0;
       if (reach > 0) {
         bits |= STROKE;
         rows.float(reach);
-        const paths = (of) => (stroked.has(id) ? (of || []).map(({ data }) => data) : []);
-        rows.texts(paths(node.strokeGeometry));
-        // One outside has none of the layer itself
-        rows.texts(paths(node.strokeAlign === "OUTSIDE" && node.fillGeometry));
+        const how = pen(node, type);
+        rows.int(how);
+        if (how & FIGMAS) {
+          const paths = (of) => (stroked.has(id) ? (of || []).map(({ data }) => data) : []);
+          rows.texts(paths(node.strokeGeometry));
+          // One on one side has none of the other
+          rows.texts(paths(how & (OUTSIDE | INSIDE) && node.fillGeometry));
+        } else {
+          rows.float(node.strokeMiterLimit ?? 4);
+          if (how & FILL) rows.texts((node.fillGeometry || []).map(({ data }) => data));
+        }
       }
       // Figma hasn't made what's in a hidden instance, which is as in its
       // component
@@ -306,10 +332,30 @@
     // The first is read next
     const before = waiting.length;
     for (const id of inside) rows.int(number(id));
-    if (waiting.length > before + 1) waiting.push(...waiting.splice(before).reverse());
+    if (waiting.length > before) {
+      const more = waiting.splice(before).reverse();
+      // All there is in one that's all in view is too, near enough
+      if (sorted && (isPage || !seen(id, true))) for (const id of more) (seen(id) ? waiting : rest).push(id);
+      else for (const id of more) waiting.push(id);
+    }
     rows.put(from + 4, bits);
   }
   const HOLDS = new Set(["FRAME", "INSTANCE", "SYMBOL", "SECTION"]);
+  // Which have nothing in them
+  const SHAPES = new Set(["VECTOR", "LINE", "TEXT", "RECTANGLE", "ROUNDED_RECTANGLE", "ELLIPSE", "STAR", "REGULAR_POLYGON"]);
+  // How Ligma makes the outline of a layer's stroke. Figma's own are longer
+  // than all else there is of a page
+  function pen(node, type) {
+    const side = { OUTSIDE, INSIDE }[node.strokeAlign] ?? 0;
+    const cap = CAPS[node.strokeCapOrMixed ?? "NONE"];
+    const join = JOINS[node.strokeJoinOrMixed ?? "MITER"];
+    const uneven = stroked.has(node.guid) || cap === undefined || join === undefined || node.dashPattern?.length || node.borderStrokeWeightsIndependent || node.dynamicStrokeSettings?.wiggle || (node.strokeBrushGuid ?? NO_BRUSH) !== NO_BRUSH;
+    const vector = type === "VECTOR" || type === "LINE";
+    if (uneven || (vector && node.variableWidthPoints?.length)) return side | FIGMAS;
+    const rounded = vector && (node.cornerRadiusOrMixed ?? node.cornerRadius) ? ROUNDED : 0;
+    return side | cap | join | rounded | (vector && (side || rounded) ? FILL : 0);
+  }
+  const NO_BRUSH = "-1:-1";
   // Adds how a layer's outline goes, and gives which kind it is
   function outline(node, type, width, height) {
     if (type === "VECTOR" || type === "LINE") {
@@ -333,7 +379,7 @@
   }
 
   // Whether there's anything left to read
-  const left = () => waiting.length || texts.length;
+  const left = () => waiting.length || texts.length || rest.length;
   // Reads for so long, or till there's as much as goes in one body. `all` has
   // texts' outlines read with them
   function read(until, most, all) {
@@ -342,7 +388,12 @@
       const from = rows.length();
       try {
         if (waiting.length) row(waiting.pop(), all);
-        else row(texts.shift(), true);
+        else if (texts.length) row(texts.pop(), true);
+        else {
+          waiting = rest;
+          rest = [];
+          sorted = null;
+        }
       } catch (error) {
         // One layer that can't be read is only left out
         rows.cut(from);
@@ -386,6 +437,9 @@
     numbers = new Map();
     ids = [];
     waiting = [];
+    rest = [];
+    sorted = sortedFor = null;
+    sortedAt = 0;
     texts = [];
     complete = new Set();
     stroked = new Set();
@@ -395,23 +449,27 @@
     number(page);
     return true;
   }
-  // What's in view is read before the rest: the page's own layers that are
-  // go last, as what's read next is
+  // Whether any of a layer's in view, or `all` of it
+  function seen(id, all) {
+    try {
+      const { x, y, width, height } = sorted;
+      const box = graph.get(id).absoluteBoundingBox;
+      if (all) return box.x >= x && box.y >= y && box.x + (box.w ?? box.width) <= x + width && box.y + (box.h ?? box.height) <= y + height;
+      return box.x <= x + width && box.x + (box.w ?? box.width) >= x && box.y <= y + height && box.y + (box.h ?? box.height) >= y;
+    } catch {
+      return !all;
+    }
+  }
+  // What's in view is read before the rest, where that is by now
   function inViewFirst() {
-    const { x, y, width, height } = view ?? {};
-    if (!width) return;
-    const seen = (id) => {
-      try {
-        const box = graph.get(id).absoluteBoundingBox;
-        const [w, h] = [box.w ?? box.width, box.h ?? box.height];
-        return box.x < x + width && box.x + w > x && box.y < y + height && box.y + h > y;
-      } catch {
-        return false;
-      }
-    };
-    const [out, within] = [[], []];
-    for (const id of waiting) (seen(id) ? within : out).push(id);
-    waiting = [...out, ...within];
+    if (!view?.width || sortedFor === at || performance.now() - sortedAt < SORTS || !left()) return;
+    sorted = view;
+    sortedFor = at;
+    sortedAt = performance.now();
+    const [all, of] = [rest.concat(waiting), texts];
+    [rest, waiting, texts] = [[], [], []];
+    for (const id of all) (seen(id) ? waiting : rest).push(id);
+    for (const id of of) (seen(id) ? texts : rest).push(id);
   }
   // Takes which layers have changed since it was last asked
   function news() {
@@ -428,15 +486,14 @@
       const shows = on();
       if (!shows && !used) break;
       idly = !shows;
-      if (shows) await new Promise((done) => (window.scheduler?.postTask ? scheduler.postTask(done, { priority: "user-visible", delay: 4 }) : setTimeout(done, 4)));
+      if (shows) await new Promise((done) => (window.scheduler?.postTask ? scheduler.postTask(done, { priority: "user-visible" }) : setTimeout(done)));
       else await slices.next();
       if (mine !== reading || broken) return;
       try {
         if (!onPage()) break;
-        const first = !sent && waiting.length === 1;
         begin();
+        if (shows) inViewFirst();
         read(performance.now() + (shows ? READ : 3), SENT, false);
-        if (first) inViewFirst();
         if (rows.length() > SENT / 4 || !left() || shows) post();
       } catch (error) {
         return off(error);
@@ -473,7 +530,7 @@
     for (const id of wanted.map((n) => ids[n])) {
       if (!id || stroked.has(id)) continue;
       stroked.add(id);
-      texts.unshift(id);
+      texts.push(id);
     }
     if (left() && (!reading || idly)) gather();
   }
@@ -611,9 +668,9 @@
   let root = null;
   let soon = 0;
   function ahead() {
-    clearTimeout(soon);
-    if (!used) return;
+    if (!used || soon) return;
     soon = setTimeout(() => {
+      soon = 0;
       try {
         if (broken || reading || hook.toWorker || !hook.pushTo) return;
         if (find() && onPage()) gather();

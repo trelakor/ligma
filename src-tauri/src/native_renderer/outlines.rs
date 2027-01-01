@@ -8,7 +8,8 @@
 //! dashed boxes, as in Figma
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 use windows::core::{s, Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
@@ -17,7 +18,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::outline_layers::COLORS;
-use super::render::View;
+use super::render::{trace, View};
 
 const SHADER: &str = include_str!("outlines.hlsl");
 
@@ -164,20 +165,56 @@ impl Run {
     }
 }
 
+/// How much of a buffer a part takes, which the biggest of most layers fits
+/// in, and how many are in one. Each in one of its own took a third of a
+/// second to make as outline mode went on
+const SLOT: usize = 64 << 10;
+const SLOTS: usize = 32;
+
+/// A buffer on the GPU, and which of its slots have nothing in them
+struct Block {
+    buffer: ID3D12Resource,
+    free: Mutex<u32>,
+}
+
+/// Where a part's points are on the GPU, for as long as it or a frame has it
+struct Slot {
+    block: Arc<Block>,
+    index: u32,
+}
+
+impl Slot {
+    fn from(&self) -> u64 {
+        self.index as u64 * SLOT as u64
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        *self.block.free.lock().unwrap() |= 1 << self.index;
+    }
+}
+
+/// What a frame reads, till the GPU's done with it
+enum Read {
+    Written(#[allow(dead_code)] ID3D12Resource),
+    Slot(#[allow(dead_code)] Arc<Slot>),
+}
+
 /// Some of the outlines of a page, in order, to be drawn
 pub struct Chunk {
     /// Where its points are from on the canvas
     from: (f64, f64),
     runs: Vec<Run>,
     count: u32,
-    /// Its points, till they're the GPU's, and its buffer of them from then on
+    /// Its points, till they're the GPU's, and where it has them from then on
     written: Mutex<Vec<Point>>,
-    buffer: Mutex<Option<ID3D12Resource>>,
+    slot: Mutex<Option<Arc<Slot>>>,
 }
 
 impl Chunk {
     pub fn new(from: (f64, f64), points: usize) -> Self {
-        Chunk { from, runs: Vec::new(), count: 0, written: Mutex::new(Vec::with_capacity(points + 3)), buffer: Mutex::new(None) }
+        Chunk { from, runs: Vec::new(), count: 0, written: Mutex::new(Vec::with_capacity(points + 3)), slot: Mutex::new(None) }
     }
 
     /// Adds an outline over those before, of `COLORS[color]`, that always
@@ -260,7 +297,9 @@ pub struct Pass {
     target: ID3D12DescriptorHeap,
     list: ID3D12GraphicsCommandList,
     /// Each frame's commands and what it read, till the GPU's done with it
-    frames: Vec<(ID3D12CommandAllocator, u64, Vec<ID3D12Resource>)>,
+    frames: Vec<(ID3D12CommandAllocator, u64, Vec<Read>)>,
+    /// Those that parts are in
+    blocks: Vec<Weak<Block>>,
 }
 
 fn broke(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -284,6 +323,7 @@ fn code_of(blob: &ID3DBlob) -> D3D12_SHADER_BYTECODE {
 
 impl Pass {
     pub fn new(device: &ID3D12Device) -> Result<Self, String> {
+        let start = Instant::now();
         let constants = D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
             Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: (size_of::<Constants>() / 4) as u32 } },
@@ -341,7 +381,8 @@ impl Pass {
         let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.map_err(broke("commands"))?;
         let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }.map_err(broke("commands"))?;
         unsafe { list.Close() }.map_err(broke("commands"))?;
-        Ok(Pass { device: device.clone(), root, strokes, target, list, frames: vec![(allocator, 0, Vec::new())] })
+        trace(|| format!("  outlines: ready to draw in {:.1?}", start.elapsed()));
+        Ok(Pass { device: device.clone(), root, strokes, target, list, frames: vec![(allocator, 0, Vec::new())], blocks: Vec::new() })
     }
 
     fn buffer(&self, size: usize, heap: D3D12_HEAP_TYPE) -> Result<ID3D12Resource, String> {
@@ -362,36 +403,74 @@ impl Pass {
             _ => D3D12_RESOURCE_STATE_COMMON,
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        unsafe { self.device.CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut buffer) }.map_err(broke("buffer"))?;
+        unsafe { self.device.CreateCommittedResource(&properties, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &desc, state, None, &mut buffer) }.map_err(broke("buffer"))?;
         buffer.ok_or_else(|| "no buffer".into())
     }
 
-    /// `chunk`'s buffer, made and copied to by the frame that first draws it.
-    /// Each takes 64 KB at the least, which is what most have
-    fn ready(&self, chunk: &Chunk, read: &mut Vec<ID3D12Resource>) -> Result<ID3D12Resource, String> {
-        let mut kept = chunk.buffer.lock().unwrap();
-        if let Some(buffer) = &*kept {
-            return Ok(buffer.clone());
+    /// A slot for so many bytes, in a buffer of its own where it's bigger
+    fn slot(&mut self, bytes: usize) -> Result<Arc<Slot>, String> {
+        let mut block = None;
+        if bytes <= SLOT {
+            self.blocks.retain(|block| block.strong_count() > 0);
+            block = self.blocks.iter().filter_map(Weak::upgrade).find(|block| *block.free.lock().unwrap() != 0);
         }
-        let mut points = std::mem::take(&mut *chunk.written.lock().unwrap());
+        let block = match block {
+            Some(block) => block,
+            None if bytes <= SLOT => {
+                let block = Arc::new(Block { buffer: self.buffer(SLOT * SLOTS, D3D12_HEAP_TYPE_DEFAULT)?, free: Mutex::new(u32::MAX) });
+                self.blocks.push(Arc::downgrade(&block));
+                block
+            }
+            None => Arc::new(Block { buffer: self.buffer(bytes, D3D12_HEAP_TYPE_DEFAULT)?, free: Mutex::new(1) }),
+        };
+        let index = {
+            let mut free = block.free.lock().unwrap();
+            let index = free.trailing_zeros();
+            *free &= !(1 << index);
+            index
+        };
+        Ok(Arc::new(Slot { block, index }))
+    }
+
+    /// Has the GPU take the points of those of `chunks` it doesn't have yet,
+    /// before any's drawn
+    fn take(&mut self, chunks: &[(&Chunk, Vec<&Run>)], read: &mut Vec<Read>) -> Result<(), String> {
+        let new: Vec<&Chunk> = chunks.iter().map(|(chunk, _)| *chunk).filter(|chunk| chunk.slot.lock().unwrap().is_none()).collect();
         // Each point's drawn with the three after it
-        points.extend([Point { at: [0.0; 2], style: 0 }; 3]);
-        let bytes = size_of_val(&*points);
-        let written = self.buffer(bytes, D3D12_HEAP_TYPE_UPLOAD)?;
-        let mut at = std::ptr::null_mut();
+        let size = |chunk: &Chunk| (chunk.count as usize + 3) * size_of::<Point>();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let slots = new.iter().map(|chunk| self.slot(size(chunk))).collect::<Result<Vec<_>, _>>()?;
+        let written = self.buffer(new.iter().map(|chunk| size(chunk)).sum(), D3D12_HEAP_TYPE_UPLOAD)?;
+        let mut into = std::ptr::null_mut();
+        unsafe { written.Map(0, None, Some(&mut into)) }.map_err(broke("map"))?;
+        let mut at = 0;
+        let mut touched: Vec<&ID3D12Resource> = Vec::new();
+        for (chunk, slot) in new.iter().zip(&slots) {
+            let mut points = std::mem::take(&mut *chunk.written.lock().unwrap());
+            points.extend([Point { at: [0.0; 2], style: 0 }; 3]);
+            let bytes = size_of_val(&*points);
+            debug_assert_eq!(bytes, size(chunk));
+            unsafe {
+                std::ptr::copy_nonoverlapping(points.as_ptr().cast::<u8>(), into.cast::<u8>().add(at), bytes);
+                self.list.CopyBufferRegion(&slot.block.buffer, slot.from(), &written, at as u64, bytes as u64);
+            }
+            at += bytes;
+            if !touched.contains(&&slot.block.buffer) {
+                touched.push(&slot.block.buffer);
+            }
+            *chunk.slot.lock().unwrap() = Some(slot.clone());
+        }
+        let barriers: Vec<_> = touched.iter().map(|buffer| moved(buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)).collect();
         unsafe {
-            written.Map(0, None, Some(&mut at)).map_err(broke("map"))?;
-            std::ptr::copy_nonoverlapping(points.as_ptr().cast::<u8>(), at.cast(), bytes);
             written.Unmap(0, None);
+            self.list.ResourceBarrier(&barriers);
         }
-        let buffer = self.buffer(bytes, D3D12_HEAP_TYPE_DEFAULT)?;
-        unsafe {
-            self.list.CopyBufferRegion(&buffer, 0, &written, 0, bytes as u64);
-            self.list.ResourceBarrier(&[moved(&buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)]);
-        }
-        read.push(written);
-        *kept = Some(buffer.clone());
-        Ok(buffer)
+        read.push(Read::Written(written));
+        trace(|| format!("  outlines: {} parts, {} KB, handed to the GPU in {:.1?}", new.len(), at >> 10, start.elapsed()));
+        Ok(())
     }
 
     /// Clears `target`, the swap chain's, to `background` and draws `shown`
@@ -410,10 +489,14 @@ impl Pass {
             }
         };
         let mut read = Vec::new();
-        let list = &self.list;
+        let chunks: Vec<(&Chunk, Vec<&Run>)> = shown.chunks.iter().map(|chunk| (&**chunk, chunk.runs.iter().filter(|run| run.seen(view, size)).collect())).filter(|(_, seen): &(_, Vec<_>)| !seen.is_empty()).collect();
         unsafe {
             self.frames[index].0.Reset().map_err(broke("commands"))?;
-            list.Reset(&self.frames[index].0, None).map_err(broke("commands"))?;
+            self.list.Reset(&self.frames[index].0, None).map_err(broke("commands"))?;
+        }
+        let mut result = self.take(&chunks, &mut read);
+        let list = &self.list;
+        unsafe {
             list.ResourceBarrier(&[moved(target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             let into = self.target.GetCPUDescriptorHandleForHeapStart();
             self.device.CreateRenderTargetView(target, None, into);
@@ -424,22 +507,12 @@ impl Pass {
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: size.0 as f32, Height: size.1 as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
         }
-        let mut result = Ok(());
         unsafe { list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 }]) };
-        for chunk in shown.chunks.iter() {
-            let mut seen = chunk.runs.iter().filter(|run| run.seen(view, size)).peekable();
-            if seen.peek().is_none() {
-                continue;
-            }
-            let buffer = match self.ready(chunk, &mut read) {
-                Ok(buffer) => buffer,
-                Err(error) => {
-                    result = Err(error);
-                    continue;
-                }
-            };
-            let mut constants = self.set(chunk, &buffer, view, size);
-            read.push(buffer);
+        for (chunk, seen) in chunks {
+            let Some(slot) = chunk.slot.lock().unwrap().clone() else { continue };
+            let mut constants = self.set(chunk, &slot, view, size);
+            read.push(Read::Slot(slot));
+            let mut seen = seen.into_iter().peekable();
             let scale = constants.scale[0] as f64;
             // Each run with those next to it that are drawn alike
             while let Some(run) = seen.next() {
@@ -459,18 +532,18 @@ impl Pass {
         }
         unsafe {
             self.list.ResourceBarrier(&[moved(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
-            self.list.Close().map_err(broke("commands"))?;
+            result = self.list.Close().map_err(broke("commands")).and(result);
             queue.ExecuteCommandLists(&[Some(self.list.cast().map_err(broke("commands"))?)]);
         }
         (self.frames[index].1, self.frames[index].2) = (frame, read);
         result
     }
 
-    /// Has what's drawn next be of `chunk`
-    fn set(&self, chunk: &Chunk, buffer: &ID3D12Resource, view: &View, size: (u32, u32)) -> Constants {
+    /// Has what's drawn next be of `chunk`, whose points are in `slot`
+    fn set(&self, chunk: &Chunk, slot: &Slot, view: &View, size: (u32, u32)) -> Constants {
         let (px, (sx, sy)) = (view.px(size.0) as f64, view.stretch(size));
         let stride = size_of::<Point>() as u32;
-        let from = |past: u32| D3D12_VERTEX_BUFFER_VIEW { BufferLocation: unsafe { buffer.GetGPUVirtualAddress() } + (past * stride) as u64, SizeInBytes: (chunk.count + 3 - past) * stride, StrideInBytes: stride };
+        let from = |past: u32| D3D12_VERTEX_BUFFER_VIEW { BufferLocation: unsafe { slot.block.buffer.GetGPUVirtualAddress() } + slot.from() + (past * stride) as u64, SizeInBytes: (chunk.count + 3 - past) * stride, StrideInBytes: stride };
         unsafe { self.list.IASetVertexBuffers(0, Some(&[from(0), from(1), from(2), from(3)])) };
         Constants {
             scale: [px * sx, px * sy].map(|s| s as f32),

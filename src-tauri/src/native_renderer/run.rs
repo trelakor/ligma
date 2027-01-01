@@ -738,6 +738,9 @@ fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, was_outline
             let rows = base64::engine::general_purpose::STANDARD.decode(rows).map_err(|error| error.to_string());
             outlined(rows.and_then(|rows| layers.take(super::outline_layers::read(&rows)?)));
         }
+        if over.is_some() {
+            layers.look(&frame.view());
+        }
         if over.is_none() {
             layers.rest();
         } else if now || layers.due() {
@@ -746,7 +749,7 @@ fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, was_outline
             outlines = layers.last();
         }
         if over.is_some() {
-            let wanted = layers.wanted(&frame.view());
+            let wanted = layers.asks();
             if let Some(webview) = current(ctx).filter(|_| !wanted.is_empty()) {
                 let _ = webview.eval(format!("window.__ligmaHook?.outlines?.strokes({wanted:?})"));
             }
