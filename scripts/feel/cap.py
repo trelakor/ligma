@@ -11,6 +11,8 @@ class Capture:
         self.full = None
         self.lock = threading.Lock()
         self.size = None
+        # Whether `full` is the last frame at all times, not the first after `grab`
+        self.keep = False
         # Every frame the window shows, where by default it was at most 30 a second
         c = WindowsCapture(cursor_capture=False, draw_border=False, window_hwnd=hwnd, minimum_update_interval=1)
         @c.event
@@ -21,8 +23,10 @@ class Capture:
             got = {}
             with self.lock:
                 rois = dict(self.rois)
+                if self.keep or self.want_full is not None:
+                    self.full = (t, buf[:, :, :3].copy())
                 if self.want_full is not None:
-                    self.full = (t, buf[:, :, :3].copy()); self.want_full.set(); self.want_full = None
+                    self.want_full.set(); self.want_full = None
             for n, (x0, y0, x1, y1, s) in rois.items():
                 a = buf[y0:y1:s, x0:x1:s, :3]
                 # "*_c" regions keep their colors, as a green mask
