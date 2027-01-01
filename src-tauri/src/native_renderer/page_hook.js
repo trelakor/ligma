@@ -2664,6 +2664,11 @@ onmessage = async (event) => {
       if (!hook.toWorker || lesser.has(bitmap)) lesser.add(copy);
       return copy;
     };
+    // One Figma has no more use for itself, which it hands its worker as it
+    // is: a copy of it where it's kept here, to be closed once it's drawn or
+    // made smaller. Figma restarts its worker for each frame it can't send as
+    // an image in it is closed, and gives up on its canvas after a few
+    hook.lastOf = (bitmap) => (hook.toWorker && kept.has(bitmap) ? hook.copyOf(bitmap) : bitmap);
 
     // Figma's told of an image once the view's still. Made out here, as from
     // where it's decoded this would hold its file till then, 100 MB of them
@@ -2793,7 +2798,11 @@ onmessage = async (event) => {
         // Figma copies each image it decodes for its worker, all of its
         // pixels, on the main thread, which is let go of while Ligma draws
         match: ["publishDecodedImage(", /publishDecodedImage\([^)]*\)\{[^}]*\?structuredClone\(/],
-        source: (source) => source.replace(/(publishDecodedImage\([^)]*\)\{[^}]*\?)structuredClone\(([\w$]+)\)/, "$1(window.__ligmaHook?.copyOf?.($2)??structuredClone($2))"),
+        source: (source) =>
+          source.replace(
+            /(publishDecodedImage\([^)]*\)\{[^}]*\?)structuredClone\(([\w$]+)\)(:\2(?![\w$.(]))?/,
+            (all, before, image, last) => `${before}(window.__ligmaHook?.copyOf?.(${image})??structuredClone(${image}))${last ? `:(window.__ligmaHook?.lastOf?.(${image})??${image})` : ""}`,
+          ),
       },
       {
         // The most pixels across Figma's viewer takes, as its decoder's told

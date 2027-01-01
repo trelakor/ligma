@@ -790,6 +790,23 @@ const CHECKS = async () => {
       hook.toWorker = false;
     }
   });
+  await check("one it hands its worker as it is stays whole as Ligma lets go of its own", async () => {
+    hook.toWorker = true;
+    try {
+      const file = await picture(1500, 900);
+      const { bitmap } = await decode(file);
+      const texture = textured(bitmap);
+      const image = copies.publishDecodedImage(0, false, bitmap);
+      for (let i = 0; i < 50 && real(bitmap)[0]; i++) await wait(20);
+      is([real(bitmap)[0], real(image)], [0, [1500, 900]], "pixels of Ligma's, and of the worker's");
+      is(apart(readBitmap(image), readBitmap(await wholeOf(file))), 0, "apart from the whole");
+      texture.destroy();
+      const other = (await decode(file)).bitmap;
+      ok(copies.publishDecodedImage(0, false, other) === other, "one that isn't kept was copied");
+    } finally {
+      hook.toWorker = false;
+    }
+  });
   await check("where Figma draws its canvas in the page itself, images are left as it decodes and draws them", async () => {
     const held = document.createElement("div");
     const canvas = document.createElement("canvas");
