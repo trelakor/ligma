@@ -116,6 +116,16 @@
   const hide = () => void (hidden || flip());
   const reveal = () => void (hidden && flip());
 
+  // Figma takes its plugin API off the page as a plugin starts, and at times
+  // for good. Without it the view can't be told, so Figma's own outlines are
+  // drawn till it's back
+  const api = () => {
+    try {
+      return !!(window.figma?.currentPage && window.figma.viewport);
+    } catch {
+      return false;
+    }
+  };
   const seen = () => {
     const { zoom, center } = figma.viewport;
     return `${zoom},${center.x},${center.y}`;
@@ -393,6 +403,10 @@
     timer = 0;
     if (broken || hook.toWorker || !raw || !on()) return;
     try {
+      if (!api()) {
+        if (hidden || going || owed) show();
+        return;
+      }
       const now = performance.now();
       const still = Math.max(moved + STILL, pressed ? now + STILL : 0) - now;
       if (still > 0) return rest(still + 5);
@@ -463,6 +477,12 @@
         forget();
         return run();
       }
+      if (!api()) {
+        reveal();
+        going = owed = fresher = false;
+        shownAt = "";
+        return run();
+      }
       const now = performance.now();
       const view = seen();
       const same = view === shownAt;
@@ -526,7 +546,16 @@
     } catch {}
     return { ...view, outlines, patch: outlines === 1 && (dirty || changed) && !!cells };
   }
+  // Nothing that goes wrong here is to have Ligma let go of the tab
   function sent(f, changed, bytes) {
+    try {
+      took(f, changed, bytes);
+    } catch (error) {
+      hook.outlines.error = String(error?.stack ?? error);
+      off();
+    }
+  }
+  function took(f, changed, bytes) {
     const now = performance.now();
     if (changed) {
       dirty = true;
@@ -538,10 +567,11 @@
       unseen.bytes = bytes;
       return;
     }
-    if (f.canvasRootNodeId !== root) {
+    const there = api();
+    if (there && f.canvasRootNodeId !== root) {
       root = f.canvasRootNodeId;
       // Another for a page that's changed, too
-      const now = window.figma?.currentPage?.id;
+      const now = figma.currentPage.id;
       if (now !== page) forget();
       page = now;
     }
@@ -553,7 +583,7 @@
     }
     if (hidden || !raw) return;
     dirty = false;
-    if (bytes <= LIGHT) return;
+    if (bytes <= LIGHT || !there) return;
     own = { bytes, view: inView() };
     if (cells) learn();
   }
@@ -583,17 +613,18 @@
     );
   }
 
+  function off() {
+    broken = true;
+    try {
+      reveal();
+    } catch {}
+  }
   hook.outlines = {
     gathering: () => !!unseen,
     frame,
     header,
     sent,
     // Ligma can't draw them, so Figma's are drawn as they come
-    off() {
-      broken = true;
-      try {
-        reveal();
-      } catch {}
-    },
+    off,
   };
 })();

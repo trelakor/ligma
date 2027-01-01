@@ -2192,6 +2192,30 @@ await check("a change is drawn with Figma's own, in place of those kept there, a
   ok(cells.length > 0 && cells.every(({ keep }) => !keep), "not gone over again");
   ok(cells.every(({ box: [left, top, right, bottom] }) => left < 3370 && right > -3030 && top < 2000 && bottom > -2000), "out of view so soon");
 });
+await check("without Figma's plugin API, as while a plugin starts, Figma's own are drawn, and those kept once it's back", async () => {
+  const { figma } = page;
+  await wait(1300);
+  outlined.viewport.center = { x: 175, y: 0 };
+  is([outlinesOf(outlined.frame()), outline.on], [[2], false], "before");
+  try {
+    page.figma = undefined;
+    // Nothing else comes of it where nothing moves
+    is([shownOf(await quiet(700)).at(-1)?.outlines, outline.on], [1, true], "as it's gone");
+    for (const x of [176, 177, 178, 179]) {
+      outlined.viewport.center = { x, y: 0 };
+      is(outlinesOf(outlined.frame({ renderTreeForest: [new Uint8Array(40)] })), [1], "a frame");
+      await wait(400);
+    }
+    is([hook.error, hook.outlines.error], [null, undefined], "errors");
+  } finally {
+    page.figma = figma;
+  }
+  outlined.viewport.center = { x: 185, y: 0 };
+  outlined.frame();
+  await quiet(2600);
+  outlined.viewport.center = { x: 186, y: 0 };
+  is(outlinesOf(outlined.frame()), [2], "once it's back");
+});
 await check("switched off by the user while Figma has it off, it's off, said once", async () => {
   await wait(1300);
   outlined.viewport.center = { x: 180, y: 0 };
